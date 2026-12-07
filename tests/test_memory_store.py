@@ -474,3 +474,73 @@ def test_a_store_opened_without_fts5_discards_the_index_copy(tmp_path: Path, mon
     monkeypatch.undo()
     with MemoryStore(path) as memory:
         assert [hit.item.key for hit in memory.search("n", "ordinary memory")] == ["keep"]
+
+
+# Post-merge review of PR #365: identifiers, timing, purge counts, updates, and metadata types.
+
+
+@pytest.mark.parametrize(("namespace", "key"), [("team\n", "k"), ("team", "k\n")])
+def test_identifiers_with_a_trailing_newline_are_refused(store: MemoryStore, namespace: str, key: str) -> None:
+    with pytest.raises(MemoryStoreError, match="invalid"):
+        store.put(namespace, key, "text")
+    assert store.list_items() == []
+
+
+def test_the_ttl_starts_when_the_write_lock_is_held(tmp_path: Path) -> None:
+    import sqlite3
+    import threading
+    import time
+
+    path = tmp_path / "memory.sqlite"
+    with MemoryStore(path) as memory:
+        locked = threading.Event()
+
+        def hold_the_write_lock() -> None:
+            other = sqlite3.connect(path)
+            other.execute("BEGIN IMMEDIATE")
+            locked.set()
+            time.sleep(1.5)
+            other.rollback()
+            other.close()
+
+        holder = threading.Thread(target=hold_the_write_lock)
+        holder.start()
+        locked.wait()
+        memory.put("n", "k", "short-lived note", ttl_seconds=1)
+        holder.join()
+        assert memory.get("n", "k") is not None
+
+
+def test_purging_an_expired_key_counts_the_erased_history(store: MemoryStore, clock: Clock) -> None:
+    store.put("n", "k", "expiring note", ttl_seconds=10)
+    clock.advance(11)
+    result = store.delete("n", "k", purge=True)
+    assert (result.deleted, result.purged) == (False, 1)
+    assert store.history("n", "k") == []
+
+
+def test_a_derived_key_can_be_updated_and_reimported(store: MemoryStore) -> None:
+    key = store.put("n", None, "fact 1201").item.key
+    assert key == "m-445500249487"
+    updated = store.put("n", key, "fact 1202, corrected")
+    assert (updated.status, updated.item.version) == ("updated", 2)
+    record = {"namespace": "n", "key": key, "text": "fact 1203"}
+    assert store.import_items([record]).updated == 1
+    with pytest.raises(MemoryStoreError, match="personal data"):
+        store.put("other", key, "a new key that looks like a phone number")
+
+
+def test_metadata_changes_of_json_type_are_new_versions(store: MemoryStore) -> None:
+    store.put("n", "k", "feature flag", metadata={"enabled": True})
+    changed = store.put("n", "k", "feature flag", metadata={"enabled": 1})
+    assert changed.status == "updated"
+    item = store.get("n", "k")
+    assert item is not None
+    assert item.metadata == {"enabled": 1} and item.metadata["enabled"] is not True
+
+
+@pytest.mark.parametrize("metadata", [{"phone": 4155550134}, {"nested": [{"cell": 4155550134}]}])
+def test_numeric_metadata_that_looks_sensitive_is_refused(store: MemoryStore, metadata: dict[str, object]) -> None:
+    with pytest.raises(MemoryStoreError, match="metadata value"):
+        store.put("n", "k", "contact card", metadata=metadata)
+    assert store.put("n", "k", "contact card", metadata={"count": 3, "ratio": 0.5, "ok": True}).status == "created"
