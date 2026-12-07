@@ -219,6 +219,39 @@ def test_pattern_problem(pattern: str, refused: str | None) -> None:
         assert problem is not None and refused in problem
 
 
+@pytest.mark.parametrize(
+    ("pattern", "value"),
+    [
+        ("^[A-Z]{3}$", "USD\n"),
+        ("^(draft|final)$", "final\n"),
+        ("[0-9]$", "a1\n"),
+        ("^\\$[0-9]+$", "$12\n"),
+        ("(?i:^[a-z]+$)", "Abc\n"),
+        ("(?x)^[A-Z]{3}  # [ in a comment\n$", "USD\n"),
+    ],
+)
+def test_dollar_matches_only_at_the_end_of_the_string(pattern: str, value: str) -> None:
+    # JSON Schema patterns follow ECMA-262, where `$` never matches before a final newline.
+    assert _errors({"pattern": pattern}, value) == (f"$: does not match pattern {json.dumps(pattern)}",)
+    assert _errors({"pattern": pattern}, value.rstrip("\n")) == ()
+
+
+@pytest.mark.parametrize(
+    ("pattern", "value"),
+    [
+        ("^[$]$", "$"),
+        ("^[^]$]$", "a"),
+        ("^a\\$$", "a$"),
+        ("(?m)^[a-z]+$\\n", "abc\n"),
+        ("(?m:^[a-z]+$)\\n[0-9]", "abc\n1"),
+        ("(?# [)[]$]", "$"),
+        ("(?x)(?m:^[a-z]+  # a ) in a comment\n$)\\n[0-9]", "abc\n1"),
+    ],
+)
+def test_literal_and_multiline_dollars_keep_their_meaning(pattern: str, value: str) -> None:
+    assert _errors({"pattern": pattern}, value) == ()
+
+
 def test_pattern_subject_is_bounded() -> None:
     long_text = "a" * (MAX_PATTERN_SUBJECT_CHARS + 1)
     assert _errors({"pattern": "a"}, long_text) == (
