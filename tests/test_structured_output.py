@@ -227,6 +227,7 @@ def test_pattern_problem(pattern: str, refused: str | None) -> None:
         ("[0-9]$", "a1\n"),
         ("^\\$[0-9]+$", "$12\n"),
         ("(?i:^[a-z]+$)", "Abc\n"),
+        ("(?x)^[A-Z]{3}  # [ in a comment\n$", "USD\n"),
     ],
 )
 def test_dollar_matches_only_at_the_end_of_the_string(pattern: str, value: str) -> None:
@@ -243,6 +244,8 @@ def test_dollar_matches_only_at_the_end_of_the_string(pattern: str, value: str) 
         ("^a\\$$", "a$"),
         ("(?m)^[a-z]+$\\n", "abc\n"),
         ("(?m:^[a-z]+$)\\n[0-9]", "abc\n1"),
+        ("(?# [)[]$]", "$"),
+        ("(?x)(?m:^[a-z]+  # a ) in a comment\n$)\\n[0-9]", "abc\n1"),
     ],
 )
 def test_literal_and_multiline_dollars_keep_their_meaning(pattern: str, value: str) -> None:
