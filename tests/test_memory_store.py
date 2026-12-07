@@ -1,0 +1,310 @@
+"""Tests for the long-term memory store: CRUD, history, TTLs, search ranking, limits, and redaction."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from multi_bot_agentic.memory import (
+    SEARCH_FTS5,
+    SEARCH_LIKE,
+    MemoryLimits,
+    MemoryStore,
+    MemoryStoreError,
+    Provenance,
+    derive_key,
+    fts5_available,
+    query_words,
+)
+
+START = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+needs_fts5 = pytest.mark.skipif(not fts5_available(), reason="this SQLite build has no FTS5")
+
+
+class Clock:
+    """A settable clock for TTL tests."""
+
+    def __init__(self) -> None:
+        self.now = START
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture(params=["auto", "like"])
+def store(request: pytest.FixtureRequest, tmp_path: Path, clock: Clock) -> Iterator[MemoryStore]:
+    """A store with FTS5 when available, and one forced onto the LIKE fallback."""
+
+    memory = MemoryStore(tmp_path / "memory.sqlite", clock=clock, use_fts=None if request.param == "auto" else False)
+    try:
+        yield memory
+    finally:
+        memory.close()
+
+
+def test_put_get_update_and_history(store: MemoryStore, clock: Clock) -> None:
+    writer = Provenance("run", run_id="run-1", step=2, bot="writer", event_seq=9)
+    created = store.put("users/alice", "format", "Prefers Markdown tables", metadata={"tag": "ui"}, provenance=writer)
+    assert (created.status, created.item.version) == ("created", 1)
+    assert created.item.provenance == writer
+
+    clock.advance(5)
+    same = store.put("users/alice", "format", "Prefers Markdown tables", metadata={"tag": "ui"})
+    assert (same.status, same.item.version) == ("unchanged", 1)
+    assert same.item.provenance == writer  # the content still comes from run-1
+
+    clock.advance(5)
+    updated = store.put("users/alice", "format", "Prefers bullet lists", provenance=Provenance("cli", by="ops"))
+    assert (updated.status, updated.item.version) == ("updated", 2)
+    item = store.get("users/alice", "format")
+    assert item is not None
+    assert item.text == "Prefers bullet lists"
+    assert item.created_at < item.updated_at
+    assert item.provenance.to_dict() == {"source": "cli", "by": "ops"}
+
+    history = store.history("users/alice", "format")
+    assert [(entry.version, entry.op, entry.text) for entry in history] == [
+        (1, "put", "Prefers Markdown tables"),
+        (2, "put", "Prefers bullet lists"),
+    ]
+    assert history[0].provenance.run_id == "run-1"
+
+
+def test_delete_records_history_and_versions_continue(store: MemoryStore) -> None:
+    store.put("team", "release", "Ship on Fridays")
+    deleted = store.delete("team", "release", provenance=Provenance("cli", by="ops"))
+    assert (deleted.deleted, deleted.version) == (True, 2)
+    assert store.get("team", "release") is None
+    assert store.delete("team", "release").deleted is False
+
+    again = store.put("team", "release", "Ship on Tuesdays")
+    assert (again.status, again.item.version) == ("created", 3)
+    assert [entry.op for entry in store.history("team", "release")] == ["put", "delete", "put"]
+
+
+def test_purge_erases_the_history(store: MemoryStore) -> None:
+    store.put("team", "release", "Ship on Fridays")
+    store.put("team", "release", "Ship on Tuesdays")
+    result = store.delete("team", "release", purge=True)
+    assert (result.deleted, result.purged) == (True, 2)
+    assert store.history("team", "release") == []
+    assert store.search("team", "ship") == []
+
+
+def test_ttl_expiry_prune_and_refresh(store: MemoryStore, clock: Clock) -> None:
+    store.put("session", "token-hint", "Use the staging cluster", ttl_seconds=60)
+    store.put("session", "keep", "Never expires")
+    clock.advance(30)
+    refreshed = store.put("session", "token-hint", "Use the staging cluster", ttl_seconds=60)
+    assert refreshed.status == "unchanged"
+    assert refreshed.item.expires_at == (START + timedelta(seconds=90)).isoformat(timespec="microseconds")
+
+    clock.advance(59)
+    assert store.get("session", "token-hint") is not None
+    clock.advance(2)
+    assert store.get("session", "token-hint") is None
+    assert store.get("session", "token-hint", include_expired=True) is not None
+    assert store.search("session", "staging cluster") == []
+    assert [item.key for item in store.list_items("session")] == ["keep"]
+
+    assert [item.key for item in store.prune(dry_run=True)] == ["token-hint"]
+    assert store.get("session", "token-hint", include_expired=True) is not None
+    assert [item.key for item in store.prune()] == ["token-hint"]
+    assert store.get("session", "token-hint", include_expired=True) is None
+    assert store.history("session", "token-hint") == []  # retention erases the history too
+    assert store.prune() == []
+
+
+def test_update_without_ttl_keeps_the_expiry_and_expired_keys_are_recreated(store: MemoryStore, clock: Clock) -> None:
+    first = store.put("session", "note", "draft one", ttl_seconds=100)
+    second = store.put("session", "note", "draft two")
+    assert second.item.expires_at == first.item.expires_at
+    clock.advance(101)
+    recreated = store.put("session", "note", "draft three")
+    assert (recreated.status, recreated.item.version, recreated.item.expires_at) == ("created", 3, None)
+
+
+def test_search_is_scoped_ranked_and_deterministic(store: MemoryStore, clock: Clock) -> None:
+    store.put("users/alice/prefs", "format", "Alice prefers answers as Markdown tables")
+    clock.advance(1)
+    store.put("users/alice/prefs", "tone", "Alice prefers a formal tone in answers")
+    clock.advance(1)
+    store.put("users/bob", "format", "Bob prefers answers as Markdown tables")
+    clock.advance(1)
+    store.put("users/alice", "editor", "Alice uses vim keybindings")
+
+    hits = store.search("users/alice", "markdown tables answers")
+    assert [hit.item.key for hit in hits] == ["format", "tone"]  # bob is outside the prefix
+    assert hits[0].score > hits[1].score
+    assert [hit.rank for hit in hits] == [1, 2]
+    assert [(hit.item.namespace, hit.item.key) for hit in store.search("", "markdown tables")] == [
+        ("users/bob", "format"),  # equal relevance: the newest update wins the tie
+        ("users/alice/prefs", "format"),
+    ]
+    again = [(hit.item.namespace, hit.item.key, hit.score) for hit in store.search("", "markdown tables")]
+    assert again == [(hit.item.namespace, hit.item.key, hit.score) for hit in store.search("", "markdown tables")]
+    assert len(store.search("", "prefers", limit=2)) == 2
+    assert store.search("users/carol", "markdown") == []
+
+
+def test_search_ties_fall_back_to_namespace_and_key(store: MemoryStore) -> None:
+    for key in ("b", "a", "c"):
+        store.put("tie", key, "identical memory text")
+    assert [hit.item.key for hit in store.search("tie", "identical")] == ["a", "b", "c"]
+
+
+def test_query_words_drop_stopwords_unless_nothing_else_is_left() -> None:
+    assert query_words("What does the user PREFER?") == ("user", "prefer")
+    assert query_words("what is it") == ("what", "is", "it")
+    assert query_words("!!!") == ()
+
+
+def test_search_refuses_empty_queries_and_bad_limits(store: MemoryStore) -> None:
+    with pytest.raises(MemoryStoreError, match="no words"):
+        store.search("", "?!")
+    with pytest.raises(MemoryStoreError, match="limit"):
+        store.search("", "x", limit=0)
+    with pytest.raises(MemoryStoreError, match="limit"):
+        store.search("", "x", limit=21)
+
+
+@needs_fts5
+def test_fts5_mode_stems_words(tmp_path: Path) -> None:
+    with MemoryStore(tmp_path / "memory.sqlite") as memory:
+        assert memory.search_mode == SEARCH_FTS5
+        memory.put("u", "pref", "The user preferred concise summaries")
+        assert [hit.item.key for hit in memory.search("u", "prefers summary")] == ["pref"]
+
+
+def test_like_fallback_matches_whole_words_and_plurals(tmp_path: Path) -> None:
+    with MemoryStore(tmp_path / "memory.sqlite", use_fts=False) as memory:
+        assert memory.search_mode == SEARCH_LIKE
+        memory.put("u", "pref", "The user prefers tables")
+        memory.put("u", "other", "Stable builds only")  # contains "table" only inside a word
+        assert [hit.item.key for hit in memory.search("u", "table")] == ["pref"]
+        assert [hit.item.key for hit in memory.search("u", "PREFER tables")] == ["pref"]
+
+
+@needs_fts5
+def test_fts_index_is_rebuilt_after_writes_without_fts5(tmp_path: Path) -> None:
+    path = tmp_path / "memory.sqlite"
+    with MemoryStore(path) as memory:
+        memory.put("u", "first", "alpha fact")
+    with MemoryStore(path, use_fts=False) as memory:
+        memory.put("u", "second", "beta fact")
+        memory.delete("u", "first")
+    with MemoryStore(path) as memory:
+        assert [hit.item.key for hit in memory.search("u", "alpha beta")] == ["second"]
+
+
+def test_writes_are_redacted_and_sensitive_identifiers_refused(store: MemoryStore) -> None:
+    result = store.put(
+        "users/alice",
+        "contact",
+        "Email alice@example.com or call 415-555-0134; key sk-abcdefghijklmnopqrstu",
+        metadata={"owner": "bob@example.com", "nested": ["ssn 123-45-6789"], "n": 3},
+    )
+    assert result.item.text == "Email [EMAIL] or call [PHONE]; key [TOKEN]"
+    assert result.item.metadata == {"n": 3, "nested": ["ssn [SSN]"], "owner": "[EMAIL]"}
+    assert result.redactions.to_dict() == {"count": 5, "categories": ["email", "phone", "ssn", "token"]}
+    assert store.history("users/alice", "contact")[0].text == result.item.text
+    with pytest.raises(MemoryStoreError, match="personal data"):
+        store.put("users/alice", "415-555-0134", "x")
+    with pytest.raises(MemoryStoreError, match="personal data"):
+        store.put("users/555-123-4567", "k", "x")
+    assert store.list_items() == [result.item]
+
+
+@pytest.mark.parametrize(
+    ("namespace", "key", "message"),
+    [
+        ("", "k", "invalid namespace"),
+        ("a//b", "k", "invalid namespace"),
+        ("/".join(["x"] * 9), "k", "invalid namespace"),
+        ("with space", "k", "invalid namespace"),
+        ("ok", "", "invalid key"),
+        ("ok", "a/b", "invalid key"),
+        ("ok", "x" * 129, "invalid key"),
+    ],
+)
+def test_invalid_namespaces_and_keys_are_refused(store: MemoryStore, namespace: str, key: str, message: str) -> None:
+    with pytest.raises(MemoryStoreError, match=message):
+        store.put(namespace, key, "text")
+
+
+def test_limits_are_enforced(tmp_path: Path) -> None:
+    limits = MemoryLimits(max_text_chars=20, max_metadata_bytes=20, max_items_per_namespace=2, max_ttl_seconds=60)
+    with MemoryStore(tmp_path / "memory.sqlite", limits=limits) as memory:
+        with pytest.raises(MemoryStoreError, match="the limit is 20"):
+            memory.put("n", "k", "x" * 21)
+        with pytest.raises(MemoryStoreError, match="metadata is"):
+            memory.put("n", "k", "x", metadata={"long": "y" * 30})
+        with pytest.raises(MemoryStoreError, match="metadata must be a JSON object"):
+            memory.put("n", "k", "x", metadata=["not", "an", "object"])  # type: ignore[arg-type]
+        with pytest.raises(MemoryStoreError, match="ttl_seconds"):
+            memory.put("n", "k", "x", ttl_seconds=61)
+        with pytest.raises(MemoryStoreError, match="ttl_seconds"):
+            memory.put("n", "k", "x", ttl_seconds=0)
+        with pytest.raises(MemoryStoreError, match="non-empty"):
+            memory.put("n", "k", "   ")
+        memory.put("n", "one", "1")
+        memory.put("n", "two", "2")
+        with pytest.raises(MemoryStoreError, match="already holds 2 items"):
+            memory.put("n", "three", "3")
+        assert memory.put("n", "two", "2 again").status == "updated"  # updates are not new items
+        assert memory.put("other", "three", "3").status == "created"
+    with pytest.raises(ValueError, match="max_results"):
+        MemoryLimits(max_results=0)
+
+
+def test_derived_keys_are_stable(store: MemoryStore) -> None:
+    first = store.put("notes", None, "  Remember the launch date  ")
+    assert first.item.key == derive_key("Remember the launch date")
+    assert store.put("notes", None, "Remember the launch date").status == "unchanged"
+
+
+def test_export_import_round_trip_is_all_or_nothing(tmp_path: Path, clock: Clock) -> None:
+    with MemoryStore(tmp_path / "source.sqlite", clock=clock) as source:
+        source.put("users/alice", "format", "Markdown tables", metadata={"tag": "ui"}, ttl_seconds=3600)
+        source.put("users/bob", "format", "Plain text")
+        records = source.export_items()
+    assert [record["key"] for record in records] == ["format", "format"]
+
+    with MemoryStore(tmp_path / "target.sqlite", clock=clock) as target:
+        summary = target.import_items(records, provenance=Provenance("import", by="ops"))
+        assert summary.to_dict() == {"created": 2, "updated": 0, "unchanged": 0, "skipped_expired": 0, "redactions": 0}
+        item = target.get("users/alice", "format")
+        assert item is not None
+        assert (item.metadata, item.expires_at, item.provenance.by) == ({"tag": "ui"}, records[0]["expires_at"], "ops")
+        assert target.import_items(records).unchanged == 2
+
+        bad = [*records, {"namespace": "users/carol", "key": "k"}]
+        with pytest.raises(MemoryStoreError, match="record 3: text must be a non-empty string"):
+            target.import_items(bad)
+        expired = {"namespace": "x", "key": "k", "text": "old", "expires_at": "2000-01-01T00:00:00Z"}
+        assert target.import_items([expired]).skipped_expired == 1
+        assert [item.namespace for item in target.list_items()] == ["users/alice", "users/bob"]
+
+
+def test_newer_schema_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "memory.sqlite"
+    MemoryStore(path).close()
+    import sqlite3
+
+    connection = sqlite3.connect(path)
+    connection.execute("PRAGMA user_version = 99")
+    connection.commit()
+    connection.close()
+    with pytest.raises(MemoryStoreError, match="schema version 99"):
+        MemoryStore(path)
