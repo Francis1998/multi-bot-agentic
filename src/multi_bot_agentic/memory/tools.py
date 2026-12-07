@@ -45,6 +45,9 @@ DEFAULT_NAMESPACE: Final[str] = "default"
 DEFAULT_SEARCH_LIMIT: Final[int] = 5
 # A hit is rendered as "- [<namespace>#<key> v<version> ...] <text>" (see hit_texts).
 HIT_PREFIX: Final[str] = "- ["
+# Placeholder ids that are not safe namespace segments are encoded as this prefix and 24 letters (see _segment).
+ENCODED_ID_PREFIX: Final[str] = "x--"
+_HEX_TO_LETTERS: Final[dict[int, int]] = str.maketrans("0123456789abcdef", "abcdefghijklmnop")
 _PLACEHOLDER: Final[re.Pattern[str]] = re.compile(r"\{([^{}]*)\}")
 _PLACEHOLDERS: Final[frozenset[str]] = frozenset({"bot", "run"})
 _PATTERN_CHARS: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.*?!\[\]/-]{1,200}$")
@@ -120,9 +123,9 @@ class MemoryScope:
 
     Patterns are namespace paths or ``fnmatch`` globs; a pattern also covers the namespaces below it
     (``agents/{bot}`` covers ``agents/writer/notes``) and ``*`` covers everything. ``{bot}`` expands to the
-    active bot id (``default`` without bots) and ``{run}`` to the run id, verbatim; a call whose id is not a
-    safe namespace segment (1-64 letters, digits, ``_``, ``.``, ``-``, no personal data) is refused, so two ids
-    never share a namespace.
+    active bot id (``default`` without bots) and ``{run}`` to the run id: verbatim when the id is a safe namespace
+    segment (1-64 letters, digits, ``_``, ``.``, ``-``, nothing that looks like personal data), else as
+    ``x--`` and 24 letters derived from its SHA-256, so two ids never share a namespace.
 
     Attributes:
         namespace: Namespace a call without ``namespace`` uses (may contain placeholders).
@@ -204,9 +207,11 @@ class MemoryOutcome:
 class RecordedReads:
     """Memory reads a fork reuses instead of querying the live store.
 
-    Holds the successful ``memory_read`` events of the source run after the fork point, queued per request
-    (tool and arguments) in recorded order. A read the fork repeats gets the next recorded result for the
-    same request; other reads, and reads of a namespace the fork itself changed, query the live store.
+    Holds the source run's ``memory_read`` events after the fork point that succeeded or failed in the store
+    (``error``), queued per request (tool and arguments) in recorded order; refused and invalid reads are not
+    reused, because the fork's own scope and validation decide those. A read the fork repeats gets the next
+    recorded result for the same request; other reads, and reads of a namespace the fork itself changed, query
+    the live store.
 
     Args:
         source_run_id: Run the reads were recorded in.
@@ -220,9 +225,10 @@ class RecordedReads:
         for event in events:
             payload = event.payload
             key = payload.get("request_key")
-            if event.event_type != EventType.MEMORY_READ.value or payload.get("status") != "ok":
+            if event.event_type != EventType.MEMORY_READ.value or not isinstance(key, str):
                 continue
-            if isinstance(key, str) and isinstance(payload.get("hits"), list):
+            succeeded = payload.get("status") == "ok" and isinstance(payload.get("hits"), list)
+            if succeeded or payload.get("status") == "error":
                 self._queues.setdefault(key, deque()).append(event)
 
     def __len__(self) -> int:
@@ -304,7 +310,13 @@ class MemoryToolkit:
         if tool not in self.tool_names:
             raise ValueError(f"not a memory tool: {tool}")
         event_type = EventType.MEMORY_READ if tool in READ_TOOLS else EventType.MEMORY_WRITE
-        base: dict[str, Any] = {"tool": tool, "op": tool.removeprefix("memory_"), "bot": context.bot}
+        # Each event records the store and scope it ran with, so a resume with other settings stays auditable.
+        base: dict[str, Any] = {
+            "tool": tool,
+            "op": tool.removeprefix("memory_"),
+            "bot": context.bot,
+            "config": self.describe(),
+        }
         if context.step is not None:
             base["step"] = context.step
         reading = event_type is EventType.MEMORY_READ
@@ -348,23 +360,28 @@ class MemoryToolkit:
         else:
             request["key"] = args["key"]
         key = request_key(tool, request)
-        event = base | {"request": request, "request_key": key, "status": "ok"}
+        event = base | {"request": request, "request_key": key}
         pinned = recorded.take(key, namespace) if recorded is not None else None
         if recorded is not None and pinned is not None:
+            event |= {"source": "recorded", "recorded_from": {"run_id": recorded.source_run_id, "seq": pinned.seq}}
+            if pinned.payload.get("status") == "error":
+                # The source's decisions followed this failure, so the fork gets the same one.
+                message = str(pinned.payload.get("error") or "memory store error")
+                return _failed(tool, EventType.MEMORY_READ, event, "error", message)
             hits = [dict(hit) for hit in pinned.payload["hits"] if isinstance(hit, dict)]
-            event |= {
-                "source": "recorded",
-                "recorded_from": {"run_id": recorded.source_run_id, "seq": pinned.seq},
-                "search": pinned.payload.get("search"),
-            }
+            event |= {"status": "ok", "search": pinned.payload.get("search")}
         else:
-            if tool == MEMORY_SEARCH:
-                found = self.store.search(namespace, request["query"], limit=request["limit"])
-                hits = [hit.to_dict() for hit in found]
-            else:
-                item = self.store.get(namespace, request["key"])
-                hits = [item.to_dict()] if item is not None else []
-            event |= {"source": "live", "search": self.store.search_mode}
+            event["source"] = "live"
+            try:
+                if tool == MEMORY_SEARCH:
+                    found = self.store.search(namespace, request["query"], limit=request["limit"])
+                    hits = [hit.to_dict() for hit in found]
+                else:
+                    item = self.store.get(namespace, request["key"])
+                    hits = [item.to_dict()] if item is not None else []
+            except sqlite3.Error as error:
+                return _failed(tool, EventType.MEMORY_READ, event, "error", f"memory store error: {error}")
+            event |= {"status": "ok", "search": self.store.search_mode}
         event["hits"] = hits
         summary = {
             "op": base["op"],
@@ -471,10 +488,14 @@ def parse_arguments(tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
     """
 
     schema = INPUT_SCHEMAS[tool]
-    try:
-        args = coerce_arguments(arguments, schema)
-    except McpArgumentError as error:
-        raise MemoryStoreError(str(error)) from error
+    if set(arguments) == {"text"} and not isinstance(arguments["text"], str):
+        # A TOOL: payload is always text, so this is a direct call's structured argument: keep its type.
+        args = dict(arguments)
+    else:
+        try:
+            args = coerce_arguments(arguments, schema)
+        except McpArgumentError as error:
+            raise MemoryStoreError(str(error)) from error
     properties: Mapping[str, Any] = schema["properties"]
     unknown = sorted(set(args) - set(properties))
     if unknown:
@@ -572,25 +593,23 @@ def _expand(template: str, context: MemoryCallContext) -> str:
 
 
 def _segment(value: str | None, name: str) -> str:
-    """Return a bot or run id as one namespace segment, used verbatim so distinct ids never share a namespace.
+    """Return a bot or run id as one namespace segment; distinct ids always get distinct segments.
 
-    Raises:
-        MemoryStoreError: If the id is not 1-64 letters, digits, ``_``, ``.``, ``-``, or looks like personal
-            data (it would be refused as a namespace).
+    A safe id (1-64 letters, digits, ``_``, ``.``, ``-`` that does not look like personal data, and does not
+    start with the reserved ``x--``) is used verbatim. Any other id becomes ``x--`` and 24 letters ``a``-``p``
+    spelling 96 bits of its SHA-256: stable, valid, never flagged as personal data, and never equal to a
+    verbatim id.
     """
 
     if value is None:
         return DEFAULT_NAMESPACE
-    try:
-        if "/" in value:
-            raise MemoryStoreError("contains '/'")
-        validate_namespace(value)
-    except MemoryStoreError as error:
-        raise MemoryStoreError(
-            f"this {name} id cannot be used in a {{{name}}} namespace: use 1-64 letters, digits, '_', '.', '-' "
-            "and no personal data"
-        ) from error
-    return value
+    if not value.startswith(ENCODED_ID_PREFIX) and "/" not in value:
+        try:
+            return validate_namespace(value)
+        except MemoryStoreError:
+            pass
+    digest = hashlib.sha256(f"{name}:{value}".encode()).hexdigest()[:24]
+    return ENCODED_ID_PREFIX + digest.translate(_HEX_TO_LETTERS)
 
 
 def _in_scope(namespace: str, patterns: Sequence[str], context: MemoryCallContext) -> bool:
@@ -641,7 +660,13 @@ def memory_summary(events: Sequence[EventRecord], *, inherited_through_seq: int 
     reads = [event.payload for event in own if event.event_type == EventType.MEMORY_READ.value]
     writes = [event.payload for event in own if event.event_type == EventType.MEMORY_WRITE.value]
     statuses = [str(payload.get("status")) for payload in (*reads, *writes)]
-    return {
+    # Calls made with another store or scope than the run recorded (a resume with other --memory-* settings).
+    used: list[Any] = []
+    for payload in (*reads, *writes):
+        called_with = payload.get("config")
+        if isinstance(called_with, dict) and called_with != config and called_with not in used:
+            used.append(called_with)
+    summary: dict[str, Any] = {
         "config": config,
         "reads": len(reads),
         "recorded_reads": sum(1 for payload in reads if payload.get("source") == "recorded"),
@@ -652,3 +677,6 @@ def memory_summary(events: Sequence[EventRecord], *, inherited_through_seq: int 
         "failed": statuses.count("invalid") + statuses.count("error"),
         "namespaces": sorted({str(payload["namespace"]) for payload in (*reads, *writes) if payload.get("namespace")}),
     }
+    if used:
+        summary["configs_used"] = used
+    return summary
