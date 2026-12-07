@@ -90,8 +90,10 @@ def open_memory(args: argparse.Namespace, event_log: Path, *, dry_run: bool = Fa
         if given:
             raise ValueError(f"{given[0]} needs --memory-db PATH (or {MEMORY_DB_ENV})")
         return None
-    if _same_file(database, event_log):
-        raise ValueError(f"--memory-db {database} is the event log; keep long-term memory in its own file")
+    if any(_same_file(mine, theirs) for mine in _sqlite_files(database) for theirs in _sqlite_files(event_log)):
+        raise ValueError(
+            f"--memory-db {database} is the event log or one of its SQLite files; keep long-term memory in its own file"
+        )
     scope = scope_from_settings(
         namespace=args.memory_namespace,
         read=args.memory_read,
@@ -99,6 +101,20 @@ def open_memory(args: argparse.Namespace, event_log: Path, *, dry_run: bool = Fa
         ttl_seconds=args.memory_ttl_seconds,
     )
     return MemoryToolkit(open_store(Path(":memory:") if dry_run else database), scope)
+
+
+def check_output_not_memory(path: Path | None, args: argparse.Namespace, flag: str = "--output-file") -> None:
+    """Refuse an output file that names the memory store (``--memory-db``, ``MULTIBOT_MEMORY_DB``) or its SQLite files.
+
+    Raises:
+        ValueError: If writing ``path`` would overwrite the memory store.
+    """
+
+    database = getattr(args, "memory_db", None) or _env_path(MEMORY_DB_ENV)
+    if path is None or database is None:
+        return
+    if any(_same_file(path, candidate) for candidate in _sqlite_files(database)):
+        raise ValueError(f"{flag} {path} is the memory store or one of its SQLite files; choose another path")
 
 
 def scope_from_settings(
@@ -170,6 +186,12 @@ def _env_path(name: str) -> Path | None:
     return Path(value) if value else None
 
 
+def _sqlite_files(path: Path) -> set[Path]:
+    """Return a SQLite database path with the files SQLite keeps beside it (also beside a symlink's target)."""
+
+    return {Path(f"{base}{suffix}") for base in (path, path.resolve()) for suffix in ("", "-wal", "-shm", "-journal")}
+
+
 def _same_file(first: Path, second: Path) -> bool:
     """Return whether two paths name the same file (existing or not)."""
 
@@ -179,12 +201,18 @@ def _same_file(first: Path, second: Path) -> bool:
 
 
 def _patterns(values: Sequence[str] | None, env: str, flag: str) -> tuple[str, ...]:
-    """Split comma-separated scope patterns from flags (or the environment); ``*`` when none are set."""
+    """Split comma-separated scope patterns from flags (or the environment); ``*`` when none are set.
 
-    source = values if values is not None else [os.getenv(env, "")]
+    A flag or a non-blank variable that names no pattern (``,``) is an error, never "everything".
+    """
+
+    raw = os.getenv(env, "")
+    source = values if values is not None else [raw]
     patterns = tuple(dict.fromkeys(item.strip() for value in source for item in value.split(",") if item.strip()))
     if values is not None and not patterns:
         raise ValueError(f"{flag} needs at least one namespace or pattern")
+    if values is None and raw.strip() and not patterns:
+        raise ValueError(f"{env} has no namespace or pattern; unset it or name at least one")
     return patterns or ("*",)
 
 

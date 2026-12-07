@@ -44,6 +44,7 @@ from multi_bot_agentic.mcp import McpConfigError, McpServerStatus, McpToolset, l
 from multi_bot_agentic.memory.cli import (
     add_memory_flags,
     add_memory_parser,
+    check_output_not_memory,
     memory_command,
     memory_event_detail,
     open_memory,
@@ -506,6 +507,7 @@ def run_command(args: argparse.Namespace) -> int:
     )
     try:
         check_output_file(args.output_file, config.event_log)
+        check_output_not_memory(args.output_file, args)
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -813,6 +815,7 @@ def resume_command(args: argparse.Namespace) -> int:
     try:
         approvals = approval_flag_values(args.require_approval)
         check_output_file(args.output_file, args.event_log)
+        check_output_not_memory(args.output_file, args)
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -1405,6 +1408,7 @@ def fork_command(args: argparse.Namespace) -> int:
         )
         bots: dict[str, BotSpec] = load_bot_registry(args.bots) if args.bots is not None else {}
         check_output_file(args.output_file, path)
+        check_output_not_memory(args.output_file, args)
         output_schema = OutputSchema.load(args.output_schema) if args.output_schema is not None else None
         prices = config.price_table()
     except (BotRegistryError, ValueError) as error:

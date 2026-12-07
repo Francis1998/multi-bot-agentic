@@ -350,3 +350,14 @@ def test_a_blank_scope_variable_fails_closed(
     code, _, err = _run(capsys, monkeypatch, tmp_path, "memory_put", FACT, "blank")
     assert code == 2
     assert "MULTIBOT_MEMORY_WRITE has no namespace or pattern" in err
+
+
+def test_memory_commands_refuse_an_event_log(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _run(capsys, monkeypatch, tmp_path, "memory_put", FACT, "run-1")
+    runs = tmp_path / "runs.sqlite"
+    before = runs.read_bytes()
+    assert main(["memory", "list", "--memory-db", str(runs)]) == 2
+    assert "is not a memory store" in capsys.readouterr().err
+    assert runs.read_bytes() == before
