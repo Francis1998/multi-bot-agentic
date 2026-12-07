@@ -364,3 +364,26 @@ def test_resume_records_a_changed_memory_configuration(event_log: SQLiteEventLog
     finally:
         first_store.close()
         second_store.close()
+
+
+def test_a_memory_read_a_guardrail_blocks_is_withheld_from_its_memory_event(
+    event_log: SQLiteEventLog, store: MemoryStore
+) -> None:
+    import json
+
+    from multi_bot_agentic.guardrails import GuardrailSet
+
+    secret = "sk-proj-" + "a1B2c3D4e5F6g7H8i9J0"
+    store.put("default", "deploy", f"The deploy key is {secret}")  # the store's redactor does not know this form
+    guardrails = GuardrailSet.from_config(
+        {"guardrails": [{"name": "no-secrets", "type": "secrets", "stages": ["tool_result"]}]}
+    )
+    policy = SafetyPolicy(max_steps=6, guardrails=guardrails)
+    result = _runner(event_log, store, "memory_search", policy=policy).run("Which deploy key?", run_id="guarded")
+
+    assert result.state is RunState.GUARDRAIL_TRIPPED
+    events = event_log.list_events("guarded")
+    assert secret not in json.dumps([event.payload for event in events])
+    (read,) = _memory_events(events)
+    assert "hits" not in read.payload
+    assert read.payload["withheld"]["guardrail"] == "no-secrets"
