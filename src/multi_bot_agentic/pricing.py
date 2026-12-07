@@ -5,6 +5,10 @@ from the vendors' pricing pages. Only model ids the adapters already document ar
 without a price is *unpriced*: its cost stays ``None`` with a note, never a guess. A cost the
 provider reports itself (Claude Code's ``total_cost_usd``) wins over the table.
 
+A deprecated model id stays priced while its vendor still serves and bills it, and every call priced
+for it carries a lifecycle note: ``gemini-4-argon`` (deprecated 2026-12-01) is served by
+``gemini-4-carbon`` from 2026-12-15 at Carbon's rates, which equal Argon's list price.
+
 ``MULTIBOT_PRICES_FILE`` adds or replaces entries, for models the table lacks or negotiated rates::
 
     {"models": {"gemini-3.8-flash": {"input": 0.5, "output": 3.0, "cached_input": 0.05}}}
@@ -22,10 +26,10 @@ from typing import Any, Final
 
 from multi_bot_agentic.models import Usage
 
-PRICES_VERIFIED: Final[str] = "2026-11-26"
+PRICES_VERIFIED: Final[str] = "2026-12-06"
 OPENAI_PRICING: Final[str] = "https://developers.openai.com/api/docs/pricing"
 GEMINI_NEON_PRICING: Final[str] = "https://aistudio.google.com/docs/models/gemini-4-neon"
-GEMINI_PRICING: Final[str] = "https://aistudio.google.com/docs/changelog"
+GEMINI_PRICING: Final[str] = "https://aistudio.google.com/docs/pricing"
 KIMI_PRICING: Final[str] = "https://www.kimi.ai/resources/kimi-k3-1-pro-pricing"
 # GPT-6.2 requests with more than 272K input tokens pay 2x input and cached rates and 1.5x output.
 GPT_6_2_LONG_CONTEXT_ABOVE: Final[int] = 272_000
@@ -69,6 +73,7 @@ class ModelPrice:
         source: Where the price comes from (URL, or the price file path for overrides).
         rates: Rates in ascending ``effective_from`` order.
         verified: Day the built-in price was checked against ``source``; ``None`` for overrides.
+        note: Lifecycle note added to every call priced for this model, such as a deprecation.
     """
 
     model: str
@@ -76,6 +81,7 @@ class ModelPrice:
     source: str
     rates: tuple[PriceRate, ...]
     verified: str | None = PRICES_VERIFIED
+    note: str | None = None
 
     def rate_on(self, day: date) -> PriceRate | None:
         """Return the rate in effect on ``day``, or ``None`` before the first one."""
@@ -105,16 +111,26 @@ BUILTIN_PRICES: Final[tuple[ModelPrice, ...]] = (
     _gpt_6_2("gpt-6.2-sol", 2.00, 0.10, 10.00),
     _gpt_6_2("gpt-6.2-astra", 8.00, 0.40, 40.00),
     ModelPrice("gemini-4-neon", "google", GEMINI_NEON_PRICING, (PriceRate(3.00, 15.00, cached_input=0.15),)),
-    # Paid-tier rates; the free tier is not billed.
-    ModelPrice("gemini-4-hydrogen", "google", GEMINI_PRICING, (PriceRate(1.50, 7.50),)),
+    # Paid-tier rates; the free tier is not billed. Gemini 4 caching is implicit only.
+    ModelPrice("gemini-4-hydrogen", "google", GEMINI_PRICING, (PriceRate(1.50, 7.50, cached_input=0.075),)),
     # Introductory price through 2026-11-30, list price from 2026-12-01.
     ModelPrice(
         "gemini-4-carbon",
         "google",
         GEMINI_PRICING,
-        (PriceRate(2.00, 10.00), PriceRate(4.00, 20.00, effective_from=date(2026, 12, 1))),
+        (PriceRate(2.00, 10.00), PriceRate(4.00, 20.00, cached_input=0.20, effective_from=date(2026, 12, 1))),
     ),
-    ModelPrice("kimi-k3.1-pro", "moonshot", KIMI_PRICING, (PriceRate(2.00, 10.00),)),
+    # Deprecated 2026-12-01 at Carbon's list price; its introductory price is not in the table, so earlier
+    # calls stay unpriced.
+    ModelPrice(
+        "gemini-4-argon",
+        "google",
+        GEMINI_PRICING,
+        (PriceRate(4.00, 20.00, cached_input=0.20, effective_from=date(2026, 12, 1)),),
+        note="gemini-4-argon is deprecated (2026-12-01): from 2026-12-15 Google serves it with gemini-4-carbon "
+        "at the same rates",
+    ),
+    ModelPrice("kimi-k3.1-pro", "moonshot", KIMI_PRICING, (PriceRate(2.00, 10.00, cached_input=0.20),)),
     # The offline fake provider is never billed.
     ModelPrice("fake", "multi-bot-agentic", "offline fake provider", (PriceRate(0.0, 0.0, cached_input=0.0),)),
 )
@@ -258,6 +274,8 @@ def price_call(
         cached_rate = input_rate
         if cached:
             notes.append("no cached-input rate published; cached tokens priced at the input rate (upper bound)")
+    if price.note:
+        notes.append(price.note)
     usd = ((usage.input_tokens - cached) * input_rate + cached * cached_rate + usage.output_tokens * output_rate) / (
         _PER_MILLION
     )
