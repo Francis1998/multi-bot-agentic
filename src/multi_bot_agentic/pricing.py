@@ -73,7 +73,8 @@ class ModelPrice:
         source: Where the price comes from (URL, or the price file path for overrides).
         rates: Rates in ascending ``effective_from`` order.
         verified: Day the built-in price was checked against ``source``; ``None`` for overrides.
-        note: Lifecycle note added to every call priced for this model, such as a deprecation.
+        note: Lifecycle note added to every call priced for this model, such as a deprecation. A price-file
+            entry for the model keeps the built-in note.
     """
 
     model: str
@@ -134,6 +135,7 @@ BUILTIN_PRICES: Final[tuple[ModelPrice, ...]] = (
     # The offline fake provider is never billed.
     ModelPrice("fake", "multi-bot-agentic", "offline fake provider", (PriceRate(0.0, 0.0, cached_input=0.0),)),
 )
+_NOTES: Final[dict[str, str]] = {price.model: price.note for price in BUILTIN_PRICES if price.note}
 
 
 class PriceTable:
@@ -180,7 +182,7 @@ class PriceTable:
 
 
 def _override(path: Path, model: str, entry: Any) -> ModelPrice:
-    """Parse one ``models`` entry of a price file."""
+    """Parse one ``models`` entry of a price file; it keeps the built-in lifecycle note of its model."""
 
     if not model.strip() or not isinstance(entry, dict):
         raise PriceTableError(f"price file {path}: entry {model!r} must be an object with input and output rates")
@@ -195,7 +197,7 @@ def _override(path: Path, model: str, entry: Any) -> ModelPrice:
     rate = PriceRate(input=rates["input"], output=rates["output"], cached_input=rates.get("cached_input"))
     source = str(entry.get("source") or path)
     vendor = str(entry.get("vendor") or "custom")
-    return ModelPrice(model=model, vendor=vendor, source=source, rates=(rate,), verified=None)
+    return ModelPrice(model=model, vendor=vendor, source=source, rates=(rate,), verified=None, note=_NOTES.get(model))
 
 
 @dataclass(frozen=True)

@@ -152,7 +152,7 @@
   Gemini 4 Carbon, which Google keeps billing after it routes Argon to Carbon on 2026-12-15; earlier calls stay
   unpriced because Argon's introductory price is not in the table. A price entry can now carry a lifecycle note, and
   every priced Argon call records `gemini-4-argon is deprecated (2026-12-01): from 2026-12-15 Google serves it with
-  gemini-4-carbon at the same rates` in `cost.notes`.
+  gemini-4-carbon at the same rates` in `cost.notes`, also when a `MULTIBOT_PRICES_FILE` entry replaces its rate.
 - Cache hits on Gemini 4 Carbon (from 2026-12-01), Gemini 4 Hydrogen, and Kimi K3.1 Pro are priced at their published
   cached-input rates ($0.20, $0.075, and $0.20 per 1M tokens, verified 2026-12-06) instead of at the full input rate
   as an upper bound. Gemini 4 implicit cache hits are more frequent since durable (SSD) caching for up to 12 hours

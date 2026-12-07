@@ -407,8 +407,9 @@ optional:
 }
 ```
 
-An entry from the file replaces the built-in entry of the same model entirely (including its long-context rule).
-`run`, `resume`, and `fork` refuse an unreadable file or an invalid entry with exit code 2 before anything is
+An entry from the file replaces the built-in entry of the same model entirely (including its long-context rule),
+except for its lifecycle note: an entry for the deprecated `gemini-4-argon` still records the deprecation in
+`cost.notes`. `run`, `resume`, and `fork` refuse an unreadable file or an invalid entry with exit code 2 before anything is
 written.
 
 ## Python API
