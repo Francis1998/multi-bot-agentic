@@ -216,12 +216,18 @@ def _pointer(path: str, token: str) -> str:
 
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-# ``{2}``, ``{2,}``, ``{2,5}``, and, as in ``re``, ``{,5}`` and ``{,}`` (``{}`` is literal text).
-_BRACE_QUANTIFIER = re.compile(r"\{(\d*)(,(\d*))?\}")
+# ``{2}``, ``{2,}``, ``{2,5}``, and, as in ``re``, ``{,5}`` and ``{,}``. ``re`` reads only ASCII
+# digits there, and ``{}`` is literal text.
+_BRACE_QUANTIFIER = re.compile(r"\{([0-9]*)(,([0-9]*))?\}")
 # An inline-flag construct: ``(?m)``, a scoped group such as ``(?i-m:``, or a plain ``(?:``.
 _INLINE_FLAGS = re.compile(r"\(\?([aiLmsux]*)(?:-([imsx]*))?([:)])")
 # What ``re`` skips as whitespace in verbose mode (outside character classes).
 _VERBOSE_WHITESPACE: Final[frozenset[str]] = frozenset(" \t\n\r\v\f")
+# Why pattern_problem refuses a pattern's shape.
+_BACKREFERENCE: Final[str] = "uses a backreference, which is not supported"
+_VARIABLE_GROUP_REPEATED: Final[str] = (
+    "repeats a group whose content varies in length (such as (a+)+ or (a|ab)*), which can backtrack catastrophically"
+)
 _LOCAL_REF = re.compile(r"#(?:/(?:[^~/]|~[01])*)*")
 # Longest error message kept (paths and previews come from model output).
 _MAX_ERROR_CHARS: Final[int] = 300
@@ -257,9 +263,11 @@ def _shape_problem(pattern: str, *, verbose: bool) -> str | None:
     """Scan ``pattern`` for :func:`pattern_problem`, with verbose mode on outside groups when ``verbose`` is true.
 
     Verbose mode switched on by global flags covers the whole pattern: like ``re`` on Python 3.10,
-    which still accepts global flags mid-pattern, the scan then starts over in verbose mode.
+    which still accepts global flags mid-pattern, the scan then starts over in verbose mode, so a
+    problem found before such flags only counts when the scan does not start over.
     """
 
+    problem: str | None = None
     # Per open group (index 0 is the whole pattern): can its content vary in length, and is
     # verbose mode on inside it?
     variable: list[bool] = [False]
@@ -289,13 +297,13 @@ def _shape_problem(pattern: str, *, verbose: bool) -> str | None:
         quantifier = _quantifier_at(pattern, index)
         if char == "\\":
             if index + 1 < length and pattern[index + 1] in "123456789":
-                return "uses a backreference, which is not supported"
+                problem = problem or _BACKREFERENCE
             index += 2
         elif char == "[":
             index = _class_end(pattern, index)
         elif char == "(":
             if pattern.startswith("(?P=", index):
-                return "uses a backreference, which is not supported"
+                problem = problem or _BACKREFERENCE
             variable.append(False)
             if inline is None:
                 verbose_scopes.append(verbose_scopes[-1])
@@ -317,16 +325,13 @@ def _shape_problem(pattern: str, *, verbose: bool) -> str | None:
         elif quantifier is not None:
             end, repeats, varies = quantifier
             if repeats and previous_group:
-                return (
-                    "repeats a group whose content varies in length (such as (a+)+ or (a|ab)*), "
-                    "which can backtrack catastrophically"
-                )
+                problem = problem or _VARIABLE_GROUP_REPEATED
             variable[-1] = variable[-1] or varies
             index = end + 1 if end < length and pattern[end] in "?+" else end
         else:
             index += 1
         previous_group = closed
-    return None
+    return problem
 
 
 def _quantifier_at(pattern: str, index: int) -> tuple[int, bool, bool] | None:
