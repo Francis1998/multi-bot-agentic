@@ -120,8 +120,9 @@ class MemoryScope:
 
     Patterns are namespace paths or ``fnmatch`` globs; a pattern also covers the namespaces below it
     (``agents/{bot}`` covers ``agents/writer/notes``) and ``*`` covers everything. ``{bot}`` expands to the
-    active bot id (``default`` without bots) and ``{run}`` to the run id, with characters other than
-    letters, digits, ``_``, ``.``, ``-`` replaced by ``-``.
+    active bot id (``default`` without bots) and ``{run}`` to the run id, verbatim; a call whose id is not a
+    safe namespace segment (1-64 letters, digits, ``_``, ``.``, ``-``, no personal data) is refused, so two ids
+    never share a namespace.
 
     Attributes:
         namespace: Namespace a call without ``namespace`` uses (may contain placeholders).

@@ -135,22 +135,29 @@ counts), `bot`, and `event_seq`, the sequence number of the call's `action_reque
 write, `by` (`--by`, default the OS user).
 
 **Expiry.** `ttl_seconds` on a write (or `--memory-ttl-seconds` for every bot write that sets none) sets `expires_at`.
-Expired items are invisible to search, get, and list at once; `memory prune` erases them together with their history.
-An expired item that is written again or deleted before a prune is erased the same way first, so writing it again
-starts a new history at version 1 and deleting it finds nothing. An update without a TTL keeps the key's expiry;
-writing an unchanged item with a TTL refreshes it.
+Expired items are invisible to search, get, and list at once; `memory prune` erases them together with their history,
+and also erases every history entry whose own expiry has passed (so the text of a key that was deleted or rewritten
+does not outlive its TTL). An expired item that is written again or deleted before a prune is erased the same way
+first, so writing it again starts a new history at version 1 and deleting it finds nothing. An update without a TTL
+keeps the key's expiry; writing an unchanged item with a TTL refreshes the expiry of the item and of its current
+version. `memory import` sets each record's `expires_at` exactly (`null` clears an expiry) and refuses expiries beyond
+the 10-year TTL limit.
 
 **Search.** The query is split into words, common English stopwords are dropped (unless nothing else is left), and an
 item matches when its key or text contains any of the words. With FTS5 the items are ranked by BM25 with Porter
 stemming (`prefers` matches `preferred`), and the reported `score` is the negated BM25 value (higher is better). Without
 FTS5 the fallback ranks by the number of matched words, then their occurrences, matching whole words and simple plurals.
 Ties go to the most recently updated item, then the namespace and key, so the same store always returns the same order.
+Namespace prefixes match case-sensitively, exactly like the scope checks (`agents/writer` never covers
+`agents/Writer`).
 
 **Scopes.** A run's memory scope has a default namespace (`--memory-namespace`, default `default`), read patterns
 (`--memory-read`, default `*`), and write patterns (`--memory-write`, default `*`). Patterns are namespaces or `fnmatch`
 globs, and a pattern also covers the namespaces below it. `{bot}` expands to the active bot (`default` without bots) and
-`{run}` to the run id, so `--memory-write 'agents/{bot}'` gives each bot its own writable namespace and
-`--memory-namespace 'runs/{run}'` gives each run a scratch namespace. A read of a namespace outside the read scope, or a
+`{run}` to the run id, verbatim, so `--memory-write 'agents/{bot}'` gives each bot its own writable namespace and
+`--memory-namespace 'runs/{run}'` gives each run a scratch namespace. A call whose bot or run id is not a safe
+namespace segment (1-64 letters, digits, `_`, `.`, `-`, and nothing that looks like personal data) is refused as
+`invalid`, so two ids never share a namespace: use such ids with placeholder scopes. A read of a namespace outside the read scope, or a
 write or delete outside the write scope, is refused (`ok: false`, status `refused`) and recorded; nothing is read or
 written.
 
@@ -163,7 +170,7 @@ version, expiry, and what redaction replaced.
 its source run recorded after the fork point: when the fork repeats a read (same tool and arguments, matched in order)
 it gets the recorded hits, `source: "recorded"` with `recorded_from` naming the source run and event, and the model
 sees exactly the text the source saw. Reads the source never made, and reads of a namespace the fork itself changed
-(read-your-writes), query the live store (`source: "live"`). Steps before the fork point are not re-executed at all:
+(read-your-writes: a changed write, a write that sets a TTL, or any delete), query the live store (`source: "live"`). Steps before the fork point are not re-executed at all:
 their reads are inherited with the copied events. `resume` continues a run against the live store and records its
 reads like any run.
 
@@ -198,8 +205,10 @@ new key beyond that is `invalid` until items are deleted or pruned.
 | `--memory-write NS[,NS]` | `MULTIBOT_MEMORY_WRITE` | `*` | Namespaces or patterns bots may write and delete |
 | `--memory-ttl-seconds N` | `MULTIBOT_MEMORY_TTL_SECONDS` | never | Expiry of bot writes that set no `ttl_seconds` |
 
-A flag replaces its environment variable. A scope flag without a store, a store that is the event log, an unknown
-placeholder, or a malformed pattern is an error (exit 2) before anything runs. The run records the store and the
+A flag replaces its environment variable. A scope flag without a store, a store that is the event log or one of its
+SQLite files, an `--output-file` that is the store or one of its files, an unknown placeholder, a malformed pattern, or
+a non-blank `MULTIBOT_MEMORY_READ`/`MULTIBOT_MEMORY_WRITE` that names no pattern (such as `,`) is an error (exit 2)
+before anything runs. The run records the store and the
 effective scope in its `run_created` event (a fork in its `run_forked` event). `resume` and `fork` use the memory
 settings they are given, not the recorded ones, like `--mcp-config`: pass the same flags (or set the variables) to
 continue with the same memory.
@@ -207,7 +216,8 @@ continue with the same memory.
 ### `memory` commands
 
 Every command takes `--memory-db PATH` (default `MULTIBOT_MEMORY_DB`). Only `put` and `import` create a missing store;
-the others report `error: memory store not found` (exit 2). `--namespace` defaults to all namespaces for `list`,
+the others report `error: memory store not found` (exit 2). A SQLite file that holds other tables (an event log, say)
+is refused as `not a memory store` and left untouched. `--namespace` defaults to all namespaces for `list`,
 `search`, and `export`, and to `MULTIBOT_MEMORY_NAMESPACE` or `default` for `show`, `put`, and `delete`.
 
 | Command | What it does | Output |
@@ -219,7 +229,7 @@ the others report `error: memory store not found` (exit 2). `--namespace` defaul
 | `memory delete KEY [--namespace NS] [--purge] [--by WHO]` | Deletes the key (recorded in its history); `--purge` also erases its history | JSON; exit 2 when there was nothing to delete |
 | `memory export [--namespace NS] [--output PATH]` | Live items as JSON Lines (with versions, timestamps, and provenance); `--output` may not be the store or its SQLite files | JSONL on stdout or in the file |
 | `memory import PATH\|- [--by WHO]` | Writes exported records with `put`'s rules; every record is checked first and the import is one transaction (all or nothing); expired records are skipped | JSON counts: `created`, `updated`, `unchanged`, `skipped_expired`, `redactions` |
-| `memory prune [--dry-run]` | Erases expired items and their history | JSON: the pruned `namespace#key` list |
+| `memory prune [--dry-run]` | Erases expired items with their history, and history entries whose own expiry passed | JSON: the pruned `namespace#key` list and `history_entries` |
 
 Exit codes: 0 on success, 2 for invalid input, a missing store, key, or nothing to delete, or a file that is not a
 memory store.
@@ -433,7 +443,7 @@ event log of the run that made them.
 **Redaction.** Every write passes through the
 [observation redactor](OBSERVATION_REDACTOR_GUIDE.md): emails become `[EMAIL]`, phone numbers `[PHONE]`, SSN-like
 numbers `[SSN]`, and `Bearer`/`sk-` tokens `[TOKEN]`, in the text and in metadata string values. Keys and namespaces that
-contain such values are refused, because they would be stored verbatim. The redactor is pattern-based: names,
+contain such values are refused, because they would be stored verbatim, and so are metadata field names that do. The redactor is pattern-based: names,
 addresses, and free-text secrets are not detected, so scope what bots may write and review memories with
 `memory list`. The event log still holds the model's raw tool request (its `TOOL:` directive and the decision's
 arguments), as it does for every tool; `trace` redacts content on export.
@@ -442,7 +452,10 @@ arguments), as it does for every tool; `trace` redacts content on export.
 on a schedule: it erases expired items and their history. Expired items are hidden immediately, before they are pruned.
 
 **Deletion.** `memory_delete` and `memory delete` remove the live item and record the delete in the history (the text
-of earlier versions stays there for audit); `memory delete --purge` erases the history as well. Neither touches event
+of earlier versions stays there for audit); `memory delete --purge` erases the history as well. The store uses
+SQLite's `secure_delete`, and purges and prunes compact the FTS5 index, so erased text is not left behind in the
+database file's index or free pages (a store opened by a Python without FTS5 empties its index copy, which is rebuilt
+later). Neither touches event
 logs: runs that read or wrote a memory keep their recorded copies (that is what makes replay and forks deterministic),
 and a fork can reuse a recorded read of a purged memory. To erase a memory completely, purge it and delete the runs
 that recorded it (or their event log).
@@ -451,6 +464,18 @@ that recorded it (or their event log).
 result: a bot that can write a namespace can plant instructions for every bot that reads it. Give bots narrow write
 scopes (`agents/{bot}`), keep shared namespaces read-only for bots and curated by humans, and gate writes with
 `--require-approval memory_put` where it matters.
+
+**Scopes govern the store, not the run's context.** Within one run, every bot sees the run's observations, so memories
+one bot recalled are visible to the bots it hands off to, like any tool result, and a fork inherits its source's
+observations. A bot's read scope limits what it can fetch from the store, not what earlier steps of the same run put
+in front of it: run bots whose memories must stay private in separate runs.
+
+**Crash consistency.** A memory write commits to the store before its `memory_write` event and `action_result` are
+appended to the event log, a separate database. If the process dies in between, `resume` re-runs the step, as it does
+for every tool with side effects: re-writing the same text is `unchanged`, but a write or delete re-applied after
+another writer changed the key replaces that change. A call approved at an interrupt is never executed twice (`resume`
+refuses it; fork the run to retry). Such an orphaned write is visible in the store: its provenance names an
+`action_requested` event that has no `action_result`.
 
 ### Limitations and roadmap
 
@@ -478,6 +503,8 @@ scopes (`agents/{bot}`), keep shared namespaces read-only for bots and curated b
 | `memory list` says `search: like` | This Python's SQLite has no FTS5; search uses the `LIKE` fallback. Opening the store later with FTS5 rebuilds the index |
 | A fork recalls an old memory | Intended: forks reuse the reads their source recorded. Start a new `run` to read the live store |
 | `error: memory store not found` | `list`, `search`, `show`, `delete`, `export`, and `prune` never create a store: check the path |
+| `error: ... is not a memory store (it holds other tables)` | The path is another database (an event log, say); memory needs its own file |
+| `memory_put invalid: this run id cannot be used in a {run} namespace` | The run (or bot) id has characters other than letters, digits, `_`, `.`, `-` (or looks like a phone number): choose a simpler `--run-id` |
 
 ## FAQ
 
