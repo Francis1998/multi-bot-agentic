@@ -1,0 +1,3 @@
+{"namespace": "default", "key": "release-day", "text": "Releases ship on Tuesdays after the staging soak test", "metadata": {"source": "team wiki"}}
+{"namespace": "default", "key": "oncall-handover", "text": "The on-call rotation hands over on Monday mornings", "metadata": {"source": "team wiki"}}
+{"namespace": "default", "key": "docs-style", "text": "Docs use sentence-case headings and American spelling", "metadata": {"source": "style guide"}}

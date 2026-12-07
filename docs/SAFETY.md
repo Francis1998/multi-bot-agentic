@@ -14,6 +14,9 @@
 - **Timeouts**: each provider call has a timeout.
 - **Cancellation**: a cancellation file can stop a run before the next action.
 - **Tool allowlist**: tools must be registered and allowed by policy.
+- **Scoped, redacted long-term memory (opt-in)**: `--memory-db` adds memory tools that obey the allowlist, bot scopes,
+  and approval gates, plus namespace read/write scopes (`--memory-read`/`--memory-write`, with `{bot}`/`{run}`).
+  Writes are redacted before storage. See [Long-Term Memory](#long-term-memory).
 - **Human approval for sensitive tools (fail closed)**: `--require-approval TOOL[,TOOL]` /
   `MULTIBOT_REQUIRE_APPROVAL` pause the run in `awaiting_approval` before any matching call (exit code 3); the tool
   runs only after an `approve` decision and a `resume`, exactly once. Rejections are fed back to the model instead of
@@ -242,6 +245,30 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
   bound.
 - `llm_usage` events hold token counts, model ids, and prices only: no prompts, outputs, or credentials. See the
   [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md#safety-and-limitations).
+
+## Long-Term Memory
+
+- **Off by default.** Without `--memory-db` (or `MULTIBOT_MEMORY_DB`) no memory tools exist and nothing is stored.
+- **What is stored.** The text and JSON metadata a bot or human writes (after redaction), with created/updated times,
+  an optional expiry, a version, and provenance: the run id, step, bot, and `action_requested` event sequence number
+  of a bot's write, or the `--by` name of a CLI write or import. Every version stays in the key's history.
+- **Redaction.** Every write passes through the observation redactor (emails, phone numbers, SSN-like numbers,
+  `Bearer`/`sk-` tokens become placeholders), in the text and in metadata string values; keys and namespaces that
+  contain such values are refused. Detection is pattern-based: names, addresses, and free-text secrets are not caught.
+- **Scopes.** Memory tools obey `allowed_tools`, bot scopes, and `require_approval` like every tool, and each call is
+  also checked against the run's namespace scopes. Out-of-scope reads and writes are refused, recorded, and change
+  nothing. Memories become model input in later runs, so a bot that can write a shared namespace can plant
+  instructions for every bot that reads it: keep write scopes narrow (`agents/{bot}`) and gate writes with
+  `--require-approval memory_put` where it matters.
+- **Retention.** `--memory-ttl-seconds` (or a call's `ttl_seconds`) makes items expire; expired items are hidden at
+  once, and `memory prune` erases them together with their history.
+- **Deletion.** `memory delete` removes an item and records the delete in its history; `--purge` erases the history
+  too. Event logs are not touched: runs that read or wrote a memory keep their recorded copies (`memory_read` hits,
+  `memory_write` text, and the model's raw tool request), which is what makes replay and forks deterministic. To erase
+  a memory completely, purge it and delete the runs that recorded it.
+- **Integrity.** Each memory call's event and its `action_result` are one transaction, every write runs under
+  SQLite's write lock, and an `unchanged` write adds no version, so re-executing a step after a crash is harmless. See
+  the [Long-Term Memory Guide](guides/LONG_TERM_MEMORY_GUIDE.md#safety-and-limitations).
 
 ## Provider Credentials
 
