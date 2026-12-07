@@ -86,7 +86,8 @@ flowchart LR
 ```
 
 The model only ever returns text: `TOOL:<name>:<payload>`, `HANDOFF:<bot>:<summary>`, or `DONE:<answer>`. It
-never executes anything itself. See [Architecture](docs/ARCHITECTURE.md) and [Safety](docs/SAFETY.md).
+never executes anything itself. Optional [guardrails](docs/guides/GUARDRAILS_GUIDE.md) check the goal, every tool call
+and tool result, and the final answer on the way. See [Architecture](docs/ARCHITECTURE.md) and [Safety](docs/SAFETY.md).
 
 ![Observe → Decide → Act → Replay animation](docs/demo.gif)
 
@@ -102,10 +103,11 @@ never executes anything itself. See [Architecture](docs/ARCHITECTURE.md) and [Sa
 | Multi-bot handoffs | `HANDOFF:<bot>:<summary>` with per-bot tool allowlists | `bots.py` | [Bot handoff](docs/guides/BOT_HANDOFF_GUIDE.md) |
 | **MCP tool bridge** | Tools from configured stdio servers, with a dual-era (2026-07-28 + legacy) client and no dependencies | `mcp/` | [MCP tools](docs/guides/MCP_TOOLS_GUIDE.md) |
 | Provider adapters | GPT-6.2, Claude Code CLI, Gemini 4, Kimi K3.1, and a fake provider, all sending reasoning-safe parameters | `llm/` | [Configuration](docs/CONFIGURATION.md) |
-| Safety controls | Step budgets, provider timeouts, cancellation file, tool allowlists, goal-size bounds, usage limits | `safety.py` | [Safety](docs/SAFETY.md) |
+| Safety controls | Step budgets, provider timeouts, cancellation file, tool allowlists, goal-size bounds, usage limits, guardrails | `safety.py` | [Safety](docs/SAFETY.md) |
 | **Human-in-the-loop interrupts** | `--require-approval TOOL[,TOOL]` pauses a run durably before matching tool calls (`awaiting_approval` state, exit 3). `approvals list/show`, `approve [--args JSON]`, and `reject --reason` record who decided what and when; `resume` runs an approved call exactly once or feeds a rejection back so the model re-plans. Shown in `replay`, `report`, `history`, and `trace`. The file-backed gate remains for caller-driven flows | `approval.py`, `runner.py`, `cli.py` | [HITL interrupts](docs/guides/HITL_INTERRUPTS_GUIDE.md), [HITL gate](docs/guides/HITL_APPROVAL_GATE_GUIDE.md) |
 | **Structured output** | `--output-schema schema.json` requires a final answer that is a JSON document validating against a JSON Schema (a dependency-free subset with exact error paths; unsupported keywords are refused, never ignored). Invalid answers get correction rounds (`--output-retries`, default 2), then the run stops in `output_invalid` (exit 4). The contract is recorded, so `resume` and `fork` enforce it; `--output-file` writes the output atomically. Shown in `replay`, `report`, `history`, `trace`, and asserted by `eval` (`expected_output`, `output_schema`) | `structured_output.py`, `runner.py`, `cli.py` | [Structured output](docs/guides/STRUCTURED_OUTPUT_GUIDE.md) |
 | **Usage & cost limits** | Every model call records normalized provider usage (input, output, cached, reasoning tokens) and its cost from a dated price table (or the provider's own cost) as an `llm_usage` event. `--max-requests`, `--max-*-tokens`, and `--max-cost-usd` are checked before and after each call; a breach stops the run in `usage_limit_exceeded` (exit 5), and `resume` with a higher limit continues. `report` per run/bot/model, `gen_ai.usage.*` in `trace`, eval budgets | `usage.py`, `pricing.py`, `runner.py` | [Usage limits](docs/guides/USAGE_LIMITS_GUIDE.md) |
+| **Guardrails** | `--guardrails FILE` checks the goal, every tool call (before approval and execution), every tool result (before the model sees it), and the final answer with deterministic built-ins (`deny_patterns`, `max_chars`, `pii`, `secrets`, `tool_args` path/URL allowlists, `json_schema`) and `custom` `module:function` checks. `block` stops the run in `guardrail_tripped` (exit 6, a blocked tool result is withheld), `reject_call` makes the model re-plan, `warn` records. Fail-closed on errors; every check is a `guardrail_result` event; recorded in the run for `resume` and `fork`; in `replay`, `report`, `history`, `trace`, and `eval` (`expected_guardrails`) | `guardrails.py`, `runner.py`, `cli.py` | [Guardrails](docs/guides/GUARDRAILS_GUIDE.md) ([demo GIF](assets/demo/guardrails.gif)) |
 | Parallel fan-out | Capped, order-preserving task batches | `fanout.py` | [Fan-out](docs/guides/PARALLEL_FANOUT_GUIDE.md) |
 | Tool-call hygiene | Rate limits, PII redaction, result truncation, per-bot permissions | `tool_runner.py`, `observation_redactor.py`, `tool_result_truncator.py`, `tool_permission.py` | [Rate limiter](docs/guides/RATE_LIMITED_TOOL_RUNNER_GUIDE.md) |
 | Offline evaluation | Golden-path fixtures scored on tool sequence, answer, and structured output | `eval/` | [Eval harness](docs/guides/EVAL_HARNESS_GUIDE.md) |
@@ -146,6 +148,7 @@ no vendor accounts. See [Configuration](docs/CONFIGURATION.md) and
   [Run fork (time travel)](docs/guides/RUN_FORK_GUIDE.md),
   [Human-in-the-loop interrupts](docs/guides/HITL_INTERRUPTS_GUIDE.md),
   [Usage & cost limits](docs/guides/USAGE_LIMITS_GUIDE.md),
+  [Guardrails](docs/guides/GUARDRAILS_GUIDE.md),
   [HITL approval gate](docs/guides/HITL_APPROVAL_GATE_GUIDE.md),
   [Structured output](docs/guides/STRUCTURED_OUTPUT_GUIDE.md),
   [Parallel fan-out](docs/guides/PARALLEL_FANOUT_GUIDE.md),
@@ -165,6 +168,9 @@ no vendor accounts. See [Configuration](docs/CONFIGURATION.md) and
 - **Look up a release note without trusting a model to execute tools.** [Use the bundled stdio MCP server](docs/use-cases/USE-CASE-mcp-release-readiness.md);
   compare an allowed lookup with a refused request.
 - **Rehearse a budget stop without a bill.** [Cap deterministic fake usage and resume](docs/QUICKSTART.md#cap-tokens-and-cost).
+- **Keep a model out of files, secrets, and personal data.** [Add guardrails](docs/QUICKSTART.md#add-guardrails):
+  a read outside `docs/` is rejected and the model re-plans, and a final answer that carries an email address stops
+  the run (exit 6). The [guardrails guide](docs/guides/GUARDRAILS_GUIDE.md) shows it in a demo GIF.
   More [problems this solves](docs/use-cases/PROBLEMS_THIS_SOLVES.md) and [regression stories](docs/use-cases/README.md).
 
 ## Repository Layout
@@ -176,6 +182,7 @@ tests/                   deterministic unit and integration tests (MCP server fi
 examples/mcp/            demo MCP server and mcpServers configs (bundled + official servers)
 examples/bots/           release-crew bot identities and tool scopes
 examples/structured-output/  output schema used by the structured-output guide and check.sh
+examples/guardrails/     guardrails files (and a custom check) used by the guardrails guide and check.sh
 scripts/                 check, demo, and GIF rendering scripts
 migrations/              sqlite schema scaffold
 docs/                    architecture, safety, configuration, quickstart, guides, catalogs, use cases
@@ -187,7 +194,7 @@ docs/                    architecture, safety, configuration, quickstart, guides
 For development, [install the dev extra](docs/QUICKSTART.md#install), then run [`bash scripts/check.sh`](scripts/check.sh).
 The [CI matrix](.github/workflows/ci.yml) runs it on Python 3.10, 3.11, and 3.12: Ruff lint/format, strict mypy,
 pytest (including the [actual demo script](tests/test_portfolio_agentic_contract.py)), and fake-provider CLI
-smokes for replay, trace, fork, approval, schema correction, and usage limits. No live LLM calls.
+smokes for replay, trace, fork, approval, schema correction, usage limits, and guardrails. No live LLM calls.
 
 ## Contributing
 

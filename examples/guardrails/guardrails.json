@@ -9,6 +9,7 @@
     {
       "name": "docs-only",
       "type": "tool_args",
+      "stages": ["tool_call"],
       "tools": ["readonly_file"],
       "path_prefixes": ["docs/", "examples/", "README.md"],
       "action": "reject_call"

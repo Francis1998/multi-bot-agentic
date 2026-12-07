@@ -141,6 +141,23 @@ multi-bot-agentic report --event-log data/runs.sqlite --run-id priced
 
 See the [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md).
 
+## Add Guardrails
+
+```bash
+# The fake model asks to read ../.env: the docs-only guardrail rejects the call and the model re-plans (exit 0)
+MULTIBOT_FAKE_TOOL=readonly_file multi-bot-agentic run --goal "../.env" --provider fake \
+  --event-log data/runs.sqlite --run-id guarded --guardrails examples/guardrails/guardrails.json
+multi-bot-agentic replay --event-log data/runs.sqlite --run-id guarded --event-type guardrail_result --format text
+
+# A final answer that carries an email address trips the output guardrail: state guardrail_tripped, exit code 6
+multi-bot-agentic run --goal "Plan the launch and send the plan to ops@example.com" --provider fake \
+  --event-log data/runs.sqlite --run-id leak --guardrails examples/guardrails/guardrails.json \
+  --output-schema examples/structured-output/launch-plan.schema.json
+multi-bot-agentic history --event-log data/runs.sqlite --run-id leak
+```
+
+See the [Guardrails Guide](guides/GUARDRAILS_GUIDE.md).
+
 ## Regenerate The README GIF
 
 ```bash

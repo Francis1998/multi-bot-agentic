@@ -84,6 +84,16 @@ Optional token and cost budgets (see the [Usage Limits Guide](USAGE_LIMITS_GUIDE
 
 The packaged `usage_budget.json` scenario prices its scripted run as `gpt-6.2-sol` and sets both budgets.
 
+Optional guardrails (see the [Guardrails Guide](GUARDRAILS_GUIDE.md#cli-reference)):
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `guardrails` | object or string | A guardrails configuration (`{"guardrails": [...]}`), or a path to one relative to the fixture |
+| `expected_guardrails` | list | Every guardrail check expected to fail, in order: `{"guardrail": "docs-only", "stage": "tool_call", "outcome": "rejected"}` (`outcome`: `warned`, `rejected`, or `tripped`) |
+
+The packaged `guardrail_reject_then_replan.json` scenario scripts a read outside `docs/` that a `reject_call`
+guardrail refuses, and the model's answer without it.
+
 ## Scoring
 
 - `tool_sequence_score` is the longest common prefix of the run's tool calls (`actual_tools`) and
@@ -96,9 +106,12 @@ The packaged `usage_budget.json` scenario prices its scripted run as `gpt-6.2-so
 - `output_score` is `1.0` when the scenario asserts no structured output. With `output_schema`, the run must end
   with a validated output; with `expected_output`, that output (or, without a schema, the JSON read from the
   answer) must match it exactly or as a subset. Otherwise it is `0.0`. The summary reports `mean_output_score`.
-- A scenario passes when all three scores are `1.0`, the run succeeded, and every budget it sets holds (an unknown
-  total fails its budget). Each scenario's `details` hold its `usage` and, with budgets, `budget_checks`; the summary
-  adds `usage_totals` across scenarios. `eval` exits `2` when any scenario fails.
+- `guardrail_score` is `1.0` when the scenario sets no `expected_guardrails`, or when the run's failed guardrail
+  checks (`details.guardrail_failures`) equal them; otherwise `0.0`. The summary reports `mean_guardrail_score`.
+- A scenario passes when all four scores are `1.0`, the run succeeded (or ended in `guardrail_tripped` when
+  `expected_guardrails` holds a `tripped` entry), and every budget it sets holds (an unknown total fails its budget).
+  Each scenario's `details` hold its `usage` and, with budgets, `budget_checks`; the summary adds `usage_totals`
+  across scenarios. `eval` exits `2` when any scenario fails.
 
 ## Safety
 
