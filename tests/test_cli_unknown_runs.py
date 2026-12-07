@@ -141,8 +141,8 @@ def test_resume_of_a_run_it_cannot_continue_is_one_error_line_with_exit_code_2(
     """Interrupted runs without a usable checkpoint are refused cleanly, and nothing is appended.
 
     ``died-in-step-0`` was killed before its first checkpoint. ``forked-as-writer`` was killed after a
-    checkpoint that records the ``writer`` bot (as ``fork --bot writer`` does), and ``resume`` has no
-    bot registry to restore its scope from.
+    checkpoint that records the ``writer`` bot (as ``fork --bot writer`` does), but no registry
+    was supplied to ``resume`` to restore its scope from.
     """
 
     event_log = tmp_path / "runs.sqlite"

@@ -75,7 +75,7 @@ multi-bot-agentic trace --event-log PATH [--run-id ID] [--format otlp-json|merma
 | `--event-log` | required | SQLite event log to read. It is never created if missing |
 | `--run-id` | most recently active run | Run to export (the run whose latest event is newest) |
 | `--format` | `otlp-json` | `otlp-json` or `mermaid`. With only `--otlp-endpoint`, nothing is printed unless you pass `--format` or `--output` |
-| `--output` | stdout | Write the rendered output to a file (parent directories are created) |
+| `--output` | stdout | Write the rendered output to a file (parent directories are created). The input event log and its `-wal`, `-shm`, and `-journal` files are refused so exporting cannot replace the run evidence. |
 | `--include-content` | off | Also export the goal, model inputs and outputs, tool arguments and results, and handoff summaries, all redacted. See [Privacy](#privacy) |
 | `--agent-name` | none | `gen_ai.agent.name` for the root span, which is then named `invoke_agent {name}` |
 | `--otlp-endpoint` | none | Also POST the OTLP/JSON to this `http://` or `https://` URL, for example `http://localhost:4318/v1/traces`. Credentials in the URL are rejected: send them with `--otlp-header` |

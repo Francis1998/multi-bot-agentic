@@ -194,6 +194,34 @@ def test_trace_writes_mermaid_and_content_to_files(tmp_path: Path, capsys: pytes
     assert "gen_ai.input.messages" in otlp.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
+def test_trace_output_cannot_replace_its_event_log(
+    suffix: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    event_log = tmp_path / "review.sqlite"
+    _run(event_log, "review", capsys)
+    before = _events(event_log, "review")
+    target = f"{event_log}{suffix}"
+
+    assert _trace("--event-log", str(event_log), "--run-id", "review", "--output", target) == 2
+    assert f"--output {target} is the event log or one of its SQLite files" in capsys.readouterr().err
+    assert _events(event_log, "review") == before
+
+
+def test_trace_protects_the_real_sidecars_when_the_log_is_a_symlink(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    event_log = tmp_path / "review.sqlite"
+    _run(event_log, "review", capsys)
+    alias = tmp_path / "latest.sqlite"
+    alias.symlink_to(event_log)
+    sidecar = Path(f"{event_log}-wal")
+
+    assert _trace("--event-log", str(alias), "--output", str(sidecar)) == 2
+    assert not sidecar.exists()
+    assert _events(event_log, "review")[-1].state == "succeeded"
+
+
 def test_trace_reports_missing_logs_unknown_runs_and_empty_logs(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

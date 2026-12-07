@@ -1,24 +1,19 @@
 # Demo assets — multi-bot-agentic
 
-## GIF / screen recording
+## Live review packet
 
-Generate a demo GIF for the README:
+From the repository root:
 
 ```bash
-# Example (requires asciinema + agg, or use scripts/render_demo_gif.py if present)
-./scripts/run_demo.sh
-python scripts/render_demo_gif.py --output docs/demo/demo.gif
+bash scripts/run_demo.sh
 ```
 
-Embed in README:
+The last line gives the fresh output directory: a SQLite log, a validated rollback checklist, a
+report, and a Mermaid trace. Nothing is deployed. [Read the walkthrough](../use-cases/USE-CASE-gated-rollback.md)
+to inspect the gate or run each CLI command separately.
 
-```markdown
-![Agent demo](docs/demo/demo.gif)
-```
+## Existing animations
 
-## What to show
-
-1. Agent receives goal / clinical query / paper question
-2. ODA loop: observe → decide (rationale logged) → act
-3. LLM adapter call (GPT / Claude / Gemini / Kimi)
-4. Final output with audit/event log reference
+The [Observe → Decide → Act overview](../demo.gif) is an illustration, not a recording of the
+rollback run. See [Quickstart](../QUICKSTART.md#regenerate-the-readme-gif) for its renderer and
+[the feature demos](../../assets/demo/) for other examples.

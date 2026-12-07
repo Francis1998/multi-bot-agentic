@@ -109,15 +109,18 @@ error: run run-l not found in event log runs.sqlite (recent runs: run-1)
 
 A run killed before its first checkpoint (written when its first step finishes) is refused with
 `error: cannot resume run <id>: it has no checkpoint (it stopped before its first step finished)`.
-Start it again with `run` and a new run id. The CLI `resume` has no bot registry, so it also refuses a
-run whose checkpoint records a bot, such as an interrupted `fork --bot writer`:
-`error: cannot resume run <id>: checkpoint active bot is not registered: writer`.
+Start it again with `run` and a new run id. To continue a checkpoint that records a bot (for example
+an interrupted `fork --bot writer`), pass its trusted registry again with `resume --bots PATH`. Without
+the bot definition the run is refused: `error: cannot resume run <id>: checkpoint active bot is not
+registered: writer`. A scoped tool already approved is still checked against the current bot's tool
+scope before execution. See the [worked rollback example](../use-cases/USE-CASE-gated-rollback.md).
 
 ## Safety
 
 - Checkpoints store observation text already accepted by the runner; they do not grant new tools.
 - A finished run is never re-executed, so tools with side effects are not repeated by `resume`.
-- `resume` does not lock a run. Do not resume the same interrupted run from two processes at once.
+- A continuation holds a per-run SQLite lease. A second process trying to continue it exits 75 without
+  executing the step; retry once the lease holder has finished.
 - Checkpoints record the active bot (`active_bot_id`) for multi-bot runs. `resume` restores that bot's
   tool scope, executes later `HANDOFF:` directives exactly like `run`, and raises `ResumeError` (a
   `ValueError`) if the checkpoint's bot is not registered on the resuming runner (fail closed instead

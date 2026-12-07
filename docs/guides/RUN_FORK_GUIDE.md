@@ -292,6 +292,10 @@ required and must be a non-empty list of tool names. `name` defaults to the bot 
 optional. Unknown keys are rejected, so a typo such as `"tools"` cannot silently drop a scope. Every bot's tools
 must be in the safety policy's allowlist: the built-in tools, plus the MCP tools of `--mcp-config`.
 
+If a bot-scoped fork pauses, continue it with `resume --bots PATH` (and the same `--mcp-config` if its
+tools need those servers). A checkpoint records the active bot ID, not permissions or registry paths.
+See the [gated planner example](../use-cases/USE-CASE-gated-rollback.md).
+
 Here is how the registry, the log, and `--bot` combine:
 
 - The run was running as a bot at the fork point, and you pass no `--bot`. The fork continues as that bot, with

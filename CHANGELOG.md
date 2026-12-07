@@ -4,6 +4,10 @@
 
 ### Added
 
+- Offline [rollback review demo](docs/use-cases/USE-CASE-gated-rollback.md): `scripts/run_demo.sh`
+  leaves a fresh SQLite log, schema-validated plan, report, and Mermaid trace. `resume --bots PATH`
+  can now continue an approved bot-scoped fork under the supplied registry. Trace file exports
+  refuse the event database and its SQLite sidecars rather than overwriting the review history.
 - Structured output: `run --output-schema schema.json` makes the final answer a JSON document that must validate
   against a JSON Schema (`docs/guides/STRUCTURED_OUTPUT_GUIDE.md`, demo `assets/demo/structured-output.gif`). A
   dependency-free validator (`structured_output.py`) implements a documented subset (`type`, `enum`, `const`,

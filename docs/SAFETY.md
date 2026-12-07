@@ -4,7 +4,7 @@
 
 ## Controls
 
-- **Bounded scope**: prompts are capped by `max_prompt_chars`.
+- **Bounded goal input**: `max_prompt_chars` caps the user goal, not the whole prompt assembled with observations.
 - **Bounded runtime**: runs stop at `max_steps`.
 - **Bounded spend (fail closed)**: `--max-requests`, `--max-input-tokens`, `--max-output-tokens`,
   `--max-total-tokens`, and `--max-cost-usd` are checked before every model call against the run's running totals
@@ -28,7 +28,8 @@
 - **Trace export (opt-in egress)**: `trace` reads the event log only and sends nothing unless `--otlp-endpoint`
   is given. Prompts, outputs, and tool payloads are excluded unless `--include-content` is passed, and everything
   exported is redacted with `ObservationRedactor` and `ToolArgumentSanitizer`. The push refuses redirects and
-  never prints header values. See [OpenTelemetry Trace Export Guide](guides/OTEL_TRACE_EXPORT_GUIDE.md#privacy).
+  never prints header values. Local `trace --output` refuses the input database and its SQLite sidecars.
+  See [OpenTelemetry Trace Export Guide](guides/OTEL_TRACE_EXPORT_GUIDE.md#privacy).
 - **Forks fail closed**: `fork` branches a recorded run only after a step whose state was recorded, never over
   an existing run id. Bot scopes come from the runner's registry, not from the log, and may not include tools
   outside the safety policy allowlist. A bot switch is recorded as a handoff, so a tool request the previous bot
@@ -44,12 +45,15 @@
 
 ## What The LLM Can And Cannot Do
 
-The LLM can return text. The decision engine interprets two prefixes:
+The runner consumes text. The decision engine interprets three directives:
 
 - `TOOL:<tool_name>:<payload>` requests an allowlisted tool.
+- `HANDOFF:<bot_id>:<summary>` requests a handoff to a registered bot; an unknown bot fails the run.
 - `DONE:<answer>` requests completion.
 
-Anything else becomes another observation and is handled deterministically. The LLM cannot directly call Python functions, shell commands, or filesystem APIs.
+Other text is handled by the follow-up and step-budget rules. The model does not receive direct access
+to the runner's Python tools. External MCP servers and the command chosen for Claude Code are separate
+processes with their own permissions; this loop is not a sandbox for them.
 
 ## MCP Tool Boundary
 
@@ -240,7 +244,10 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
 
 ## Provider Credentials
 
-Credentials are read from environment variables and are never written to the event log. Event payloads store normalized provider output text and metadata, not secret values.
+API credentials are read from environment variables, not added to events as configuration. **The raw
+SQLite log is not a redacted export**: goals, model observations, tool arguments/results, and approval
+decisions may contain sensitive text supplied by operators or tools. Don't put secrets in those inputs
+or publish a real run's log. The [reviewer demo](use-cases/USE-CASE-gated-rollback.md) uses synthetic data.
 
 
 ## Typed Bot Handoffs
@@ -275,8 +282,8 @@ This repo does not expose a network service or remote terminal control. If adapt
 
 ## Checkpoint resume
 
-Durable checkpoint resume for ODA runs is available via `resume`. A finished run (succeeded, failed, or
-cancelled) is never re-executed: `resume` returns its recorded outcome and appends no events, so tools
+Durable checkpoint resume for ODA runs is available via `resume`. A finished run (`succeeded`, `failed`,
+`cancelled`, or `output_invalid`) is never re-executed: `resume` returns its recorded outcome and appends no events, so tools
 with side effects are not repeated and removing the cancellation file does not reopen a cancelled run.
 A run paused awaiting approval resumes only after a decision (otherwise `resume` exits 3 and writes nothing),
 unless the cancellation file exists, which cancels it without running the gated call.
