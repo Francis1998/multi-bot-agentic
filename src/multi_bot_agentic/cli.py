@@ -41,6 +41,14 @@ from multi_bot_agentic.fork import (
     plan_fork,
 )
 from multi_bot_agentic.mcp import McpConfigError, McpServerStatus, McpToolset, load_mcp_config
+from multi_bot_agentic.memory.cli import (
+    add_memory_flags,
+    add_memory_parser,
+    memory_command,
+    memory_event_detail,
+    open_memory,
+)
+from multi_bot_agentic.memory.tools import MemoryToolkit, memory_summary
 from multi_bot_agentic.models import ToolSpec
 from multi_bot_agentic.pricing import PriceTable, PriceTableError
 from multi_bot_agentic.runner import (
@@ -146,6 +154,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return decide_command(args, ApprovalDecision.APPROVED)
     if args.command == "reject":
         return decide_command(args, ApprovalDecision.REJECTED)
+    if args.command == "memory":
+        return memory_command(args)
     parser.print_help()
     return 1
 
@@ -172,6 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--output-retries", type=_retries, default=None, metavar="N", help=OUTPUT_RETRIES_HELP)
     run_parser.add_argument("--output-file", type=Path, default=None, metavar="PATH", help=OUTPUT_FILE_HELP)
     add_usage_limit_flags(run_parser)
+    add_memory_flags(run_parser)
 
     replay_parser = subparsers.add_parser("replay", help="print durable event log")
     replay_parser.add_argument("--event-log", type=Path, required=True, help="sqlite event log path")
@@ -207,6 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
     resume_parser.add_argument(
         "--reset-usage-limits", action="store_true", help=RESET_LIMITS_HELP.format(where="in the run")
     )
+    add_memory_flags(resume_parser)
     eval_parser = subparsers.add_parser("eval", help="run offline golden-path evaluation fixtures")
     eval_parser.add_argument("--fixtures", type=Path, default=None, help="fixture directory")
     eval_parser.add_argument(
@@ -314,6 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
     fork_parser.add_argument(
         "--reset-usage-limits", action="store_true", help=RESET_LIMITS_HELP.format(where="at the fork point")
     )
+    add_memory_flags(fork_parser)
 
     approvals_parser = subparsers.add_parser("approvals", help="list or show human-approval interrupts")
     approvals_sub = approvals_parser.add_subparsers(dest="approvals_command", required=True)
@@ -348,6 +361,7 @@ def build_parser() -> argparse.ArgumentParser:
             decide_parser.add_argument(
                 "--reason", required=True, help="why; recorded and shown to the model so it can re-plan"
             )
+    add_memory_parser(subparsers)
     return parser
 
 
@@ -513,8 +527,11 @@ def run_command(args: argparse.Namespace) -> int:
     with ExitStack() as cleanup:
         if toolset is not None:
             cleanup.callback(toolset.close)
-        tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset)
         try:
+            memory = open_memory(args, config.event_log)
+            if memory is not None:
+                cleanup.callback(memory.store.close)
+            tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory)
             check_approval_policy(safety_policy, tools)
         except ValueError as error:
             print(f"error: {error}", file=sys.stderr)
@@ -528,6 +545,7 @@ def run_command(args: argparse.Namespace) -> int:
             safety_policy=safety_policy,
             tool_specs=tool_specs,
             price_table=prices,
+            memory=memory,
         )
         try:
             result = runner.run(goal=args.goal, run_id=args.run_id, output_contract=contract)
@@ -834,8 +852,11 @@ def resume_command(args: argparse.Namespace) -> int:
     with ExitStack() as cleanup:
         if toolset is not None:
             cleanup.callback(toolset.close)
-        tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset)
         try:
+            memory = open_memory(args, config.event_log)
+            if memory is not None:
+                cleanup.callback(memory.store.close)
+            tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory)
             check_approval_policy(safety_policy, tools)
             for bot in bots.values():
                 outside = sorted(bot.allowed_tools - safety_policy.allowed_tools)
@@ -856,6 +877,7 @@ def resume_command(args: argparse.Namespace) -> int:
             bots=bots,
             tool_specs=tool_specs,
             price_table=prices,
+            memory=memory,
         )
         try:
             result = runner.resume(run_id=args.run_id, reset_usage_limits=args.reset_usage_limits)
@@ -1099,6 +1121,8 @@ def format_event_text(event: EventRecord) -> str:
         )
     elif event.event_type == "llm_usage":
         detail = _usage_detail(event.payload)
+    elif event.event_type in {"memory_read", "memory_write"}:
+        detail = memory_event_detail(event.payload, event.event_type)
     elif event.event_type == "usage_limit_exceeded":
         payload = event.payload
         detail = (
@@ -1197,6 +1221,9 @@ def build_run_report(events: list[EventRecord], forks: Iterable[EventRecord] = (
         # A fork's inherited copies follow its run_forked event (seq 1); their calls belong to the parent.
         inherited_through = 1 + lineage.inherited_events if lineage is not None else 0
         report["usage"] = usage_summary(run_events, inherited_through_seq=inherited_through)
+        memory = memory_summary(run_events, inherited_through_seq=inherited_through)
+        if memory is not None:
+            report["memory"] = memory
         own_usage = own_usage.merge(
             UsageTotals.from_events(event for event in run_events if event.seq > inherited_through)
         )
@@ -1393,8 +1420,11 @@ def fork_command(args: argparse.Namespace) -> int:
             cleanup.callback(toolset.close)
         event_log = SQLiteEventLog(path)
         cleanup.callback(event_log.close)
-        tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset)
         try:
+            memory = open_memory(args, path)
+            if memory is not None:
+                cleanup.callback(memory.store.close)
+            tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory)
             check_approval_policy(safety_policy, tools)
             plan = plan_fork(
                 event_log,
@@ -1430,6 +1460,7 @@ def fork_command(args: argparse.Namespace) -> int:
             bots=bots,
             tool_specs=tool_specs,
             price_table=prices,
+            memory=memory,
         )
         try:
             result = runner.fork(
@@ -1840,21 +1871,27 @@ def start_mcp_toolset(path: Path | None) -> McpToolset | None:
 def build_runtime_tools(
     policy: SafetyPolicy,
     toolset: McpToolset | None,
+    memory: MemoryToolkit | None = None,
 ) -> tuple[dict[str, ToolAdapter], SafetyPolicy, tuple[ToolSpec, ...]]:
-    """Merge built-in tools with MCP tools and allowlist the MCP tools for the run.
+    """Merge built-in tools with MCP and memory tools and allowlist those for the run.
 
     Args:
         policy: Safety policy from configuration.
         toolset: Started MCP toolset, if any.
+        memory: Long-term memory (``--memory-db``), if any: its ``memory_*`` tools are registered and allowed.
 
     Returns:
-        Tool registry, safety policy, and the MCP tool catalog advertised to the model.
+        Tool registry, safety policy, and the MCP tool catalog advertised to the model (the runner adds the
+        memory tools' catalog).
 
     Raises:
         ValueError: If an MCP tool name collides with a registered tool.
     """
 
     tools = build_default_tools(root=Path.cwd())
+    if memory is not None:
+        tools.update(memory.adapters())
+        policy = memory.allow(policy)
     if toolset is None:
         return tools, policy, ()
     mcp_tools = toolset.tools

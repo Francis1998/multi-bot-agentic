@@ -29,6 +29,7 @@ from multi_bot_agentic.event_log import EventRecord, RunLease, SQLiteEventLog
 from multi_bot_agentic.fork import ForkPlan, plan_fork
 from multi_bot_agentic.lifecycle import InvalidTransitionError, RunStateMachine
 from multi_bot_agentic.llm.base import BilledCallError, LLMAdapter
+from multi_bot_agentic.memory.tools import MemoryCallContext, MemoryTool, MemoryToolkit, RecordedReads
 from multi_bot_agentic.models import (
     Decision,
     EventType,
@@ -214,6 +215,7 @@ class AgentRunner:
         active_bot_id: str | None = None,
         tool_specs: Sequence[ToolSpec] = (),
         price_table: PriceTable | None = None,
+        memory: MemoryToolkit | None = None,
     ) -> None:
         """Initialize the runner.
 
@@ -228,6 +230,10 @@ class AgentRunner:
                 tools). Only specs for registered tools allowed by the live safety policy
                 are sent, so bot handoffs also narrow what the model sees.
             price_table: Prices for the cost each ``llm_usage`` event records (default: built-in).
+            memory: Long-term memory: its ``memory_*`` tools are registered and advertised (allow them in
+                ``safety_policy``, for example with ``MemoryToolkit.allow``), and the run records its store
+                and namespace scope. Every memory tool call is recorded as a ``memory_read`` or
+                ``memory_write`` event next to its ``action_result``.
         """
 
         self.provider = provider
@@ -238,6 +244,18 @@ class AgentRunner:
         self.bots = dict(bots or {})
         self.active_bot_id = active_bot_id
         self.tool_specs = tuple(tool_specs)
+        self.memory = memory
+        if memory is not None:
+            clashes = sorted(
+                name for name in memory.tool_names if name in tools and not isinstance(tools[name], MemoryTool)
+            )
+            if clashes:
+                raise ValueError(f"memory tool names collide with registered tools: {', '.join(clashes)}")
+            self.tools = {**tools, **memory.adapters()}
+            advertised = {spec.name for spec in self.tool_specs}
+            self.tool_specs += tuple(spec for spec in memory.specs() if spec.name not in advertised)
+        # Reads a fork reuses from its source run instead of the live memory store (None: live).
+        self._recorded_reads: RecordedReads | None = None
         # The allowlist before any bot scope; forks never run with tools outside it.
         self._policy_allowed_tools = safety_policy.allowed_tools
         if self.active_bot_id is not None:
@@ -304,7 +322,10 @@ class AgentRunner:
             created[CONTRACT_KEY] = output_contract.to_payload()
         if self.safety_policy.usage_limits.active:
             created["usage_limits"] = self.safety_policy.usage_limits.to_dict()
+        if self.memory is not None:
+            created["memory"] = self.memory.describe()
         self._usage = UsageTotals()
+        self._recorded_reads = None
         with self._sole_owner(selected_run_id):
             self.event_log.append(selected_run_id, state_machine.state, EventType.RUN_CREATED, created)
             return self._run_loop(selected_run_id, goal, observations, state_machine, start_step=0)
@@ -385,6 +406,8 @@ class AgentRunner:
 
         self.safety_policy.validate_goal(snapshot.goal)
         self._restore_initial_scope()
+        # A resume continues against the live memory store (and records its reads).
+        self._recorded_reads = None
         events = self.event_log.list_events(run_id)
         try:
             self._contract = recorded_contract(events)
@@ -501,7 +524,15 @@ class AgentRunner:
     def _start_fork(self, new_run_id: str, plan: ForkPlan, *, reset_usage_limits: bool) -> RunResult:
         """Write a planned fork's first events and run it, while holding its lease."""
 
-        self.event_log.append(new_run_id, RunState.CREATED, EventType.RUN_FORKED, dict(plan.lineage))
+        lineage = dict(plan.lineage)
+        if self.memory is not None:
+            lineage["memory"] = self.memory.describe()
+        # The fork reuses the memory reads its source recorded after the fork point (it sees what the source saw).
+        source_events = self.event_log.list_events(plan.point.run_id)
+        self._recorded_reads = RecordedReads(
+            plan.point.run_id, (event for event in source_events if event.seq > plan.point.event.seq)
+        )
+        self.event_log.append(new_run_id, RunState.CREATED, EventType.RUN_FORKED, lineage)
         for event in plan.point.prefix:
             self.event_log.append(new_run_id, RunState(event.state), EventType(event.event_type), event.payload)
         if plan.handoff is not None:
@@ -617,7 +648,7 @@ class AgentRunner:
                 if decision.action == "handoff":
                     new_observation = self._handoff(run_id, state_machine.state, decision)
                 else:
-                    new_observation = self._act(run_id, state_machine.state, goal, observations, decision)
+                    new_observation = self._act(run_id, state_machine.state, goal, observations, decision, step)
                 observations = (*observations, new_observation)
                 if decision.action == "call_llm":
                     breach = self.safety_policy.usage_limits.check(self._usage, AFTER_CALL)
@@ -810,7 +841,7 @@ class AgentRunner:
         requested = decision.to_dict() | {"interrupt_id": record.interrupt_id}
         restated = self._with_merged_policy(snapshot)
         policy = [] if restated is None else [(restated.state, EventType.CHECKPOINT, restated.to_payload())]
-        self._claim(
+        claimed = self._claim(
             run_id,
             record,
             [
@@ -820,7 +851,14 @@ class AgentRunner:
             ],
         )
         try:
-            observation = self._execute_tool(run_id, current, decision, interrupt_id=record.interrupt_id)
+            observation = self._execute_tool(
+                run_id,
+                current,
+                decision,
+                interrupt_id=record.interrupt_id,
+                step=step,
+                requested_seq=claimed[-1].seq,
+            )
         except (InvalidTransitionError, SafetyError, OSError, RuntimeError, ValueError) as error:
             return self._fail(run_id, state_machine, step + 1, str(error))
         observations = (*snapshot.observations, observation)
@@ -918,8 +956,11 @@ class AgentRunner:
         run_id: str,
         record: InterruptRecord,
         entries: Sequence[tuple[RunState, EventType, dict[str, Any]]],
-    ) -> None:
+    ) -> list[EventRecord]:
         """Append the first events of a resume only if the run is still paused at ``record``.
+
+        Returns:
+            The appended records.
 
         Raises:
             ApprovalError: If another process resumed the interrupt first.
@@ -935,7 +976,7 @@ class AgentRunner:
                     "nothing was executed here"
                 )
 
-        self.event_log.append_guarded(run_id, entries, guard)
+        return self.event_log.append_guarded(run_id, entries, guard)
 
     def _handoff(self, run_id: str, state: RunState, decision: Decision) -> Observation:
         """Switch the active bot and scoped tool allowlist.
@@ -986,6 +1027,7 @@ class AgentRunner:
         goal: str,
         observations: tuple[Observation, ...],
         decision: Decision,
+        step: int | None = None,
     ) -> Observation:
         """Execute a provider or tool action.
 
@@ -995,12 +1037,13 @@ class AgentRunner:
             goal: User goal.
             observations: Current observations.
             decision: Selected decision.
+            step: Zero-based loop step (recorded as the provenance of memory writes).
 
         Returns:
             New observation produced by the action.
         """
 
-        self.event_log.append(run_id, state, EventType.ACTION_REQUESTED, decision.to_dict())
+        requested = self.event_log.append(run_id, state, EventType.ACTION_REQUESTED, decision.to_dict())
         if decision.action == "call_llm":
             request = ModelRequest(goal=goal, observations=observations, tools=self._visible_tool_specs())
             if self._contract is not None:
@@ -1029,7 +1072,7 @@ class AgentRunner:
             return observation
 
         if decision.action == "call_tool":
-            return self._execute_tool(run_id, state, decision)
+            return self._execute_tool(run_id, state, decision, step=step, requested_seq=requested.seq)
 
         raise ValueError(f"unsupported action for _act: {decision.action}")
 
@@ -1151,6 +1194,9 @@ class AgentRunner:
         state: RunState,
         decision: Decision,
         interrupt_id: str | None = None,
+        *,
+        step: int | None = None,
+        requested_seq: int | None = None,
     ) -> Observation:
         """Execute a tool call and record its result (tagged with the interrupt it was approved in).
 
@@ -1159,12 +1205,22 @@ class AgentRunner:
             state: Current state.
             decision: ``call_tool`` decision.
             interrupt_id: Interrupt that approved the call, if any.
+            step: Zero-based loop step of the call.
+            requested_seq: Sequence number of the call's ``action_requested`` event.
 
         Returns:
             Observation of the tool result.
         """
 
         tool = self._tool_for(decision)
+        if isinstance(tool, MemoryTool):
+            context = MemoryCallContext(
+                run_id=run_id,
+                step=None if step is None else step + 1,
+                bot=self.active_bot_id,
+                event_seq=requested_seq,
+            )
+            return self._record_memory_call(run_id, state, tool, decision, context, interrupt_id)
         result = tool.execute(ToolInvocation(tool_name=str(decision.target), arguments=decision.payload))
         payload: dict[str, Any] = {
             "kind": "tool",
@@ -1176,6 +1232,38 @@ class AgentRunner:
         if interrupt_id is not None:
             payload["interrupt_id"] = interrupt_id
         self.event_log.append(run_id, state, EventType.ACTION_RESULT, payload)
+        return result.to_observation()
+
+    def _record_memory_call(
+        self,
+        run_id: str,
+        state: RunState,
+        tool: MemoryTool,
+        decision: Decision,
+        context: MemoryCallContext,
+        interrupt_id: str | None,
+    ) -> Observation:
+        """Run a memory tool call and record its ``memory_read``/``memory_write`` event with its result.
+
+        Both events are one transaction. A fork's reads come from its source's recorded reads when one
+        matches (``self._recorded_reads``); everything else uses the live store.
+        """
+
+        outcome = tool.toolkit.call(tool.name, decision.payload, context, recorded=self._recorded_reads)
+        result = outcome.result
+        payload: dict[str, Any] = {
+            "kind": "tool",
+            "tool": result.tool_name,
+            "ok": result.ok,
+            "content": result.content,
+            "metadata": result.metadata,
+        }
+        if interrupt_id is not None:
+            payload["interrupt_id"] = interrupt_id
+        self.event_log.append_guarded(
+            run_id,
+            [(state, outcome.event_type, outcome.event), (state, EventType.ACTION_RESULT, payload)],
+        )
         return result.to_observation()
 
     def _visible_tool_specs(self) -> tuple[ToolSpec, ...]:

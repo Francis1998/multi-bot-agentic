@@ -348,11 +348,11 @@ class MemoryToolkit:
         key = request_key(tool, request)
         event = base | {"request": request, "request_key": key, "status": "ok"}
         pinned = recorded.take(key, namespace) if recorded is not None else None
-        if pinned is not None:
+        if recorded is not None and pinned is not None:
             hits = [dict(hit) for hit in pinned.payload["hits"] if isinstance(hit, dict)]
             event |= {
                 "source": "recorded",
-                "recorded_from": {"run_id": recorded.source_run_id if recorded else None, "seq": pinned.seq},
+                "recorded_from": {"run_id": recorded.source_run_id, "seq": pinned.seq},
                 "search": pinned.payload.get("search"),
             }
         else:
@@ -580,3 +580,46 @@ def _overlaps(first: str, second: str) -> bool:
     """Return whether one namespace is the other or one of its descendants."""
 
     return namespace_matches(first, second) or namespace_matches(second, first)
+
+
+def memory_summary(events: Sequence[EventRecord], *, inherited_through_seq: int = 0) -> dict[str, Any] | None:
+    """Summarize a run's memory use for ``report``, or return ``None`` when it used no memory.
+
+    Args:
+        events: Events of one run.
+        inherited_through_seq: Events up to this sequence number were inherited by a fork; their calls
+            belong to the parent run.
+
+    Returns:
+        The store and scope the run (or fork) recorded, and counts of its own reads (``recorded_reads``
+        were reused from the source of a fork), hits, writes, deletes, refusals, and failures, with the
+        namespaces it touched.
+    """
+
+    config: Any = None
+    for event in events:
+        if event.event_type in {EventType.RUN_CREATED.value, EventType.RUN_FORKED.value}:
+            recorded = event.payload.get("memory")
+            config = recorded if isinstance(recorded, dict) else config
+    own = [
+        event
+        for event in events
+        if event.seq > inherited_through_seq
+        and event.event_type in {EventType.MEMORY_READ.value, EventType.MEMORY_WRITE.value}
+    ]
+    if not own and config is None:
+        return None
+    reads = [event.payload for event in own if event.event_type == EventType.MEMORY_READ.value]
+    writes = [event.payload for event in own if event.event_type == EventType.MEMORY_WRITE.value]
+    statuses = [str(payload.get("status")) for payload in (*reads, *writes)]
+    return {
+        "config": config,
+        "reads": len(reads),
+        "recorded_reads": sum(1 for payload in reads if payload.get("source") == "recorded"),
+        "hits": sum(len(payload["hits"]) for payload in reads if isinstance(payload.get("hits"), list)),
+        "writes": sum(1 for payload in writes if payload.get("status") in {"created", "updated", "unchanged"}),
+        "deletes": sum(1 for payload in writes if payload.get("status") == "deleted"),
+        "refused": statuses.count("refused"),
+        "failed": statuses.count("invalid") + statuses.count("error"),
+        "namespaces": sorted({str(payload["namespace"]) for payload in (*reads, *writes) if payload.get("namespace")}),
+    }
