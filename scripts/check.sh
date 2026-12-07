@@ -131,6 +131,9 @@ recalled=$(MULTIBOT_FAKE_TOOL=memory_search PYTHONPATH=src python -m multi_bot_a
 grep "recalled from memory" <<< "$recalled"
 PYTHONPATH=src python -m multi_bot_agentic.cli memory search "markdown tables" \
   --memory-db /tmp/multi-bot-agentic-check.sqlite.memory
+# Prints the search mode on stderr: fts5 where this Python's SQLite has FTS5, else like.
+PYTHONPATH=src python -m multi_bot_agentic.cli memory list \
+  --memory-db /tmp/multi-bot-agentic-check.sqlite.memory
 PYTHONPATH=src python -m multi_bot_agentic.cli replay \
   --event-log /tmp/multi-bot-agentic-check.sqlite \
   --run-id check-memory-2 \
