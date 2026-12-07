@@ -12,38 +12,63 @@ class InvalidTransitionError(ValueError):
 
 
 ALLOWED_TRANSITIONS: dict[RunState, frozenset[RunState]] = {
-    RunState.CREATED: frozenset({RunState.OBSERVING, RunState.CANCELLED, RunState.FAILED}),
+    # An input guardrail can stop a run (or a fork) before its first step.
+    RunState.CREATED: frozenset({RunState.OBSERVING, RunState.GUARDRAIL_TRIPPED, RunState.CANCELLED, RunState.FAILED}),
     RunState.OBSERVING: frozenset({RunState.DECIDING, RunState.CANCELLED, RunState.FAILED}),
+    # A tool call a guardrail rejected is not acted on: the run observes the refusal and re-plans.
     RunState.DECIDING: frozenset(
         {
             RunState.ACTING,
+            RunState.OBSERVING,
             RunState.AWAITING_APPROVAL,
             RunState.VALIDATING,
             RunState.USAGE_LIMIT_EXCEEDED,
+            RunState.GUARDRAIL_TRIPPED,
             RunState.SUCCEEDED,
             RunState.CANCELLED,
             RunState.FAILED,
         }
     ),
-    # A paused run continues by acting on an approved call, or by observing a rejection and re-planning.
-    RunState.AWAITING_APPROVAL: frozenset({RunState.ACTING, RunState.OBSERVING, RunState.CANCELLED, RunState.FAILED}),
+    # A paused run continues by acting on an approved call, or by observing a rejection and re-planning;
+    # a guardrail can still stop an approved call whose arguments the approver edited.
+    RunState.AWAITING_APPROVAL: frozenset(
+        {RunState.ACTING, RunState.OBSERVING, RunState.GUARDRAIL_TRIPPED, RunState.CANCELLED, RunState.FAILED}
+    ),
     # A run stopped at a usage limit (before or after a model call) continues by observing again on resume.
     RunState.USAGE_LIMIT_EXCEEDED: frozenset({RunState.OBSERVING, RunState.CANCELLED, RunState.FAILED}),
+    # A tool-result guardrail can stop the run after the tool ran.
     RunState.ACTING: frozenset(
-        {RunState.OBSERVING, RunState.USAGE_LIMIT_EXCEEDED, RunState.SUCCEEDED, RunState.CANCELLED, RunState.FAILED}
+        {
+            RunState.OBSERVING,
+            RunState.USAGE_LIMIT_EXCEEDED,
+            RunState.GUARDRAIL_TRIPPED,
+            RunState.SUCCEEDED,
+            RunState.CANCELLED,
+            RunState.FAILED,
+        }
     ),
-    # A final answer checked against the output schema: valid, corrected in another round, or given up on.
+    # A final answer checked against the output schema: valid, corrected in another round, or given up on;
+    # an output guardrail can still stop a valid one.
     RunState.VALIDATING: frozenset(
-        {RunState.SUCCEEDED, RunState.OBSERVING, RunState.OUTPUT_INVALID, RunState.CANCELLED, RunState.FAILED}
+        {
+            RunState.SUCCEEDED,
+            RunState.OBSERVING,
+            RunState.OUTPUT_INVALID,
+            RunState.GUARDRAIL_TRIPPED,
+            RunState.CANCELLED,
+            RunState.FAILED,
+        }
     ),
     RunState.SUCCEEDED: frozenset(),
     RunState.FAILED: frozenset(),
     RunState.CANCELLED: frozenset(),
     RunState.OUTPUT_INVALID: frozenset(),
+    # A guardrail tripwire ends the run; fork an earlier step to continue differently.
+    RunState.GUARDRAIL_TRIPPED: frozenset(),
 }
 
 TERMINAL_STATES: frozenset[RunState] = frozenset(
-    {RunState.SUCCEEDED, RunState.FAILED, RunState.CANCELLED, RunState.OUTPUT_INVALID}
+    {RunState.SUCCEEDED, RunState.FAILED, RunState.CANCELLED, RunState.OUTPUT_INVALID, RunState.GUARDRAIL_TRIPPED}
 )
 
 

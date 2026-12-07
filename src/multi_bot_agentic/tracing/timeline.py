@@ -2,7 +2,8 @@
 
 The timeline is the shared input of the OpenTelemetry span builder and the Mermaid renderer.
 It pairs every decision with its ``action_requested``/``action_result`` events, tracks which
-bot was active, and records handoffs, approvals, checkpoints, resumes, fork points, and the outcome.
+bot was active, and records handoffs, approvals, guardrail checks, checkpoints, resumes, fork points,
+and the outcome.
 Parsing is pure: it never calls a provider or a tool and never touches the event log.
 """
 
@@ -25,6 +26,8 @@ TERMINAL_EVENT_STATES: Mapping[str, str] = {
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # Rule id of the handoff a fork records when it switches bots (mirrors multi_bot_agentic.fork).
 FORK_BOT_OVERRIDE_RULE: Final[str] = "fork.bot-override"
+# States a ``run_failed`` event can record instead of ``failed``.
+_FAILED_STATES: Final[frozenset[str]] = frozenset({"output_invalid", "guardrail_tripped"})
 
 
 class TraceInputError(ValueError):
@@ -124,6 +127,7 @@ class ToolCall:
         metadata: Tool result metadata (MCP server, era, error kind, ...).
         failure: Failure reason when the call never produced a result.
         interrupted: True when the run was resumed before the call recorded a result.
+        withheld: True when a tool-result guardrail blocked the result (``content`` is a placeholder).
     """
 
     decision: DecisionRef
@@ -137,6 +141,7 @@ class ToolCall:
     metadata: Mapping[str, Any]
     failure: str | None = None
     interrupted: bool = False
+    withheld: bool = False
 
 
 @dataclass(frozen=True)
@@ -211,6 +216,39 @@ class OutputValidation:
     retry: bool | None
     output_bytes: int | None
     schema_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class GuardrailVerdict:
+    """The guardrails checked at one stage (a ``guardrail_result`` event).
+
+    Attributes:
+        seq: Sequence number of the event.
+        at: Event timestamp.
+        agent: Bot active at the check, if known.
+        stage: ``input``, ``tool_call``, ``tool_result``, or ``output``.
+        step: Step checked (``history`` numbering).
+        target: Tool of a tool-stage check.
+        outcome: ``passed``, ``warned``, ``rejected``, or ``tripped``.
+        names: Guardrails evaluated, in order.
+        failed: Guardrails that failed.
+        guardrail: The guardrail whose failure decided the outcome, if any.
+        action: Its action.
+        reason: Its reason (exported only with content: it can describe the checked content).
+    """
+
+    seq: int
+    at: str
+    agent: str | None
+    stage: str
+    step: int | None
+    target: str | None
+    outcome: str
+    names: tuple[str, ...]
+    failed: int
+    guardrail: str | None = None
+    action: str | None = None
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -314,6 +352,7 @@ Step: TypeAlias = (
     | Resume
     | Fork
     | UsageLimitStop
+    | GuardrailVerdict
 )
 
 
@@ -324,8 +363,9 @@ class Outcome:
     Attributes:
         seq: Sequence number of the terminal event.
         at: Event timestamp.
-        state: ``succeeded``, ``failed``, ``cancelled``, or ``output_invalid`` (a ``run_failed`` event
-            recorded in that state when the final answer never validated).
+        state: ``succeeded``, ``failed``, ``cancelled``, ``output_invalid`` (a ``run_failed`` event
+            recorded in that state when the final answer never validated), or ``guardrail_tripped`` (one
+            recorded when a guardrail tripwire stopped the run).
         answer: Final answer (content) for succeeded runs.
         reason: Failure or cancellation reason.
         steps: Loop steps the run took.
@@ -361,6 +401,7 @@ class RunTimeline:
         awaiting_approval: True when the run is paused at a human-approval interrupt.
         output_schema_sha256: Digest of the run's output schema, when it has one.
         usage_limit_exceeded: True when a usage limit stopped the run and it was not resumed since.
+        guardrails_sha256: Digest of the run's guardrails, when it has any.
     """
 
     run_id: str
@@ -379,6 +420,7 @@ class RunTimeline:
     awaiting_approval: bool = False
     output_schema_sha256: str | None = None
     usage_limit_exceeded: bool = False
+    guardrails_sha256: str | None = None
 
     @property
     def final_state(self) -> str:
@@ -531,6 +573,7 @@ class _TimelineBuilder:
             awaiting_approval=self.outcome is None and last.state == "awaiting_approval",
             output_schema_sha256=_output_schema_sha256(first),
             usage_limit_exceeded=self.outcome is None and last.state == "usage_limit_exceeded",
+            guardrails_sha256=_guardrails_sha256(first),
         )
 
     def _consume(self, event: EventRecord) -> None:
@@ -585,6 +628,8 @@ class _TimelineBuilder:
             self._apply_edited_arguments(event)
         elif event.event_type in {"output_validation_failed", "final_output"}:
             self.steps.append(_output_validation(event))
+        elif event.event_type == "guardrail_result":
+            self.steps.append(_guardrail_verdict(event, self.active_bot))
         elif event.event_type in TERMINAL_EVENT_STATES:
             self._on_terminal(event)
 
@@ -697,6 +742,7 @@ class _TimelineBuilder:
                     ok=bool(payload.get("ok")),
                     content=str(payload.get("content", "")),
                     metadata=_mapping(payload.get("metadata")),
+                    withheld=isinstance(payload.get("withheld"), dict),
                 )
             )
         elif kind == "handoff":
@@ -739,7 +785,7 @@ class _TimelineBuilder:
         """Record the outcome and close anything the failure interrupted."""
 
         payload = event.payload
-        state = "output_invalid" if event.state == "output_invalid" else TERMINAL_EVENT_STATES[event.event_type]
+        state = event.state if event.state in _FAILED_STATES else TERMINAL_EVENT_STATES[event.event_type]
         reason = _optional_str(payload.get("reason"))
         if self.open_action is not None:
             ended_at = self.open_action.next_at or event.timestamp
@@ -862,6 +908,37 @@ def _output_validation(event: EventRecord) -> OutputValidation:
         output_bytes=size if _is_count(size) else None,
         schema_sha256=_optional_str(payload.get("schema_sha256")),
     )
+
+
+def _guardrail_verdict(event: EventRecord, agent: str | None) -> GuardrailVerdict:
+    """Read a ``guardrail_result`` event."""
+
+    payload = event.payload
+    checks = payload.get("checks")
+    entries = [item for item in checks if isinstance(item, dict)] if isinstance(checks, list) else []
+    step = payload.get("step")
+    return GuardrailVerdict(
+        seq=event.seq,
+        at=event.timestamp,
+        agent=agent,
+        stage=str(payload.get("stage") or "unknown"),
+        step=step if _is_count(step) else None,
+        target=_optional_str(payload.get("target")),
+        outcome=str(payload.get("outcome") or "unknown"),
+        names=tuple(str(item.get("guardrail")) for item in entries),
+        failed=sum(1 for item in entries if item.get("passed") is not True),
+        guardrail=_optional_str(payload.get("guardrail")),
+        action=_optional_str(payload.get("action")),
+        reason=_optional_str(payload.get("reason")),
+    )
+
+
+def _guardrails_sha256(first: EventRecord) -> str | None:
+    """Return the guardrails digest a run recorded in its first event."""
+
+    if first.event_type not in {"run_created", "run_forked"}:
+        return None
+    return _optional_str(_mapping(first.payload.get("guardrails")).get("sha256"))
 
 
 def _output_schema_sha256(first: EventRecord) -> str | None:

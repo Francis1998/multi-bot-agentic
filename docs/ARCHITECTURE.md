@@ -40,6 +40,8 @@ Current deterministic rules:
 - `tool.result-needs-synthesis`: send tool results back to the provider.
 - `approval.rejected-needs-replan`: after a human rejected a tool call, ask the provider to re-plan with the
   rejection reason (an `approval:<tool>` observation) instead of running it.
+- `guardrail.rejected-needs-replan`: after a `reject_call` guardrail refused a tool call, ask the provider to re-plan
+  with the guardrail's reason (a `guardrail:<tool>` observation) instead of running it (see [Guardrails](#guardrails)).
 - `model.done-or-budget`: finish on `DONE:<answer>` or final budget step. With an output schema
   (`--output-schema`) the answer is validated first (see [Structured Output](#structured-output)).
 - `output.invalid-needs-correction`: after a final answer failed output-schema validation, ask the provider for a
@@ -53,7 +55,7 @@ fail, or cancel. A tool request may first pause for approval. The LLM never invo
 
 ## Durable Event Log
 
-The sqlite event log stores every lifecycle transition, observation, decision, action request, action result, model call's usage and cost (`llm_usage`), usage-limit stop, human-approval interrupt and decision, output-schema validation (`output_validation_failed`, `final_output`), long-term memory read and write (`memory_read`, `memory_write`), and failure with a per-run sequence number. A run can be replayed without calling a provider. Its `run_leases` table holds the lease of the process currently continuing each run (see [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts)); it is operational state, not part of the replayed history.
+The sqlite event log stores every lifecycle transition, observation, decision, action request, action result, model call's usage and cost (`llm_usage`), usage-limit stop, human-approval interrupt and decision, output-schema validation (`output_validation_failed`, `final_output`), long-term memory read and write (`memory_read`, `memory_write`), guardrail check (`guardrail_result`), and failure with a per-run sequence number. A run can be replayed without calling a provider. Its `run_leases` table holds the lease of the process currently continuing each run (see [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts)); it is operational state, not part of the replayed history.
 
 `run` creates the log file and its directory when they are missing. Commands that read a log (`replay`, `report`, `resume`, `history`, `trace`, and `fork`) never create one: a missing `--event-log` fails with `error: event log not found: <path>` and exit code 2, so a mistyped path is not mistaken for a run that recorded nothing.
 
@@ -103,15 +105,23 @@ stateDiagram-v2
     usage_limit_exceeded --> observing: resume with the limit raised
     usage_limit_exceeded --> cancelled
     usage_limit_exceeded --> failed
+    created --> guardrail_tripped: an input guardrail blocked the goal
+    deciding --> observing: a guardrail rejected the tool call (reject_call)
+    deciding --> guardrail_tripped: a tool-call or output guardrail blocked
+    awaiting_approval --> guardrail_tripped: a guardrail blocked the approver's edited call
+    acting --> guardrail_tripped: a tool-result guardrail blocked
+    validating --> guardrail_tripped: an output guardrail blocked a valid answer
     succeeded --> [*]
     failed --> [*]
     cancelled --> [*]
     output_invalid --> [*]
+    guardrail_tripped --> [*]
 ```
 
 Every non-terminal state can also move to `failed` or `cancelled`. `output_invalid` is terminal (exit code 4); it
 is recorded as a `run_failed` event in state `output_invalid`, so tools that only read event types still see a
-failure. `awaiting_approval` and `usage_limit_exceeded` are the states a run rests in between processes: the run
+failure. `guardrail_tripped` is terminal too (exit code 6), recorded the same way as a `run_failed` event in that
+state, with the tripwire in its payload. `awaiting_approval` and `usage_limit_exceeded` are the states a run rests in between processes: the run
 records an `interrupt` (or `usage_limit_exceeded`) event and a checkpoint, exits (code 3, or 5), and a later `resume`
 continues from that state after a human decided (or with a higher limit). Invalid transitions raise
 `InvalidTransitionError` and are covered
@@ -132,7 +142,7 @@ EventRecord[] -> parse_run() -> RunTimeline -> build_trace() -> Trace -> render_
 ```
 
 - `timeline.py` pairs each decision with its `action_requested`/`action_result` events and tracks the active bot,
-  handoffs, approvals, checkpoints, resumes, fork points, and the outcome.
+  handoffs, approvals, guardrail checks, checkpoints, resumes, fork points, and the outcome.
 - `spans.py` builds the GenAI span tree: a root `invoke_agent` span, `invoke_agent {bot}` spans per bot,
   `chat`/`generate_content` spans for provider calls, and `execute_tool` spans for built-in and MCP tools. Each
   carries its decision's rule id, explanation, and rejected actions. Ids are SHA-256 digests of the run id and
@@ -276,6 +286,31 @@ TOOL:memory_*:<args> -> decision engine (allowlist) -> approval gate -> runner._
   spans and `ok (search: N hits, live|recorded)` to Mermaid replies.
 
 See `docs/guides/LONG_TERM_MEMORY_GUIDE.md`.
+
+## Guardrails
+
+```text
+run/fork start -> input guardrails on the goal                         -> guardrail_result (state created)
+call_tool      -> tool_call guardrails, before any approval interrupt   -> guardrail_result (state deciding)
+                  reject_call -> refusal observation guardrail:<tool> + checkpoint, one transaction -> re-plan
+approved call  -> tool_call guardrails again when the approver edited the arguments (inside the resume's claim)
+tool returns   -> tool_result guardrails, before the result is recorded -> action_result + guardrail_result, one transaction
+finish         -> output guardrails, after output-schema validation     -> guardrail_result (+ final_output) + run_completed
+block          -> guardrail_result + state_transition + run_failed in state guardrail_tripped, one transaction -> exit 6
+```
+
+- `guardrails.py` holds the `Guardrail` protocol, `GuardrailContext`/`GuardrailResult`, the JSON configuration
+  loader, the built-in checks (`deny_patterns`, `max_chars`, `pii`, `secrets`, `tool_args`, `json_schema`,
+  `custom`), and deterministic evaluation: every applicable guardrail runs in configuration order, the most severe
+  failure decides (`block` > `reject_call` > `warn`), and a guardrail without a valid verdict fails closed as `block`.
+- `SafetyPolicy.guardrails` is recorded with its SHA-256 digest in `run_created` (or `run_forked`), like the output
+  contract. `resume` continues with exactly the recorded guardrails (a different set is refused; custom checks are
+  never imported from the log, so they must be given again); `fork` inherits or replaces them.
+- A blocked tool result is withheld: the `action_result` keeps a placeholder, its SHA-256 digest, and its size.
+- `replay`, `report` (`guardrails`), `history`, `trace` (`multi_bot_agentic.guardrail` span events, `error.type`
+  `guardrail_tripped`), and `eval` (`expected_guardrails`) read the `guardrail_result` events.
+
+See `docs/guides/GUARDRAILS_GUIDE.md`.
 
 ## HITL Approval Gate
 

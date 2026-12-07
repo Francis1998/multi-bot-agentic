@@ -11,6 +11,7 @@ import pytest
 from multi_bot_agentic.approval import ApprovalDecision, decide_interrupt
 from multi_bot_agentic.bots import BotSpec
 from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
+from multi_bot_agentic.guardrails import GuardrailSet
 from multi_bot_agentic.llm.fake import FakeLLMAdapter
 from multi_bot_agentic.memory import MemoryScope, MemoryStore, MemoryToolkit, Provenance
 from multi_bot_agentic.memory.tools import memory_summary
@@ -102,6 +103,45 @@ def test_run_two_recalls_a_fact_stored_by_run_one(event_log: SQLiteEventLog, sto
     assert read.event_type == "memory_read"
     assert (read.payload["source"], read.payload["request"]["query"]) == ("live", QUESTION)
     assert [hit["provenance"]["run_id"] for hit in read.payload["hits"]] == ["run-1"]
+
+
+def test_guardrails_check_memory_tool_results(event_log: SQLiteEventLog, store: MemoryStore) -> None:
+    store.put("default", "format", FACT)
+    guardrails = GuardrailSet.from_config(
+        {
+            "guardrails": [
+                {
+                    "name": "no-table-preferences",
+                    "type": "deny_patterns",
+                    "patterns": ["Markdown tables"],
+                    "stages": ["tool_result"],
+                }
+            ]
+        }
+    )
+    runner = _runner(
+        event_log,
+        store,
+        "memory_search",
+        policy=SafetyPolicy(max_steps=6, guardrails=guardrails),
+    )
+
+    result = runner.run(QUESTION, run_id="guarded-memory")
+
+    assert result.state is RunState.GUARDRAIL_TRIPPED
+    events = event_log.list_events("guarded-memory")
+    assert [event.event_type for event in events[-5:]] == [
+        "memory_read",
+        "action_result",
+        "guardrail_result",
+        "state_transition",
+        "run_failed",
+    ]
+    tool_result = events[-4].payload
+    assert tool_result["content"] == "[withheld: guardrail no-table-preferences blocked this tool result]"
+    assert tool_result["withheld"]["guardrail"] == "no-table-preferences"
+    assert events[-3].payload["stage"] == "tool_result"
+    assert events[-3].payload["outcome"] == "tripped"
 
 
 def test_runs_without_memory_record_nothing_new(event_log: SQLiteEventLog) -> None:

@@ -1,0 +1,29 @@
+{
+  "scenario_id": "guardrail_reject_then_replan",
+  "goal": "Summarize the deployment settings",
+  "scripted_responses": [
+    "TOOL:readonly_file:../deploy/.env",
+    "DONE: summarized the deployment settings from the docs instead of reading files outside docs/"
+  ],
+  "guardrails": {
+    "guardrails": [
+      {
+        "name": "docs-only",
+        "type": "tool_args",
+        "tools": ["readonly_file"],
+        "path_prefixes": ["docs/"],
+        "action": "reject_call"
+      },
+      {
+        "name": "no-secrets",
+        "type": "secrets",
+        "stages": ["input", "tool_call", "tool_result", "output"],
+        "action": "block"
+      }
+    ]
+  },
+  "expected_tools": [],
+  "expected_guardrails": [{"guardrail": "docs-only", "stage": "tool_call", "outcome": "rejected"}],
+  "expected_answer_contains": "instead of reading files outside docs/",
+  "max_steps": 6
+}

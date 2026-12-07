@@ -41,7 +41,8 @@ class FakeLLMAdapter:
 
         Returns:
             Model output containing either a tool request or final answer, with deterministic
-            usage. After a human rejected the tool call, it re-plans by finishing without the tool.
+            usage. After a human or a guardrail rejected the tool call, it re-plans by finishing without
+            the tool.
             With an output schema, its first final answer is still plain text (like a model that
             ignores the format), so every fake run shows one correction round: after the validation
             errors it answers with a JSON document built from the schema, the goal, and the latest
@@ -65,6 +66,11 @@ class FakeLLMAdapter:
             reason = str(latest.metadata.get("reason") or "no reason given")
             text = f"DONE: re-planned without {tool} after a human rejected it ({reason})"
             mode = "deterministic-replan-after-rejection"
+        elif latest is not None and latest.source.startswith("guardrail:"):
+            tool = latest.source.removeprefix("guardrail:")
+            guardrail = str(latest.metadata.get("guardrail") or "a guardrail")
+            text = f"DONE: re-planned without {tool} after guardrail {guardrail} rejected the call"
+            mode = "deterministic-replan-after-guardrail"
         elif not [observation for observation in request.observations if observation.source.startswith("tool:")]:
             text = f"TOOL:{self.tool_name}:{request.goal[:120]}"
             mode = "deterministic-checklist-request" if self.tool_name == "checklist" else "deterministic-tool-request"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -26,7 +26,26 @@ from multi_bot_agentic.bots import BotSpec
 from multi_bot_agentic.checkpoint import CheckpointSnapshot, load_latest_checkpoint, save_checkpoint
 from multi_bot_agentic.decision import DeterministicDecisionEngine
 from multi_bot_agentic.event_log import EventRecord, RunLease, SQLiteEventLog
-from multi_bot_agentic.fork import ForkPlan, plan_fork
+from multi_bot_agentic.fork import ForkPlan, parse_lineage, plan_fork
+from multi_bot_agentic.guardrails import (
+    GUARDRAILS_KEY,
+    INPUT,
+    OUTPUT,
+    REJECTED,
+    TOOL_CALL,
+    TOOL_RESULT,
+    TRIPPED,
+    GuardrailConfigError,
+    GuardrailContext,
+    GuardrailEvaluation,
+    GuardrailTrip,
+    argument_text,
+    content_digest,
+    continued_guardrails,
+    recorded_trip,
+    withheld_content,
+)
+from multi_bot_agentic.guardrails import rejection_observation as guardrail_refusal
 from multi_bot_agentic.lifecycle import InvalidTransitionError, RunStateMachine
 from multi_bot_agentic.llm.base import BilledCallError, LLMAdapter
 from multi_bot_agentic.memory.tools import MemoryCallContext, MemoryTool, MemoryToolkit, RecordedReads
@@ -81,6 +100,7 @@ class RunResult:
         usage: Running usage totals the run's limits count (a fork's include its inherited calls).
         usage_limit: The limit that stopped the run when ``state`` is ``usage_limit_exceeded``.
         still_stopped: True when ``resume`` found the run still over that limit and wrote nothing.
+        guardrail: The tripwire that stopped the run when ``state`` is ``guardrail_tripped``.
     """
 
     run_id: str
@@ -94,6 +114,7 @@ class RunResult:
     usage: UsageTotals | None = None
     usage_limit: LimitBreach | None = None
     still_stopped: bool = False
+    guardrail: GuardrailTrip | None = None
 
 
 class ResumeError(ValueError):
@@ -129,6 +150,18 @@ class RunBusyError(ResumeError):
 
 class RunExistsError(ValueError):
     """Raised when ``AgentRunner.run`` gets a run id the event log already holds; nothing is appended."""
+
+
+class _TripwireError(Exception):
+    """A tool-result guardrail blocked: the run loop stops the run with ``entries`` written first.
+
+    Deliberately not a ``RuntimeError``/``ValueError``, so it never ends up as an ordinary failure.
+    """
+
+    def __init__(self, evaluation: GuardrailEvaluation, entries: list[tuple[RunState, EventType, dict[str, Any]]]):
+        super().__init__(f"guardrail tripwire at the {evaluation.stage} stage")
+        self.evaluation = evaluation
+        self.entries = entries
 
 
 # Event types that end a run, mapped to the terminal state they record.
@@ -187,6 +220,7 @@ def recorded_outcome(event_log: SQLiteEventLog, run_id: str) -> RunResult | None
         output=output,
         output_errors=errors,
         usage=UsageTotals.from_events(events),
+        guardrail=recorded_trip(events) if state is RunState.GUARDRAIL_TRIPPED else None,
     )
 
 
@@ -194,11 +228,14 @@ def terminal_state(event: EventRecord) -> RunState:
     """Return the state a terminal event recorded.
 
     A run whose final answer never validated ends with a ``run_failed`` event in state
-    ``output_invalid``; every other terminal event type maps to one state.
+    ``output_invalid``, and a run a guardrail stopped with one in state ``guardrail_tripped``; every
+    other terminal event type maps to one state.
     """
 
     if event.state == RunState.OUTPUT_INVALID.value:
         return RunState.OUTPUT_INVALID
+    if event.state == RunState.GUARDRAIL_TRIPPED.value:
+        return RunState.GUARDRAIL_TRIPPED
     return _TERMINAL_EVENT_STATES[event.event_type]
 
 
@@ -273,6 +310,10 @@ class AgentRunner:
         self._output_failures = 0
         self._initial_usage_limits = self.safety_policy.usage_limits
         self._usage = UsageTotals()
+        # The guardrails this runner was given, and those of the current run (a resume and a fork can
+        # continue with a run's recorded guardrails when the runner was given none).
+        self._initial_guardrails = self.safety_policy.guardrails
+        self._guardrails = self._initial_guardrails
         self.decision_engine = DeterministicDecisionEngine(
             provider_name=provider.provider_name,
             bots=self.bots or None,
@@ -289,6 +330,12 @@ class AgentRunner:
         against its schema. The contract is recorded in the ``run_created`` event, and every
         invalid answer is fed back to the model for another round, up to ``retries`` rounds;
         then the run ends in state ``output_invalid``.
+
+        The guardrails of ``SafetyPolicy.guardrails`` are recorded in the ``run_created`` event and check
+        the goal before the first model call, every tool call (before an approval interrupt), every tool
+        result (before the model sees it), and the final answer. A ``block`` failure ends the run in state
+        ``guardrail_tripped``; a ``reject_call`` failure feeds a refusal back to the model instead of
+        running the tool; every check is recorded as a ``guardrail_result`` event.
 
         Args:
             goal: User goal.
@@ -324,10 +371,16 @@ class AgentRunner:
             created["usage_limits"] = self.safety_policy.usage_limits.to_dict()
         if self.memory is not None:
             created["memory"] = self.memory.describe()
+        self._guardrails = self._initial_guardrails
+        if self._guardrails:
+            created[GUARDRAILS_KEY] = self._guardrails.to_record()
         self._usage = UsageTotals()
         self._recorded_reads = None
         with self._sole_owner(selected_run_id):
             self.event_log.append(selected_run_id, state_machine.state, EventType.RUN_CREATED, created)
+            tripped = self._check_input(selected_run_id, state_machine, goal, step=0)
+            if tripped is not None:
+                return tripped
             return self._run_loop(selected_run_id, goal, observations, state_machine, start_step=0)
 
     def resume(self, run_id: str, *, reset_usage_limits: bool = False) -> RunResult:
@@ -362,6 +415,11 @@ class AgentRunner:
         stopped at a usage limit continues once it is resumed with a higher limit. While the limit
         that stopped it still holds, ``resume`` returns the stop again and writes nothing.
 
+        The guardrails the run recorded stay in force and cannot change: a runner with guardrails must
+        have exactly the recorded ones (same digest); a runner without any rebuilds the recorded ones
+        (built-in types only: custom checks are never imported from an event log). A run that tripped a
+        guardrail is finished, so ``resume`` returns its recorded outcome.
+
         Args:
             run_id: Existing run identifier.
             reset_usage_limits: Drop the recorded usage limits, so only this runner's apply.
@@ -376,8 +434,9 @@ class AgentRunner:
             ApprovalError: If an earlier resume claimed the approved call but recorded no result, or the
                 approved tool is not registered or allowed in this resume. Nothing was written.
             ResumeError: If an unfinished run has no usable checkpoint, the
-                checkpoint's active bot is not registered on this runner, or the run's recorded
-                output contract is unusable.
+                checkpoint's active bot is not registered on this runner, the run's recorded
+                output contract is unusable, or this runner's guardrails differ from the recorded ones
+                (or the recorded ones cannot be rebuilt).
         """
 
         recorded = recorded_outcome(self.event_log, run_id)
@@ -414,6 +473,17 @@ class AgentRunner:
         except SchemaError as error:
             raise ResumeError(f"cannot resume run {run_id}: {error}") from error
         self._output_failures = failed_attempts(events, self._contract.schema.sha256) if self._contract else 0
+        try:
+            self._guardrails = continued_guardrails(events, self._initial_guardrails, run_id=run_id)
+        except GuardrailConfigError as error:
+            raise ResumeError(f"cannot resume run {run_id}: {error}") from error
+        unchecked = self._unchecked_goal(events, snapshot)
+        if unchecked is not None:
+            # The run (a fork that died before its starting state was written) never checked its goal.
+            goal, start = unchecked
+            tripped = self._check_input(run_id, RunStateMachine(), goal, step=start)
+            if tripped is not None:
+                return tripped
         if snapshot.active_bot_id is not None:
             bot = self.bots.get(snapshot.active_bot_id)
             if bot is None:
@@ -480,7 +550,9 @@ class AgentRunner:
         (``SafetyPolicy.max_steps`` counts the inherited steps). The source run is not modified,
         and it does not need to be finished. Usage totals start from the source's totals at the
         fork point (its inherited ``llm_usage`` events); the usage limits recorded there apply,
-        each replaced by a limit this runner sets.
+        each replaced by a limit this runner sets. The fork runs under this runner's guardrails, or,
+        when it has none, under the source's recorded ones; either way they are recorded in the
+        ``run_forked`` event, and the fork's goal is checked by its input guardrails before its first step.
 
         Every check in :func:`multi_bot_agentic.fork.plan_fork` runs before anything is written.
 
@@ -517,6 +589,7 @@ class AgentRunner:
             bot_id=bot_id,
             output_schema=output_schema,
             output_retries=output_retries,
+            guardrails=self._initial_guardrails,
         )
         with self._sole_owner(new_run_id):
             return self._start_fork(new_run_id, plan, reset_usage_limits=reset_usage_limits)
@@ -539,15 +612,14 @@ class AgentRunner:
             self.event_log.append(new_run_id, RunState.CREATED, EventType.ACTION_RESULT, dict(plan.handoff))
         self._usage, limits = fork_usage(plan, self.safety_policy.usage_limits, reset=reset_usage_limits)
         # The fork's own starting state: a fork that dies in its first step resumes with its overrides.
-        save_checkpoint(
-            self.event_log,
+        start = CheckpointSnapshot(
             run_id=new_run_id,
             goal=plan.goal,
             step=plan.at_step,
             state=RunState.CREATED,
             observations=plan.observations,
             active_bot_id=plan.bot,
-            require_approval=plan.require_approval,
+            require_approval=tuple(sorted(set(plan.require_approval))),
             usage_limits=limits,
         )
         self.active_bot_id = plan.bot
@@ -561,7 +633,18 @@ class AgentRunner:
         self._output_failures = (
             failed_attempts(plan.point.prefix, self._contract.schema.sha256) if self._contract else 0
         )
-        return self._run_loop(new_run_id, plan.goal, plan.observations, RunStateMachine(), start_step=plan.at_step)
+        self._guardrails = plan.guardrails
+        state_machine = RunStateMachine()
+        # The goal's check is written with the starting checkpoint, so the fork never resumes from its own
+        # starting state without it (a resume also checks a fork whose starting state was never written).
+        evaluation = self._evaluate(INPUT, new_run_id, plan.at_step, plan.goal)
+        checks = [] if evaluation is None else [(RunState.CREATED, EventType.GUARDRAIL_RESULT, evaluation.to_payload())]
+        if evaluation is not None and evaluation.outcome == TRIPPED:
+            return self._trip(new_run_id, state_machine, checks, evaluation, steps=plan.at_step)
+        self.event_log.append_guarded(
+            new_run_id, [*checks, (RunState.CREATED, EventType.CHECKPOINT, start.to_payload())]
+        )
+        return self._run_loop(new_run_id, plan.goal, plan.observations, state_machine, start_step=plan.at_step)
 
     def _run_loop(
         self,
@@ -615,6 +698,10 @@ class AgentRunner:
 
                 if decision.action == "finish":
                     if self._contract is None:
+                        answer = str(decision.payload.get("answer", ""))
+                        tripped = self._check_output(run_id, state_machine, answer, step + 1)
+                        if tripped is not None:
+                            return tripped
                         return self._succeed(run_id, state_machine, step + 1, decision)
                     checked = self._check_final_answer(
                         run_id, state_machine, goal, observations, decision, step, self._contract
@@ -640,6 +727,14 @@ class AgentRunner:
                     )
 
                 if decision.action == "call_tool":
+                    # Checked before a human is asked to approve the call and before it runs.
+                    tool_check = self._check_tool_call(run_id, state_machine, goal, observations, decision, step)
+                    if isinstance(tool_check, RunResult):
+                        return tool_check
+                    if tool_check is not None:
+                        # Rejected: the refusal is the next observation, so the model re-plans.
+                        observations = tool_check
+                        continue
                     matched = self._approval_patterns(decision)
                     if matched:
                         return self._interrupt(run_id, state_machine, goal, observations, decision, step, matched)
@@ -648,7 +743,10 @@ class AgentRunner:
                 if decision.action == "handoff":
                     new_observation = self._handoff(run_id, state_machine.state, decision)
                 else:
-                    new_observation = self._act(run_id, state_machine.state, goal, observations, decision, step)
+                    try:
+                        new_observation = self._act(run_id, state_machine.state, goal, observations, decision, step)
+                    except _TripwireError as tripwire:
+                        return self._trip(run_id, state_machine, tripwire.entries, tripwire.evaluation, steps=step + 1)
                 observations = (*observations, new_observation)
                 if decision.action == "call_llm":
                     breach = self.safety_policy.usage_limits.check(self._usage, AFTER_CALL)
@@ -837,6 +935,28 @@ class AgentRunner:
                 f"cannot run approved interrupt {record.interrupt_id}: {error}; "
                 "resume with the same tools as the run (for example the same --mcp-config)"
             ) from error
+        checks: list[tuple[RunState, EventType, dict[str, Any]]] = []
+        if record.decision.args_edited:
+            # The approver's arguments were never checked: the tool-call guardrails see them before they run.
+            evaluation = self._evaluate(
+                TOOL_CALL,
+                run_id,
+                step + 1,
+                argument_text(decision.payload),
+                tool=decision.target,
+                arguments=decision.payload,
+            )
+            if evaluation is not None:
+                checks.append((state_machine.state, EventType.GUARDRAIL_RESULT, evaluation.to_payload()))
+                if evaluation.outcome == TRIPPED:
+                    guard = self._claim_guard(run_id, record)
+                    return self._trip(run_id, state_machine, checks, evaluation, steps=step + 1, guard=guard)
+                if evaluation.outcome == REJECTED:
+                    observations = (*snapshot.observations, guardrail_refusal(evaluation))
+                    checkpoint = self._next_checkpoint(snapshot, state_machine.state, observations)
+                    closing = (state_machine.state, EventType.CHECKPOINT, checkpoint.to_payload())
+                    self._claim(run_id, record, [*checks, closing])
+                    return self._run_loop(run_id, snapshot.goal, observations, state_machine, start_step=step + 1)
         previous, current = state_machine.transition_to(RunState.ACTING)
         requested = decision.to_dict() | {"interrupt_id": record.interrupt_id}
         restated = self._with_merged_policy(snapshot)
@@ -846,6 +966,7 @@ class AgentRunner:
             record,
             [
                 *policy,
+                *checks,
                 (current, EventType.STATE_TRANSITION, {"from": previous.value, "to": current.value}),
                 (current, EventType.ACTION_REQUESTED, requested),
             ],
@@ -855,10 +976,12 @@ class AgentRunner:
                 run_id,
                 current,
                 decision,
+                step,
                 interrupt_id=record.interrupt_id,
-                step=step,
                 requested_seq=claimed[-1].seq,
             )
+        except _TripwireError as tripwire:
+            return self._trip(run_id, state_machine, tripwire.entries, tripwire.evaluation, steps=step + 1)
         except (InvalidTransitionError, SafetyError, OSError, RuntimeError, ValueError) as error:
             return self._fail(run_id, state_machine, step + 1, str(error))
         observations = (*snapshot.observations, observation)
@@ -918,6 +1041,28 @@ class AgentRunner:
         )
         return self._run_loop(run_id, snapshot.goal, observations, state_machine, start_step=snapshot.step + 1)
 
+    def _unchecked_goal(self, events: Sequence[EventRecord], snapshot: CheckpointSnapshot) -> tuple[str, int] | None:
+        """Return the goal and step of a run's own input check when its guardrails require one it never recorded.
+
+        A fork's inherited checks are the parent's, so only checks after its inherited events count.
+        """
+
+        if not self._guardrails.applicable(INPUT):
+            return None
+        ordered = sorted(events, key=lambda event: event.seq)
+        lineage = parse_lineage(ordered[0])
+        own_after = ordered[0].seq + lineage.inherited_events if lineage is not None else 0
+        for event in ordered:
+            if (
+                event.seq > own_after
+                and event.event_type == EventType.GUARDRAIL_RESULT.value
+                and event.payload.get("stage") == INPUT
+            ):
+                return None
+        if lineage is not None:
+            return (lineage.goal or snapshot.goal), lineage.fork_step
+        return snapshot.goal, 0
+
     def _with_merged_policy(self, snapshot: CheckpointSnapshot) -> CheckpointSnapshot | None:
         """Return ``snapshot`` restated with this resume's approval policy and usage limits, or ``None``.
 
@@ -966,6 +1111,12 @@ class AgentRunner:
             ApprovalError: If another process resumed the interrupt first.
         """
 
+        return self.event_log.append_guarded(run_id, entries, self._claim_guard(run_id, record))
+
+    @staticmethod
+    def _claim_guard(run_id: str, record: InterruptRecord) -> Callable[[list[EventRecord]], None]:
+        """Return the check that a run is still paused at ``record`` (see :meth:`_claim`)."""
+
         def guard(events: list[EventRecord]) -> None:
             current = next(
                 (item for item in collect_interrupts(events) if item.interrupt_id == record.interrupt_id), None
@@ -976,7 +1127,7 @@ class AgentRunner:
                     "nothing was executed here"
                 )
 
-        return self.event_log.append_guarded(run_id, entries, guard)
+        return guard
 
     def _handoff(self, run_id: str, state: RunState, decision: Decision) -> Observation:
         """Switch the active bot and scoped tool allowlist.
@@ -1027,7 +1178,7 @@ class AgentRunner:
         goal: str,
         observations: tuple[Observation, ...],
         decision: Decision,
-        step: int | None = None,
+        step: int,
     ) -> Observation:
         """Execute a provider or tool action.
 
@@ -1037,10 +1188,13 @@ class AgentRunner:
             goal: User goal.
             observations: Current observations.
             decision: Selected decision.
-            step: Zero-based loop step (recorded as the provenance of memory writes).
+            step: Zero-based loop step; tool provenance and guardrail events use one-based numbering.
 
         Returns:
             New observation produced by the action.
+
+        Raises:
+            _TripwireError: If a tool-result guardrail blocked the tool's result (nothing was written yet).
         """
 
         requested = self.event_log.append(run_id, state, EventType.ACTION_REQUESTED, decision.to_dict())
@@ -1193,34 +1347,41 @@ class AgentRunner:
         run_id: str,
         state: RunState,
         decision: Decision,
+        step: int,
         interrupt_id: str | None = None,
         *,
-        step: int | None = None,
         requested_seq: int | None = None,
     ) -> Observation:
         """Execute a tool call and record its result (tagged with the interrupt it was approved in).
+
+        The tool-result guardrails check the result before it is recorded; their verdict is written in the
+        same transaction as the result. A result a guardrail blocked is withheld: the event records only its
+        SHA-256 digest and size, and the model never sees it.
 
         Args:
             run_id: Run identifier.
             state: Current state.
             decision: ``call_tool`` decision.
+            step: Zero-based loop step.
             interrupt_id: Interrupt that approved the call, if any.
-            step: Zero-based loop step of the call.
             requested_seq: Sequence number of the call's ``action_requested`` event.
 
         Returns:
             Observation of the tool result.
+
+        Raises:
+            _TripwireError: If a tool-result guardrail blocked the result (nothing was written yet).
         """
 
         tool = self._tool_for(decision)
         if isinstance(tool, MemoryTool):
             context = MemoryCallContext(
                 run_id=run_id,
-                step=None if step is None else step + 1,
+                step=step + 1,
                 bot=self.active_bot_id,
                 event_seq=requested_seq,
             )
-            return self._record_memory_call(run_id, state, tool, decision, context, interrupt_id)
+            return self._record_memory_call(run_id, state, tool, decision, context, step, interrupt_id)
         result = tool.execute(ToolInvocation(tool_name=str(decision.target), arguments=decision.payload))
         payload: dict[str, Any] = {
             "kind": "tool",
@@ -1231,7 +1392,35 @@ class AgentRunner:
         }
         if interrupt_id is not None:
             payload["interrupt_id"] = interrupt_id
-        self.event_log.append(run_id, state, EventType.ACTION_RESULT, payload)
+        evaluation = self._evaluate(
+            TOOL_RESULT,
+            run_id,
+            step + 1,
+            result.content,
+            tool=str(decision.target),
+            ok=result.ok,
+            metadata=result.metadata,
+        )
+        if evaluation is None:
+            self.event_log.append(run_id, state, EventType.ACTION_RESULT, payload)
+            return result.to_observation()
+        trip = GuardrailTrip.from_evaluation(evaluation)
+        if trip is not None:
+            # Metadata can hold a second copy of the content (extracted values), so it is withheld too.
+            payload["content"] = withheld_content(trip)
+            payload["metadata"] = {}
+            payload["withheld"] = {
+                "guardrail": trip.guardrail,
+                "content_sha256": content_digest(result.content),
+                "content_chars": len(result.content),
+            }
+        entries = [
+            (state, EventType.ACTION_RESULT, payload),
+            (state, EventType.GUARDRAIL_RESULT, evaluation.to_payload()),
+        ]
+        if trip is not None:
+            raise _TripwireError(evaluation, entries)
+        self.event_log.append_guarded(run_id, entries)
         return result.to_observation()
 
     def _record_memory_call(
@@ -1241,6 +1430,7 @@ class AgentRunner:
         tool: MemoryTool,
         decision: Decision,
         context: MemoryCallContext,
+        step: int,
         interrupt_id: str | None,
     ) -> Observation:
         """Run a memory tool call and record its ``memory_read``/``memory_write`` event with its result.
@@ -1260,10 +1450,30 @@ class AgentRunner:
         }
         if interrupt_id is not None:
             payload["interrupt_id"] = interrupt_id
-        self.event_log.append_guarded(
+        evaluation = self._evaluate(
+            TOOL_RESULT,
             run_id,
-            [(state, outcome.event_type, outcome.event), (state, EventType.ACTION_RESULT, payload)],
+            step + 1,
+            result.content,
+            tool=tool.name,
+            ok=result.ok,
+            metadata=result.metadata,
         )
+        entries = [(state, outcome.event_type, outcome.event), (state, EventType.ACTION_RESULT, payload)]
+        if evaluation is not None:
+            trip = GuardrailTrip.from_evaluation(evaluation)
+            if trip is not None:
+                payload["content"] = withheld_content(trip)
+                payload["metadata"] = {}
+                payload["withheld"] = {
+                    "guardrail": trip.guardrail,
+                    "content_sha256": content_digest(result.content),
+                    "content_chars": len(result.content),
+                }
+            entries.append((state, EventType.GUARDRAIL_RESULT, evaluation.to_payload()))
+            if trip is not None:
+                raise _TripwireError(evaluation, entries)
+        self.event_log.append_guarded(run_id, entries)
         return result.to_observation()
 
     def _visible_tool_specs(self) -> tuple[ToolSpec, ...]:
@@ -1310,11 +1520,13 @@ class AgentRunner:
     ) -> RunResult | tuple[Observation, ...]:
         """Validate a ``finish`` decision's answer against the run's output contract.
 
-        The run moves to ``validating``. A valid answer is recorded as a ``final_output`` event and
-        the run succeeds. An invalid one is recorded as an ``output_validation_failed`` event,
-        followed by the checkpoint that holds the correction observation when a round is left, or
-        by the end of the run in ``output_invalid``. A round needs a correction budget and two more
-        steps: the model's corrected answer and the decision that checks it.
+        The run moves to ``validating``. A valid answer is checked by the output guardrails, then
+        recorded as a ``final_output`` event and the run succeeds (a ``block`` failure ends the run in
+        ``guardrail_tripped`` instead, without a ``final_output``). An invalid one is recorded as an
+        ``output_validation_failed`` event, followed by the checkpoint that holds the correction
+        observation when a round is left, or by the end of the run in ``output_invalid``. A round needs
+        a correction budget and two more steps: the model's corrected answer and the decision that
+        checks it.
 
         Each outcome is written in one transaction with what follows from it, so a crash never
         records a check without its checkpoint or end: a resume either checks the same answer
@@ -1347,10 +1559,16 @@ class AgentRunner:
                 schema_sha256=contract.schema.sha256,
             )
             answer = str(decision.payload.get("answer", ""))
+            evaluation = self._evaluate(OUTPUT, run_id, steps, answer, value=check.value)
+            checks = []
+            if evaluation is not None:
+                checks.append((RunState.VALIDATING, EventType.GUARDRAIL_RESULT, evaluation.to_payload()))
+            if evaluation is not None and evaluation.outcome == TRIPPED:
+                return self._trip(run_id, state_machine, checks, evaluation, steps=steps)
             self._finish_validating(
                 run_id,
                 state_machine,
-                (RunState.VALIDATING, EventType.FINAL_OUTPUT, output.to_payload()),
+                [*checks, (RunState.VALIDATING, EventType.FINAL_OUTPUT, output.to_payload())],
                 (RunState.SUCCEEDED, EventType.RUN_COMPLETED, {"answer": answer, "steps": steps}),
             )
             return RunResult(
@@ -1409,7 +1627,7 @@ class AgentRunner:
         self._finish_validating(
             run_id,
             state_machine,
-            (RunState.VALIDATING, EventType.OUTPUT_VALIDATION_FAILED, failure),
+            [(RunState.VALIDATING, EventType.OUTPUT_VALIDATION_FAILED, failure)],
             (RunState.OUTPUT_INVALID, EventType.RUN_FAILED, {"reason": reason, "steps": steps}),
         )
         return RunResult(
@@ -1425,18 +1643,168 @@ class AgentRunner:
         self,
         run_id: str,
         state_machine: RunStateMachine,
-        check: tuple[RunState, EventType, dict[str, Any]],
+        checks: Sequence[tuple[RunState, EventType, dict[str, Any]]],
         end: tuple[RunState, EventType, dict[str, Any]],
     ) -> None:
-        """End a run from ``validating`` in one transaction: the check's event, the transition, the end.
+        """End a run from ``validating`` in one transaction: the checks' events, the transition, the end.
 
         The state machine moves to the terminal state of ``end`` only after the write succeeded.
         """
 
         final_state = end[0]
         transition = {"from": state_machine.state.value, "to": final_state.value}
-        self.event_log.append_guarded(run_id, [check, (final_state, EventType.STATE_TRANSITION, transition), end])
+        self.event_log.append_guarded(run_id, [*checks, (final_state, EventType.STATE_TRANSITION, transition), end])
         state_machine.transition_to(final_state)
+
+    def _evaluate(
+        self,
+        stage: str,
+        run_id: str,
+        step: int,
+        text: str,
+        *,
+        tool: str | None = None,
+        arguments: dict[str, Any] | None = None,
+        ok: bool | None = None,
+        metadata: dict[str, Any] | None = None,
+        value: Any = None,
+    ) -> GuardrailEvaluation | None:
+        """Run the current run's guardrails for one stage; ``None`` when none applies (nothing to record)."""
+
+        if not self._guardrails:
+            return None
+        context = GuardrailContext(
+            stage=stage,
+            text=text,
+            run_id=run_id,
+            step=step,
+            tool=tool,
+            arguments=dict(arguments or {}),
+            ok=ok,
+            metadata=dict(metadata or {}),
+            value=value,
+            bot=self.active_bot_id,
+        )
+        return self._guardrails.evaluate(context)
+
+    def _check_input(self, run_id: str, state_machine: RunStateMachine, goal: str, *, step: int) -> RunResult | None:
+        """Check the goal of a run (or fork) before its first step; return the result when a tripwire stopped it."""
+
+        evaluation = self._evaluate(INPUT, run_id, step, goal)
+        if evaluation is None:
+            return None
+        entry = (state_machine.state, EventType.GUARDRAIL_RESULT, evaluation.to_payload())
+        if evaluation.outcome == TRIPPED:
+            return self._trip(run_id, state_machine, [entry], evaluation, steps=step)
+        self.event_log.append(*(run_id, *entry))
+        return None
+
+    def _check_tool_call(
+        self,
+        run_id: str,
+        state_machine: RunStateMachine,
+        goal: str,
+        observations: tuple[Observation, ...],
+        decision: Decision,
+        step: int,
+    ) -> RunResult | tuple[Observation, ...] | None:
+        """Check a ``call_tool`` decision before it is approved or run.
+
+        Returns:
+            The result when a tripwire stopped the run; the next step's observations (ending with the
+            refusal) when a guardrail rejected the call, written with the checkpoint that closes this
+            step in one transaction; ``None`` when the call may go ahead.
+        """
+
+        evaluation = self._evaluate(
+            TOOL_CALL,
+            run_id,
+            step + 1,
+            argument_text(decision.payload),
+            tool=decision.target,
+            arguments=decision.payload,
+        )
+        if evaluation is None:
+            return None
+        entry = (state_machine.state, EventType.GUARDRAIL_RESULT, evaluation.to_payload())
+        if evaluation.outcome == TRIPPED:
+            return self._trip(run_id, state_machine, [entry], evaluation, steps=step + 1)
+        if evaluation.outcome == REJECTED:
+            next_observations = (*observations, guardrail_refusal(evaluation))
+            checkpoint = CheckpointSnapshot(
+                run_id=run_id,
+                goal=goal,
+                step=step + 1,
+                state=state_machine.state,
+                observations=next_observations,
+                active_bot_id=self.active_bot_id,
+                require_approval=tuple(sorted(self.safety_policy.require_approval)),
+                usage_limits=self.safety_policy.usage_limits,
+            )
+            self.event_log.append_guarded(
+                run_id, [entry, (state_machine.state, EventType.CHECKPOINT, checkpoint.to_payload())]
+            )
+            return next_observations
+        self.event_log.append(*(run_id, *entry))
+        return None
+
+    def _check_output(self, run_id: str, state_machine: RunStateMachine, answer: str, steps: int) -> RunResult | None:
+        """Check the final answer of a run without an output schema; return the result when a tripwire stopped it."""
+
+        evaluation = self._evaluate(OUTPUT, run_id, steps, answer)
+        if evaluation is None:
+            return None
+        entry = (state_machine.state, EventType.GUARDRAIL_RESULT, evaluation.to_payload())
+        if evaluation.outcome == TRIPPED:
+            return self._trip(run_id, state_machine, [entry], evaluation, steps=steps)
+        self.event_log.append(*(run_id, *entry))
+        return None
+
+    def _trip(
+        self,
+        run_id: str,
+        state_machine: RunStateMachine,
+        entries: Sequence[tuple[RunState, EventType, dict[str, Any]]],
+        evaluation: GuardrailEvaluation,
+        *,
+        steps: int,
+        guard: Callable[[list[EventRecord]], None] | None = None,
+    ) -> RunResult:
+        """Stop the run at a guardrail tripwire.
+
+        ``entries`` (the check, and a withheld tool result), the transition to ``guardrail_tripped``, and the
+        ``run_failed`` event are one transaction, so a crash never records a trip without the end of the run
+        (or the reverse). The state machine moves only after the write succeeded.
+
+        Returns:
+            Result in state ``guardrail_tripped`` with the tripwire.
+        """
+
+        trip = GuardrailTrip.from_evaluation(evaluation)
+        if trip is None:
+            raise ValueError(f"the {evaluation.stage} guardrail evaluation did not trip")
+        # Validate the transition before writing anything.
+        previous, current = RunStateMachine(state_machine.state).transition_to(RunState.GUARDRAIL_TRIPPED)
+        # The reason is exported in traces, so it names the guardrail but not its check's reason.
+        end = {"reason": trip.summary, "steps": steps, "guardrail": trip.to_dict()}
+        self.event_log.append_guarded(
+            run_id,
+            [
+                *entries,
+                (current, EventType.STATE_TRANSITION, {"from": previous.value, "to": current.value}),
+                (current, EventType.RUN_FAILED, end),
+            ],
+            guard,
+        )
+        state_machine.transition_to(RunState.GUARDRAIL_TRIPPED)
+        return RunResult(
+            run_id=run_id,
+            state=state_machine.state,
+            answer=trip.summary,
+            steps=steps,
+            usage=self._usage,
+            guardrail=trip,
+        )
 
     def _succeed(
         self,

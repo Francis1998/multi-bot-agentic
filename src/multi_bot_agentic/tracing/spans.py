@@ -7,8 +7,8 @@ Span shapes follow the OpenTelemetry GenAI semantic conventions (Development sta
 * an ``invoke_agent {bot}`` child span for each stretch of the run a registered bot was active;
 * a ``chat {model}`` (``generate_content`` for Gemini) span for every provider call;
 * an ``execute_tool {tool}`` span for every built-in or MCP tool call;
-* span events for handoffs, approvals, checkpoints, resumes, fork points, output-schema
-  validations, and the terminal decision;
+* span events for handoffs, approvals, guardrail checks, checkpoints, resumes, fork points,
+  output-schema validations, and the terminal decision;
 * for a forked run, a span link from the root span to the parent run's root span.
 
 Timestamps come from the event log. An action span starts at its ``action_requested`` event
@@ -34,6 +34,7 @@ from multi_bot_agentic.tracing.timeline import (
     DecisionRef,
     FinalDecision,
     Fork,
+    GuardrailVerdict,
     Handoff,
     ModelCall,
     ObservationRef,
@@ -345,13 +346,14 @@ def run_error_type(timeline: RunTimeline) -> str | None:
         timeline: Run timeline.
 
     Returns:
-        ``output_invalid`` when the final answer never validated, the failing rule id for ``fail``
-        decisions, otherwise :func:`classify_failure` of the reason.
+        ``output_invalid`` when the final answer never validated, ``guardrail_tripped`` when a guardrail
+        tripwire stopped the run, the failing rule id for ``fail`` decisions, otherwise
+        :func:`classify_failure` of the reason.
     """
 
     outcome = timeline.outcome
-    if outcome is not None and outcome.state == "output_invalid":
-        return "output_invalid"
+    if outcome is not None and outcome.state in {"output_invalid", "guardrail_tripped"}:
+        return outcome.state
     if outcome is None or outcome.state != "failed":
         return None
     final = timeline.final_decision
@@ -442,6 +444,8 @@ class _TraceBuilder:
                 root.events.append(self._fork_event(step))
             elif isinstance(step, UsageLimitStop):
                 root.events.append(self._usage_limit_event(step))
+            elif isinstance(step, GuardrailVerdict):
+                agent_span.events.append(self._guardrail_event(step))
         if agent_span is not root:
             agent_span.end = run_end
         spans = [root.freeze()] + [
@@ -489,6 +493,15 @@ class _TraceBuilder:
             attributes[f"{NAMESPACE}.output.schema_sha256"] = timeline.output_schema_sha256
             attributes[f"{NAMESPACE}.output.attempts"] = len(checks)
             attributes[f"{NAMESPACE}.output.valid"] = any(step.valid for step in checks)
+        verdicts = [step for step in timeline.steps if isinstance(step, GuardrailVerdict)]
+        if timeline.guardrails_sha256 is not None or verdicts:
+            if timeline.guardrails_sha256 is not None:
+                attributes[f"{NAMESPACE}.guardrail.sha256"] = timeline.guardrails_sha256
+            attributes[f"{NAMESPACE}.guardrail.evaluations"] = len(verdicts)
+            attributes[f"{NAMESPACE}.guardrail.failures"] = sum(step.failed for step in verdicts)
+            tripped = [step for step in verdicts if step.outcome == "tripped"]
+            if tripped and tripped[-1].guardrail is not None:
+                attributes[f"{NAMESPACE}.guardrail.tripped"] = tripped[-1].guardrail
         fork = timeline.fork
         if fork is not None:
             attributes[f"{NAMESPACE}.fork.parent_run_id"] = fork.parent_run_id
@@ -633,6 +646,8 @@ class _TraceBuilder:
                     attributes[f"{NAMESPACE}.memory.{name}"] = value
         if call.ok is not None:
             attributes[f"{NAMESPACE}.tool.ok"] = call.ok
+            if call.withheld:
+                attributes[f"{NAMESPACE}.tool.withheld"] = True
         elif call.failure is None and not call.interrupted:
             attributes[f"{NAMESPACE}.action.incomplete"] = True
         if call.requested_seq <= self.timeline.inherited_through_seq:
@@ -686,6 +701,27 @@ class _TraceBuilder:
         if approval.request_id is not None:
             attributes[f"{NAMESPACE}.approval.request_id"] = approval.request_id
         return SpanEvent(f"{NAMESPACE}.approval", timestamp_to_unix_nanos(approval.at), attributes)
+
+    def _guardrail_event(self, verdict: GuardrailVerdict) -> SpanEvent:
+        """Return the span event for the guardrails checked at one stage (on the active agent's span)."""
+
+        attributes: dict[str, Any] = {
+            f"{NAMESPACE}.guardrail.stage": verdict.stage,
+            f"{NAMESPACE}.guardrail.outcome": verdict.outcome,
+        }
+        if verdict.step is not None:
+            attributes[f"{NAMESPACE}.guardrail.step"] = verdict.step
+        if verdict.target is not None:
+            attributes[f"{NAMESPACE}.guardrail.target"] = verdict.target
+        attributes[f"{NAMESPACE}.guardrail.names"] = list(verdict.names)
+        attributes[f"{NAMESPACE}.guardrail.failed"] = verdict.failed
+        if verdict.guardrail is not None:
+            attributes[f"{NAMESPACE}.guardrail.name"] = verdict.guardrail
+            if verdict.action is not None:
+                attributes[f"{NAMESPACE}.guardrail.action"] = verdict.action
+            if self.include_content and verdict.reason:
+                attributes[f"{NAMESPACE}.guardrail.reason"] = redact_text(verdict.reason, MAX_ERROR_CHARS)
+        return SpanEvent(f"{NAMESPACE}.guardrail", timestamp_to_unix_nanos(verdict.at), attributes)
 
     def _output_event(self, check: OutputValidation) -> SpanEvent:
         """Return the root span event for one final answer checked against the output schema."""

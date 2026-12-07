@@ -40,6 +40,14 @@ from multi_bot_agentic.fork import (
     parse_lineage,
     plan_fork,
 )
+from multi_bot_agentic.guardrails import (
+    TOOL_STAGES,
+    GuardrailSet,
+    GuardrailTrip,
+    evaluations,
+    recorded_guardrails,
+    recorded_trip,
+)
 from multi_bot_agentic.mcp import McpConfigError, McpServerStatus, McpToolset, load_mcp_config
 from multi_bot_agentic.memory.cli import (
     add_memory_flags,
@@ -113,6 +121,12 @@ USAGE_LIMIT_FLAGS: dict[str, tuple[str, str]] = {
     "--max-total-tokens": ("max_total_tokens", "stop when total tokens exceed N"),
     "--max-cost-usd": ("max_cost_usd", "stop when the run's cost in USD exceeds this amount"),
 }
+# Exit code of run, fork, and resume when a guardrail tripwire stopped the run (state guardrail_tripped).
+EXIT_GUARDRAIL_TRIPPED = 6
+GUARDRAILS_HELP = (
+    'guardrails JSON {"guardrails": [...]}: checks on the goal, tool calls, tool results, and the final answer '
+    "(block, reject_call, or warn); recorded in the run"
+)
 
 
 class McpStartupError(RuntimeError):
@@ -182,6 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--output-schema", type=Path, default=None, metavar="PATH", help=OUTPUT_SCHEMA_HELP)
     run_parser.add_argument("--output-retries", type=_retries, default=None, metavar="N", help=OUTPUT_RETRIES_HELP)
     run_parser.add_argument("--output-file", type=Path, default=None, metavar="PATH", help=OUTPUT_FILE_HELP)
+    run_parser.add_argument("--guardrails", type=Path, default=None, metavar="FILE", help=GUARDRAILS_HELP)
     add_usage_limit_flags(run_parser)
     add_memory_flags(run_parser)
 
@@ -216,6 +231,13 @@ def build_parser() -> argparse.ArgumentParser:
         help=OUTPUT_FILE_HELP + " (the run's recorded output schema stays in force)",
     )
     add_usage_limit_flags(resume_parser, " (replaces the run's recorded limit)")
+    resume_parser.add_argument(
+        "--guardrails",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="the run's guardrails file (it must match the recorded guardrails; needed for custom checks)",
+    )
     resume_parser.add_argument(
         "--reset-usage-limits", action="store_true", help=RESET_LIMITS_HELP.format(where="in the run")
     )
@@ -323,6 +345,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="new correction-round budget (default: the source run's); inherited failed answers count",
     )
     fork_parser.add_argument("--output-file", type=Path, default=None, metavar="PATH", help=OUTPUT_FILE_HELP)
+    fork_parser.add_argument(
+        "--guardrails",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="guardrails JSON for the fork (default: the source run's recorded guardrails)",
+    )
     add_usage_limit_flags(fork_parser, " (counts inherited usage; replaces the inherited limit)")
     fork_parser.add_argument(
         "--reset-usage-limits", action="store_true", help=RESET_LIMITS_HELP.format(where="at the fork point")
@@ -495,15 +524,19 @@ def run_command(args: argparse.Namespace) -> int:
     try:
         approvals = approval_flag_values(args.require_approval)
         contract = output_contract_from_args(args)
+        guardrails = load_guardrails_flag(args.guardrails)
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    config = AppConfig.from_env(
-        provider=args.provider,
-        event_log=args.event_log,
-        max_steps=args.max_steps,
-        require_approval=approvals,
-        usage_limits=usage_limits_from_args(args),
+    config = with_guardrails(
+        AppConfig.from_env(
+            provider=args.provider,
+            event_log=args.event_log,
+            max_steps=args.max_steps,
+            require_approval=approvals,
+            usage_limits=usage_limits_from_args(args),
+        ),
+        guardrails,
     )
     try:
         check_output_file(args.output_file, config.event_log)
@@ -535,6 +568,7 @@ def run_command(args: argparse.Namespace) -> int:
                 cleanup.callback(memory.store.close)
             tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory)
             check_approval_policy(safety_policy, tools)
+            check_guardrail_tools(safety_policy.guardrails, tools)
         except ValueError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
@@ -555,6 +589,41 @@ def run_command(args: argparse.Namespace) -> int:
             print(f"error: {error}", file=sys.stderr)
             return EXIT_RUN_BUSY
         return print_result(result, config.event_log, args.output_file)
+
+
+def load_guardrails_flag(path: Path | None) -> GuardrailSet:
+    """Load ``--guardrails FILE``; without the flag the set is empty.
+
+    Raises:
+        GuardrailConfigError: If the file cannot be read or its configuration is invalid.
+    """
+
+    return GuardrailSet() if path is None else GuardrailSet.load(path)
+
+
+def with_guardrails(config: AppConfig, guardrails: GuardrailSet) -> AppConfig:
+    """Return ``config`` with ``guardrails`` in its safety policy."""
+
+    return replace(config, safety=replace(config.safety, guardrails=guardrails))
+
+
+def check_guardrail_tools(guardrails: GuardrailSet, tools: Mapping[str, ToolAdapter]) -> None:
+    """Refuse a guardrail ``tools`` entry that matches no registered tool, so a typo never disables a check.
+
+    Raises:
+        ValueError: If an entry matches no registered tool.
+    """
+
+    for guardrail in guardrails:
+        if not TOOL_STAGES & set(guardrail.stages):
+            continue
+        patterns: Iterable[str] = getattr(guardrail, "tools", ())
+        unmatched = sorted(pattern for pattern in patterns if not any(fnmatchcase(name, pattern) for name in tools))
+        if unmatched:
+            raise ValueError(
+                f"guardrail {guardrail.name}: tools matches no registered tool: {', '.join(unmatched)} "
+                "(check --guardrails; MCP tools need --mcp-config)"
+            )
 
 
 def approval_flag_values(values: Sequence[str] | None) -> list[str] | None:
@@ -608,6 +677,8 @@ def result_payload(result: RunResult, event_log_path: Path, **extra: Any) -> dic
         payload["usage"] = result.usage.to_dict()
     if result.usage_limit is not None:
         payload["usage_limit"] = result.usage_limit.to_dict()
+    if result.guardrail is not None:
+        payload["guardrail"] = result.guardrail.to_dict()
     if result.interrupt is not None:
         record = result.interrupt
         payload["interrupt"] = {
@@ -651,6 +722,13 @@ def print_result(
         print(
             f"note: run {result.run_id} ended in output_invalid; its answers and validation errors: replay "
             f"--event-log {event_log_path} --run-id {result.run_id} --event-type output_validation_failed",
+            file=sys.stderr,
+        )
+    if result.guardrail is not None:
+        print(f"note: run {result.run_id} stopped: {result.guardrail.message}", file=sys.stderr)
+        print(
+            f"note: its checks: replay --event-log {event_log_path} --run-id {result.run_id} "
+            "--event-type guardrail_result --format text",
             file=sys.stderr,
         )
     return status
@@ -709,7 +787,7 @@ def print_decision_hint(record: InterruptRecord, event_log_path: Path) -> None:
 
 def exit_code_for(result: RunResult) -> int:
     """Return 0 for a succeeded run, 3 for a run paused awaiting approval, 4 for a final answer that
-    never validated against its output schema, 5 for a usage-limit stop, else 2."""
+    never validated against its output schema, 5 for a usage-limit stop, 6 for a guardrail tripwire, else 2."""
 
     if result.state.value == "succeeded":
         return 0
@@ -719,6 +797,8 @@ def exit_code_for(result: RunResult) -> int:
         return EXIT_OUTPUT_INVALID
     if result.state.value == "usage_limit_exceeded":
         return EXIT_USAGE_LIMIT
+    if result.state.value == "guardrail_tripped":
+        return EXIT_GUARDRAIL_TRIPPED
     return 2
 
 
@@ -808,23 +888,27 @@ def resume_command(args: argparse.Namespace) -> int:
 
     Returns:
         Process exit code: 0 succeeded, 3 (still) awaiting approval, 4 output invalid, 5 stopped (again)
-        at a usage limit, 75 another process is continuing the run (nothing was written), 2 otherwise
-        (also when the run is unknown or cannot be resumed).
+        at a usage limit, 6 stopped by a guardrail tripwire, 75 another process is continuing the run
+        (nothing was written), 2 otherwise (also when the run is unknown or cannot be resumed).
     """
 
     try:
         approvals = approval_flag_values(args.require_approval)
         check_output_file(args.output_file, args.event_log)
         check_output_not_memory(args.output_file, args)
+        guardrails = load_guardrails_flag(args.guardrails)
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    config = AppConfig.from_env(
-        provider=args.provider,
-        event_log=args.event_log,
-        max_steps=args.max_steps,
-        require_approval=approvals,
-        usage_limits=usage_limits_from_args(args),
+    config = with_guardrails(
+        AppConfig.from_env(
+            provider=args.provider,
+            event_log=args.event_log,
+            max_steps=args.max_steps,
+            require_approval=approvals,
+            usage_limits=usage_limits_from_args(args),
+        ),
+        guardrails,
     )
     if _event_log_missing(config.event_log):
         return 2
@@ -867,6 +951,7 @@ def resume_command(args: argparse.Namespace) -> int:
                     raise ValueError(
                         f"bot {bot.bot_id} allows tools outside the safety policy allowlist: {', '.join(outside)}"
                     )
+            check_guardrail_tools(safety_policy.guardrails, tools)
         except ValueError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
@@ -1013,7 +1098,8 @@ def _print_resume_result(result: RunResult, event_log_path: Path, output_file: P
 
     Returns:
         0 when the run succeeded, 3 when it paused again awaiting approval, 4 when its final answer
-        never validated, 5 when a usage limit stopped it (again), otherwise 2.
+        never validated, 5 when a usage limit stopped it (again), 6 when a guardrail tripwire stopped it,
+        otherwise 2.
     """
 
     if result.already_finished:
@@ -1132,7 +1218,25 @@ def format_event_text(event: EventRecord) -> str:
             f" limit={payload.get('limit')} value={_number(payload.get('value'))} cap={_number(payload.get('cap'))}"
             f" phase={payload.get('phase')} step={payload.get('step')}"
         )
+    elif event.event_type == "guardrail_result":
+        detail = _guardrail_detail(event.payload)
     return f"{event.seq:03d} {event.state:<10} {event.event_type}{detail}"
+
+
+def _guardrail_detail(payload: Mapping[str, Any]) -> str:
+    """Summarize a ``guardrail_result`` event: stage, target, outcome, and the guardrail that decided it."""
+
+    checks = payload.get("checks")
+    checks = checks if isinstance(checks, list) else []
+    failed = sum(1 for check in checks if isinstance(check, dict) and check.get("passed") is not True)
+    detail = f" stage={payload.get('stage')} step={payload.get('step')}"
+    if payload.get("target"):
+        detail += f" target={payload.get('target')}"
+    detail += f" outcome={payload.get('outcome')} checks={len(checks)} failed={failed}"
+    if payload.get("guardrail"):
+        detail += f" guardrail={payload.get('guardrail')} action={payload.get('action')}"
+        detail += f" reason={json.dumps(_clip(str(payload.get('reason') or ''), 100), ensure_ascii=False)}"
+    return detail
 
 
 def _usage_detail(payload: Mapping[str, Any]) -> str:
@@ -1164,7 +1268,8 @@ def build_run_report(events: list[EventRecord], forks: Iterable[EventRecord] = (
     a check that the inherited events still match their recorded digest) and its ``children``.
     Every run gets a ``usage`` entry (its own model calls' tokens and cost, per bot and per model;
     a fork's inherited calls are listed separately), and ``usage_totals`` sums the runs' own calls,
-    so a call a fork inherited is counted once.
+    so a call a fork inherited is counted once. A run with guardrails gets a ``guardrails`` entry
+    (see :func:`guardrail_report`).
 
     Args:
         events: Event records.
@@ -1220,6 +1325,9 @@ def build_run_report(events: list[EventRecord], forks: Iterable[EventRecord] = (
         output = output_report(run_events)
         if output is not None:
             report["output"] = output
+        guarded = guardrail_report(run_events)
+        if guarded is not None:
+            report["guardrails"] = guarded
         lineage = parse_lineage(min(run_events, key=lambda item: item.seq))
         # A fork's inherited copies follow its run_forked event (seq 1); their calls belong to the parent.
         inherited_through = 1 + lineage.inherited_events if lineage is not None else 0
@@ -1283,6 +1391,55 @@ def output_report(events: Sequence[EventRecord]) -> dict[str, Any] | None:
     return report
 
 
+def guardrail_report(events: Sequence[EventRecord]) -> dict[str, Any] | None:
+    """Summarize a run's guardrails and every recorded check (a fork's inherited checks included).
+
+    Args:
+        events: Events of one run.
+
+    Returns:
+        ``None`` for a run without guardrails; otherwise the guardrails' digest and names, the number of
+        stage evaluations by outcome, every failed check, and the tripwire that stopped the run, if any.
+    """
+
+    record = recorded_guardrails(events)
+    checked = evaluations(events)
+    if record is None and not checked:
+        return None
+    report: dict[str, Any] = {}
+    entries = record.get("guardrails") if isinstance(record, Mapping) else None
+    if record is not None and not isinstance(entries, list):
+        report["error"] = "the recorded guardrails are malformed"
+    elif isinstance(record, Mapping) and isinstance(entries, list):
+        report["sha256"] = record.get("sha256")
+        report["names"] = [entry.get("name") for entry in entries if isinstance(entry, dict)]
+    outcomes = dict.fromkeys(("passed", "warned", "rejected", "tripped"), 0)
+    failures: list[dict[str, Any]] = []
+    for evaluation in checked:
+        outcomes[evaluation.outcome] = outcomes.get(evaluation.outcome, 0) + 1
+        for check in evaluation.checks:
+            if check.passed:
+                continue
+            failure: dict[str, Any] = {
+                "stage": evaluation.stage,
+                "step": evaluation.step,
+                "target": evaluation.target,
+                "guardrail": check.guardrail,
+                "action": check.action,
+                "reason": check.reason,
+            }
+            if check.error is not None:
+                failure["error"] = check.error
+            failures.append(failure)
+    report["evaluations"] = len(checked)
+    report["outcomes"] = outcomes
+    report["failures"] = failures
+    trip = recorded_trip(events)
+    if trip is not None:
+        report["tripped"] = trip.to_dict()
+    return report
+
+
 def history_command(args: argparse.Namespace) -> int:
     """Execute the history subcommand: list a run's steps and which ones can be forked.
 
@@ -1318,18 +1475,23 @@ def history_command(args: argparse.Namespace) -> int:
     if args.run_id is None:
         print(f"note: --run-id not given; showing the most recent run {run_id}", file=sys.stderr)
     history = build_history(events)
+    trip = recorded_trip(events) if history.final_state == "guardrail_tripped" else None
     if args.format == "json":
-        print(json.dumps(history.to_dict(), indent=2))
+        payload = history.to_dict()
+        if trip is not None:
+            payload["guardrail"] = trip.to_dict()
+        print(json.dumps(payload, indent=2))
     else:
-        print(format_history_text(history))
+        print(format_history_text(history, trip))
     return 0
 
 
-def format_history_text(history: RunHistory) -> str:
+def format_history_text(history: RunHistory, trip: GuardrailTrip | None = None) -> str:
     """Format a run's steps as a table; ``*`` marks steps inherited from the parent run.
 
     Args:
         history: Run history.
+        trip: The guardrail tripwire that stopped the run, if any.
 
     Returns:
         Multi-line text.
@@ -1340,6 +1502,9 @@ def format_history_text(history: RunHistory) -> str:
         status = f"paused in step {history.last_step}, awaiting human approval"
     elif history.final_state == "usage_limit_exceeded":
         status = f"stopped at a usage limit after {_quantity(history.last_step, 'step')} (resume with a higher limit)"
+    elif history.final_state == "guardrail_tripped":
+        which = f"guardrail {trip.guardrail} ({trip.stage})" if trip is not None else "a guardrail"
+        status = f"stopped by {which} after {_quantity(history.last_step, 'step')} (fork an earlier step to continue)"
     lines = [f"run {history.run_id}: {status} (provider {history.provider or 'unknown'})"]
     lineage = history.lineage
     if lineage is not None:
@@ -1387,7 +1552,8 @@ def fork_command(args: argparse.Namespace) -> int:
 
     Returns:
         0 when the fork succeeded (or the dry run passed), 3 when it paused awaiting approval, 4 when
-        its final answer never validated, 5 when a usage limit stopped it, otherwise 2.
+        its final answer never validated, 5 when a usage limit stopped it, 6 when a guardrail tripwire
+        stopped it, otherwise 2.
     """
 
     path: Path = args.event_log
@@ -1406,6 +1572,7 @@ def fork_command(args: argparse.Namespace) -> int:
             require_approval=approval_flag_values(args.require_approval),
             usage_limits=usage_limits_from_args(args),
         )
+        config = with_guardrails(config, load_guardrails_flag(args.guardrails))
         bots: dict[str, BotSpec] = load_bot_registry(args.bots) if args.bots is not None else {}
         check_output_file(args.output_file, path)
         check_output_not_memory(args.output_file, args)
@@ -1430,6 +1597,7 @@ def fork_command(args: argparse.Namespace) -> int:
                 cleanup.callback(memory.store.close)
             tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory)
             check_approval_policy(safety_policy, tools)
+            check_guardrail_tools(safety_policy.guardrails, tools)
             plan = plan_fork(
                 event_log,
                 args.run_id,
@@ -1442,6 +1610,7 @@ def fork_command(args: argparse.Namespace) -> int:
                 bot_id=args.bot,
                 output_schema=output_schema,
                 output_retries=args.output_retries,
+                guardrails=safety_policy.guardrails,
             )
             if args.output_file is not None and plan.output_contract is None:
                 raise ValueError(f"run {args.run_id} has no output schema, so --output-file needs --output-schema PATH")
@@ -1706,6 +1875,7 @@ def eval_command(args: argparse.Namespace) -> int:
                 "mean_tool_sequence_score": report.mean_tool_sequence_score,
                 "mean_answer_score": report.mean_answer_score,
                 "mean_output_score": report.mean_output_score,
+                "mean_guardrail_score": report.mean_guardrail_score,
                 "usage_totals": report.usage_totals.to_dict(),
                 "scenarios": [
                     {
@@ -1714,6 +1884,7 @@ def eval_command(args: argparse.Namespace) -> int:
                         "tool_sequence_score": item.tool_sequence_score,
                         "answer_score": item.answer_score,
                         "output_score": item.output_score,
+                        "guardrail_score": item.guardrail_score,
                         "actual_tools": list(item.actual_tools),
                         "actual_answer": item.actual_answer,
                         **({"actual_output": item.actual_output} if item.actual_output is not None else {}),

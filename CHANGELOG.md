@@ -116,6 +116,38 @@
   events, Mermaid arrows to a human approver, `awaiting_approval` run state) show interrupts and decisions.
   `scripts/check.sh` smoke-tests interrupt, approve, and resume. The file-backed `HitlApprovalGate` API is
   unchanged.
+- Guardrails with tripwires (`docs/guides/GUARDRAILS_GUIDE.md`, demo `assets/demo/guardrails.gif`, examples in
+  `examples/guardrails/`). `run`, `resume`, and `fork` accept `--guardrails FILE` (Python: `SafetyPolicy.guardrails`,
+  a `GuardrailSet`): JSON-configured checks on the goal (`input`, before the first model call), every tool call
+  (`tool_call`, before an approval interrupt and before it runs, and again when an approver edited its arguments),
+  every tool result (`tool_result`, before it is recorded or shown to the model), and the final answer (`output`,
+  after output-schema validation). Built-in types are `deny_patterns` (labelled, never quoted), `max_chars`, `pii`,
+  `secrets`, `tool_args` (path-prefix and URL-host allowlists for named tools, reading MCP-style JSON arguments),
+  `json_schema` (the output-schema validator), and `custom` (`module:function` or `file.py:function`, with
+  `options`); unknown fields are errors and `tools` patterns must match registered tools. Every applicable guardrail
+  runs in configuration order and the most severe failure decides: `block` ends the run in the new terminal state
+  `guardrail_tripped` (exit code 6, a `run_failed` event in that state with the tripwire, written in one transaction
+  with the check; a blocked tool result is withheld and recorded only by its SHA-256 digest and size),
+  `reject_call` skips the call and feeds a `guardrail:<tool>` refusal to the model (new rule
+  `guardrail.rejected-needs-replan`; the fake provider re-plans), and `warn` records. A guardrail that raises or
+  returns no valid verdict fails closed as `block`. Every stage evaluation is a new `guardrail_result` event (passes
+  compact, failures with reason and metadata). The guardrails and their SHA-256 digest are recorded in `run_created`
+  and `run_forked`: `resume` keeps them (a different set is refused, and custom checks are never imported from an
+  event log), and `fork` inherits or replaces them (lineage `overrides.guardrails`) and checks its goal. `replay`
+  (text summaries), `report` (per-run `guardrails`), `history` (the tripping guardrail, `rejected by guardrail`
+  outcomes), `trace` (`multi_bot_agentic.guardrail` span events, root attributes, `error.type`
+  `guardrail_tripped`, withheld tool results, Mermaid notes), and `eval` (`guardrails`, `expected_guardrails`,
+  `guardrail_score`, the packaged `guardrail_reject_then_replan` scenario) show them. `scripts/check.sh`
+  smoke-tests a rejected call that recovers and an output tripwire (exit 6). Review hardening: deny patterns may hold
+  one unbounded repetition and search at most 65,536 characters (longer text fails closed); `tool_args` checks
+  arguments exactly as the tool receives them (no trimming, backslashes and control characters refused, nested
+  arrays and objects walked, a plain-text MCP payload checked as the named argument) and `path_root` follows
+  symlinks; URLs with backslashes or whitespace are refused; `json_schema` records error counts only; a crashing
+  check is recorded by exception type (`GuardrailUnavailableError` carries a content-free message) and NaN or cyclic
+  metadata fails closed; a withheld tool result drops its metadata; the run's failure reason (and trace status) no
+  longer carries the check's reason; normalized duplicate prefixes and hosts survive the run record;
+  `custom_guardrail` accepts any callable; a fork's input check is written with its starting checkpoint and resume
+  checks a fork that died before it; eval scenarios with an output schema can expect a tripwire.
 
 ### Changed
 
