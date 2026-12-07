@@ -372,3 +372,53 @@ def test_export_refuses_the_wal_of_a_symlinked_store(capsys: pytest.CaptureFixtu
     code = main(["memory", "export", "--memory-db", str(alias), "--output", f"{real}-wal"])
     assert code == 2
     assert "is the memory store or one of its SQLite files" in capsys.readouterr().err
+
+
+# Post-merge review (PR #365): filesystem errors, and memory store aliases checked before the event log opens.
+
+
+def test_a_memory_store_that_cannot_be_created_is_an_error(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x", encoding="utf-8")
+    database = str(blocker / "memory.sqlite")
+    assert main(["memory", "put", "--memory-db", database, "--key", "k", "--text", "t"]) == 2
+    assert f"cannot open memory store {database}" in capsys.readouterr().err
+    runs = str(tmp_path / "runs.sqlite")
+    run = ["run", "--goal", "g", "--provider", "fake", "--event-log", runs, "--run-id", "x", "--memory-db", database]
+    assert main(run) == 2
+    assert f"cannot open memory store {database}" in capsys.readouterr().err
+
+
+def test_export_to_a_directory_is_an_error(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    _memory(capsys, tmp_path, "put", "--key", "k", "--text", "keep me")
+    code, _, err = _memory(capsys, tmp_path, "export", "--output", str(tmp_path))
+    assert code == 2
+    assert f"cannot write {tmp_path}" in err
+
+
+ALIASED_COMMANDS = {
+    "run": ["run", "--goal", "g", "--run-id", "run-2"],
+    "resume": ["resume", "--run-id", "run-1"],
+    "fork": ["fork", "--run-id", "run-1", "--at-step", "0", "--new-run-id", "fork-1"],
+    "fork-dry-run": ["fork", "--run-id", "run-1", "--at-step", "0", "--new-run-id", "fork-1", "--dry-run"],
+}
+
+
+@pytest.mark.parametrize("command", sorted(ALIASED_COMMANDS))
+@pytest.mark.parametrize("alias", ["same-file", "wal-path"])
+def test_a_memory_store_alias_is_refused_before_the_event_log_is_opened(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, command: str, alias: str
+) -> None:
+    runs = tmp_path / "runs.sqlite"
+    assert main(["run", "--goal", "g", "--provider", "fake", "--event-log", str(runs), "--run-id", "run-1"]) == 0
+    memory = tmp_path / "memory.sqlite" if alias == "same-file" else Path(f"{runs}-wal")
+    assert main(["memory", "put", "--memory-db", str(memory), "--key", "k", "--text", "keep me"]) == 0
+    before = memory.read_bytes()
+    capsys.readouterr()
+    event_log = memory if alias == "same-file" else runs
+    code = main(
+        [*ALIASED_COMMANDS[command], "--provider", "fake", "--event-log", str(event_log), "--memory-db", str(memory)]
+    )
+    assert code == 2
+    assert "is the event log or one of its SQLite files" in capsys.readouterr().err
+    assert memory.is_file() and memory.read_bytes() == before
