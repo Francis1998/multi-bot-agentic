@@ -17,9 +17,9 @@ to 3.8 Flash and 3.5 Flash-Lite, and Claude Sonnet 4.5 retired on 2026-11-30
 ``claude-haiku-5-5, claude-fable-5-1``. Migration notes that name a retired model
 outside a list stay legal.
 
-Docs that state a provider's default model (the README and Configuration model-stack
-tables, the Quickstart, ``.env.example``, and "``<model>`` by default" sentences) must
-name the model the adapter really uses, so a default change cannot skip one of them.
+The README links to the canonical model table in Configuration. All stated defaults,
+including any in README prose, must match the adapter, so a default change cannot skip
+the setup guide, Quickstart, or ``.env.example``.
 """
 
 from __future__ import annotations
@@ -148,8 +148,8 @@ def _stated_defaults(path: Path) -> list[str]:
 def test_stated_defaults_match_the_adapters(monkeypatch: MonkeyPatch) -> None:
     """Every documented provider default is the model ``build_llm_adapter`` really uses.
 
-    A default change, such as ``gpt-6.1-sol`` to ``gpt-6.2-sol`` on 2026-11-19, has to update the README and
-    Configuration tables, the Quickstart, ``.env.example``, and the "``<model>`` by default" sentences together.
+    A default change has to update the table linked from the README, the Quickstart, ``.env.example``,
+    and any "``<model>`` by default" sentences together.
     """
     defaults: dict[str, str] = {}
     for provider in ("openai", "gemini", "kimi"):
@@ -164,5 +164,6 @@ def test_stated_defaults_match_the_adapters(monkeypatch: MonkeyPatch) -> None:
     covered = {(doc, model.split("-")[0]) for doc, model in stated}
 
     assert stale == [], f"docs state defaults other than {sorted(defaults.values())}"
-    for doc in ("README.md", "docs/CONFIGURATION.md", "docs/QUICKSTART.md", ".env.example"):
+    assert "](docs/CONFIGURATION.md#current-model-stack)" in (ROOT / "README.md").read_text(encoding="utf-8")
+    for doc in ("docs/CONFIGURATION.md", "docs/QUICKSTART.md", ".env.example"):
         assert {(doc, family) for family in defaults} <= covered, f"{doc} no longer states every provider default"

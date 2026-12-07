@@ -143,11 +143,8 @@ See the [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md).
 
 ## Regenerate The README GIF
 
-```bash
-python scripts/render_demo_gif.py
-```
-
-The renderer uses stdlib Python for pixel frames and `ffmpeg` to stitch them into `docs/demo.gif`.
+The [capture and render recipe](demo/README.md#reproduce-the-visual) turns a fresh rollback
+packet into the README animation. It uses the real event log and runs without `ffmpeg` or API keys.
 
 ## Regenerate Tool-Guide Demo GIFs
 
