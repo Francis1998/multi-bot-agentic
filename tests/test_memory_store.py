@@ -319,3 +319,138 @@ def test_newer_schema_is_refused(tmp_path: Path) -> None:
     connection.close()
     with pytest.raises(MemoryStoreError, match="schema version 99"):
         MemoryStore(path)
+
+
+# Review round 1 (PR #365): retention, redaction, isolation, and index consistency.
+
+
+def test_unrelated_sqlite_files_are_refused_unchanged(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "runs.sqlite"
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE events (run_id TEXT)")
+    connection.commit()
+    connection.close()
+    with pytest.raises(MemoryStoreError, match="not a memory store"):
+        MemoryStore(path)
+    connection = sqlite3.connect(path)
+    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master")}
+    journal = connection.execute("PRAGMA journal_mode").fetchone()[0]
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    connection.close()
+    assert (tables, journal, version) == ({"events"}, "delete", 0)
+
+
+def test_prune_erases_expired_versions_of_deleted_keys(store: MemoryStore, clock: Clock) -> None:
+    store.put("session", "note", "temporary secret plan", ttl_seconds=10)
+    store.delete("session", "note")
+    clock.advance(11)
+    store.prune()
+    assert [entry.text for entry in store.history("session", "note")] == [None]  # only the delete remains
+
+
+def test_a_refreshed_ttl_also_extends_the_versions_retention(store: MemoryStore, clock: Clock) -> None:
+    store.put("session", "note", "keep while in use", ttl_seconds=10)
+    clock.advance(5)
+    store.put("session", "note", "keep while in use", ttl_seconds=10)
+    clock.advance(6)
+    store.prune()
+    assert [entry.version for entry in store.history("session", "note")] == [1]
+
+
+@pytest.mark.parametrize("metadata", [{"alice@example.com": "contact"}, {"a": {"sk-abcdefghijklmnopqrstu": 1}}])
+def test_metadata_keys_that_look_sensitive_are_refused(store: MemoryStore, metadata: dict[str, object]) -> None:
+    with pytest.raises(MemoryStoreError, match="metadata key"):
+        store.put("n", "k", "text", metadata=metadata)
+    assert store.list_items() == []
+
+
+def _database_contains(path: Path, needle: str) -> bool:
+    import sqlite3
+
+    connection = sqlite3.connect(path)
+    try:
+        tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        for table in tables:
+            for row in connection.execute(f'SELECT * FROM "{table}"'):
+                for value in row:
+                    data = value.encode() if isinstance(value, str) else value
+                    if isinstance(data, bytes) and needle.encode() in data:
+                        return True
+        return False
+    finally:
+        connection.close()
+
+
+@needs_fts5
+def test_purge_and_prune_leave_no_copy_in_the_search_index(tmp_path: Path, clock: Clock) -> None:
+    path = tmp_path / "memory.sqlite"
+    with MemoryStore(path, clock=clock) as memory:
+        memory.put("n", "k", "the zebra codeword")
+        memory.put("n", "t", "the quokka codeword", ttl_seconds=5)
+        memory.put("n", "keep", "an ordinary memory")
+    with MemoryStore(path, clock=clock, use_fts=False) as memory:
+        memory.delete("n", "k", purge=True)
+        clock.advance(6)
+        memory.prune()
+    assert not _database_contains(path, "zebra")
+    assert not _database_contains(path, "quokka")
+    with MemoryStore(path, clock=clock) as memory:
+        assert [hit.item.key for hit in memory.search("n", "ordinary")] == ["keep"]
+
+
+@needs_fts5
+def test_writes_without_fts5_reach_fts5_readers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from multi_bot_agentic.memory import store as store_module
+
+    path = tmp_path / "memory.sqlite"
+    monkeypatch.setattr(store_module, "fts5_available", lambda: False)
+    fallback = MemoryStore(path)
+    monkeypatch.undo()
+    reader = MemoryStore(path)
+    try:
+        fallback.put("n", "k", "a quokka was seen")
+        assert [hit.item.key for hit in reader.search("n", "quokka")] == ["k"]
+        fallback.delete("n", "k", purge=True)
+        assert reader.search("n", "quokka") == []
+    finally:
+        fallback.close()
+        reader.close()
+
+
+def test_namespace_prefixes_are_case_sensitive(store: MemoryStore) -> None:
+    store.put("agents/Writer/secret", "k", "private draft notes")
+    store.put("agents/writer/notes", "k", "public draft notes")
+    assert [hit.item.namespace for hit in store.search("agents/writer", "draft notes")] == ["agents/writer/notes"]
+    assert [item.namespace for item in store.list_items("agents/writer")] == ["agents/writer/notes"]
+    assert [record["namespace"] for record in store.export_items("agents/writer")] == ["agents/writer/notes"]
+
+
+def test_derived_keys_that_look_like_numbers_stay_usable(store: MemoryStore, tmp_path: Path) -> None:
+    put = store.put("n", None, "fact 1201")
+    assert put.item.key == "m-445500249487"
+    assert store.get("n", put.item.key) is not None
+    assert [entry.version for entry in store.history("n", put.item.key)] == [1]
+    with MemoryStore(tmp_path / "copy.sqlite") as copy:
+        assert copy.import_items(store.export_items()).created == 1
+    assert store.delete("n", put.item.key).deleted is True
+
+
+def test_import_refuses_an_expiry_beyond_the_ttl_limit(tmp_path: Path, clock: Clock) -> None:
+    with MemoryStore(tmp_path / "memory.sqlite", clock=clock, limits=MemoryLimits(max_ttl_seconds=60)) as memory:
+        far = (START + timedelta(seconds=120)).isoformat()
+        with pytest.raises(MemoryStoreError, match="record 1: expires_at is more than 60 seconds away"):
+            memory.import_items([{"namespace": "n", "key": "k", "text": "x", "expires_at": far}])
+        assert memory.list_items() == []
+
+
+def test_import_with_a_null_expiry_clears_the_expiry(store: MemoryStore) -> None:
+    store.put("n", "same", "unchanged text", ttl_seconds=60)
+    store.put("n", "changed", "old text", ttl_seconds=60)
+    records = [
+        {"namespace": "n", "key": "same", "text": "unchanged text", "expires_at": None},
+        {"namespace": "n", "key": "changed", "text": "new text", "expires_at": None},
+    ]
+    store.import_items(records)
+    assert [item.expires_at for item in store.list_items("n")] == [None, None]
