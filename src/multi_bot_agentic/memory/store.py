@@ -676,6 +676,21 @@ class MemoryStore:
             MemoryStoreError: If the prefix or limit is invalid or the query has no words.
         """
 
+        prefix, words, count = self.check_search(namespace_prefix, query, limit)
+        if self.search_mode == SEARCH_FTS5:
+            return self._search_fts(prefix, words, count, include_expired)
+        return self._search_like(prefix, words, count, include_expired)
+
+    def check_search(self, namespace_prefix: str, query: Any, limit: Any) -> tuple[str, tuple[str, ...], int]:
+        """Validate a search request without running it (forks check recorded reads with it).
+
+        Returns:
+            The prefix, the query words, and the result count.
+
+        Raises:
+            MemoryStoreError: If the prefix or limit is invalid or the query has no words.
+        """
+
         prefix = validate_prefix(namespace_prefix)
         count = self._limit(limit)
         if not isinstance(query, str):
@@ -683,9 +698,7 @@ class MemoryStore:
         words = query_words(query)
         if not words:
             raise MemoryStoreError("query has no words to search for")
-        if self.search_mode == SEARCH_FTS5:
-            return self._search_fts(prefix, words, count, include_expired)
-        return self._search_like(prefix, words, count, include_expired)
+        return prefix, words, count
 
     def list_items(
         self, namespace_prefix: str = "", *, limit: int | None = None, include_expired: bool = False

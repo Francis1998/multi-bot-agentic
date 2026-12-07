@@ -48,7 +48,7 @@ from multi_bot_agentic.guardrails import (
 from multi_bot_agentic.guardrails import rejection_observation as guardrail_refusal
 from multi_bot_agentic.lifecycle import InvalidTransitionError, RunStateMachine
 from multi_bot_agentic.llm.base import BilledCallError, LLMAdapter
-from multi_bot_agentic.memory.tools import MemoryCallContext, MemoryTool, MemoryToolkit, RecordedReads
+from multi_bot_agentic.memory.tools import MemoryCallContext, MemoryTool, MemoryToolkit, RecordedReads, guarded_text
 from multi_bot_agentic.models import (
     Decision,
     EventType,
@@ -1450,11 +1450,12 @@ class AgentRunner:
         }
         if interrupt_id is not None:
             payload["interrupt_id"] = interrupt_id
+        # The guardrails check everything the memory event persists, not only the text the model sees.
         evaluation = self._evaluate(
             TOOL_RESULT,
             run_id,
             step + 1,
-            result.content,
+            guarded_text(outcome),
             tool=tool.name,
             ok=result.ok,
             metadata=result.metadata,
@@ -1470,9 +1471,8 @@ class AgentRunner:
                 "content_chars": len(result.content),
             }
             # The memory event holds the same content (hits, or the stored text): withhold it there too.
-            memory_event = {
-                name: value for name, value in memory_event.items() if name not in {"hits", "text", "metadata"}
-            }
+            withheld_fields = {"hits", "text", "metadata", "error"}
+            memory_event = {name: value for name, value in memory_event.items() if name not in withheld_fields}
             memory_event["withheld"] = dict(payload["withheld"])
         entries = [(state, outcome.event_type, memory_event), (state, EventType.ACTION_RESULT, payload)]
         if evaluation is not None:

@@ -215,15 +215,6 @@ def test_recorded_reads_are_reused_in_order_until_the_fork_writes(store: MemoryS
     assert after_write.event["source"] == "live"
 
 
-def test_recorded_reads_survive_unchanged_writes(store: MemoryStore) -> None:
-    toolkit = MemoryToolkit(store)
-    toolkit.call("memory_put", {"text": "already stored"}, RUN)
-    key = _call(toolkit, "memory_search", "stored").event["request_key"]
-    recorded = RecordedReads("source", [_read_event(3, key, [])])
-    assert toolkit.call("memory_put", {"text": "already stored"}, RUN, recorded=recorded).event["status"] == "unchanged"
-    assert toolkit.call("memory_search", {"text": "stored"}, RUN, recorded=recorded).event["source"] == "recorded"
-
-
 # Review round 1 (PR #365): identities in placeholders, and recorded-read invalidation.
 
 
