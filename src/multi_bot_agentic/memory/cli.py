@@ -90,10 +90,7 @@ def open_memory(args: argparse.Namespace, event_log: Path, *, dry_run: bool = Fa
         if given:
             raise ValueError(f"{given[0]} needs --memory-db PATH (or {MEMORY_DB_ENV})")
         return None
-    if any(_same_file(mine, theirs) for mine in _sqlite_files(database) for theirs in _sqlite_files(event_log)):
-        raise ValueError(
-            f"--memory-db {database} is the event log or one of its SQLite files; keep long-term memory in its own file"
-        )
+    check_memory_not_event_log(args, event_log)
     scope = scope_from_settings(
         namespace=args.memory_namespace,
         read=args.memory_read,
@@ -101,6 +98,26 @@ def open_memory(args: argparse.Namespace, event_log: Path, *, dry_run: bool = Fa
         ttl_seconds=args.memory_ttl_seconds,
     )
     return MemoryToolkit(open_store(Path(":memory:") if dry_run else database), scope)
+
+
+def check_memory_not_event_log(args: argparse.Namespace, event_log: Path) -> None:
+    """Refuse a memory store (``--memory-db``, ``MULTIBOT_MEMORY_DB``) that is the event log or one of its SQLite files.
+
+    Only paths are compared and nothing is opened, so ``run``, ``resume`` and ``fork`` call this before their
+    first event-log access: opening the event log would write its tables into an aliased store, or delete a
+    store at its ``-wal`` path.
+
+    Raises:
+        ValueError: If the two databases share a file.
+    """
+
+    database = getattr(args, "memory_db", None) or _env_path(MEMORY_DB_ENV)
+    if database is None:
+        return
+    if any(_same_file(mine, theirs) for mine in _sqlite_files(database) for theirs in _sqlite_files(event_log)):
+        raise ValueError(
+            f"--memory-db {database} is the event log or one of its SQLite files; keep long-term memory in its own file"
+        )
 
 
 def check_output_not_memory(path: Path | None, args: argparse.Namespace, flag: str = "--output-file") -> None:
@@ -143,12 +160,15 @@ def scope_from_settings(
 
 
 def open_store(path: Path) -> MemoryStore:
-    """Open (or create) a memory store, turning SQLite and schema errors into ``ValueError``."""
+    """Open (or create) a memory store, turning SQLite, schema, and filesystem errors into ``ValueError``."""
 
     try:
         return MemoryStore(path)
     except sqlite3.Error as error:
         raise ValueError(f"cannot open memory store {path}: {error}") from error
+    except OSError as error:
+        # For example, a parent "directory" that is a regular file.
+        raise ValueError(f"cannot open memory store {path}: {error.strerror or error}") from error
 
 
 def memory_event_detail(payload: Mapping[str, Any], event_type: str) -> str:
@@ -406,8 +426,10 @@ def _delete(store: MemoryStore, args: argparse.Namespace) -> int:
             "deleted": result.deleted,
             "version": result.version,
             "purged_history": result.purged,
+            "wal_cleared": result.wal_cleared,
         }
     )
+    _note_wal(result.wal_cleared)
     if not result.deleted and not result.purged:
         print(f"error: no memory {namespace}#{args.key} to delete", file=sys.stderr)
         return 2
@@ -422,8 +444,11 @@ def _export(store: MemoryStore, args: argparse.Namespace) -> int:
     if args.output is None:
         sys.stdout.write(lines)
     else:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(lines, encoding="utf-8")
+        try:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(lines, encoding="utf-8")
+        except OSError as error:
+            raise ValueError(f"cannot write {args.output}: {error.strerror or error}") from error
     print(f"exported {len(records)} memor{'y' if len(records) == 1 else 'ies'}", file=sys.stderr)
     return 0
 
@@ -445,7 +470,15 @@ def _import(store: MemoryStore, args: argparse.Namespace) -> int:
 def _prune(store: MemoryStore, args: argparse.Namespace) -> int:
     result = store.prune(dry_run=args.dry_run)
     pruned = [f"{item.namespace}#{item.key}" for item in result.items]
-    _print_json({"dry_run": args.dry_run, "pruned": pruned, "history_entries": result.history_entries})
+    _print_json(
+        {
+            "dry_run": args.dry_run,
+            "pruned": pruned,
+            "history_entries": result.history_entries,
+            "wal_cleared": result.wal_cleared,
+        }
+    )
+    _note_wal(result.wal_cleared)
     return 0
 
 
@@ -459,6 +492,17 @@ _HANDLERS = {
     "import": _import,
     "prune": _prune,
 }
+
+
+def _note_wal(cleared: bool | None) -> None:
+    """Warn when another connection kept erased text alive in the store's write-ahead log."""
+
+    if cleared is False:
+        print(
+            "note: another process is reading the memory store, so erased text may remain in its -wal file "
+            "until that process closes it; run 'memory prune' again afterwards",
+            file=sys.stderr,
+        )
 
 
 def _read_jsonl(handle: TextIO, name: str) -> list[Any]:

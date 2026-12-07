@@ -387,3 +387,37 @@ def test_a_memory_read_a_guardrail_blocks_is_withheld_from_its_memory_event(
     (read,) = _memory_events(events)
     assert "hits" not in read.payload
     assert read.payload["withheld"]["guardrail"] == "no-secrets"
+
+
+# Post-merge review of PR #365: guardrails see everything a memory event persists.
+
+
+def _guarded(entry: dict[str, Any]) -> SafetyPolicy:
+    from multi_bot_agentic.guardrails import GuardrailSet
+
+    return SafetyPolicy(max_steps=6, guardrails=GuardrailSet.from_config({"guardrails": [entry]}))
+
+
+def test_a_secret_in_hit_metadata_trips_the_tool_result_guardrail(
+    event_log: SQLiteEventLog, store: MemoryStore
+) -> None:
+    import json
+
+    secret = "sk-proj-" + "a1B2c3D4e5F6g7H8i9J0"
+    store.put("default", "runbook", "The deploy runbook", metadata={"note": secret})
+    policy = _guarded({"name": "no-secrets", "type": "secrets", "stages": ["tool_result"]})
+    result = _runner(event_log, store, "memory_search", policy=policy).run("Which deploy runbook?", run_id="meta")
+    assert result.state is RunState.GUARDRAIL_TRIPPED
+    assert secret not in json.dumps([event.payload for event in event_log.list_events("meta")])
+
+
+def test_a_blocked_failed_memory_call_keeps_no_error_text(event_log: SQLiteEventLog, store: MemoryStore) -> None:
+    import json
+
+    entry = {"name": "no-scope-talk", "type": "deny_patterns", "patterns": ["outside the write scope"]}
+    policy = _guarded(entry | {"stages": ["tool_result"]})
+    runner = _runner(event_log, store, "memory_put", policy=policy, scope=MemoryScope(write=("archive",)))
+    assert runner.run(FACT, run_id="blocked").state is RunState.GUARDRAIL_TRIPPED
+    (write,) = _memory_events(event_log.list_events("blocked"))
+    assert "error" not in write.payload
+    assert "outside the write scope" not in json.dumps(write.payload)

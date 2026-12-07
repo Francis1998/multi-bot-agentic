@@ -134,7 +134,8 @@ continues its version numbers.
 counts), `bot`, and `event_seq`, the sequence number of the call's `action_requested` event in that run; for a human
 write, `by` (`--by`, default the OS user).
 
-**Expiry.** `ttl_seconds` on a write (or `--memory-ttl-seconds` for every bot write that sets none) sets `expires_at`.
+**Expiry.** `ttl_seconds` on a write (or `--memory-ttl-seconds` for every bot write that sets none) sets `expires_at`,
+counted from when the write holds the store's write lock, so a write that waited for another one keeps its full TTL.
 Expired items are invisible to search, get, and list at once; `memory prune` erases them together with their history,
 and also erases every history entry whose own expiry has passed (so the text of a key that was deleted or rewritten
 does not outlive its TTL). An expired item that is written again or deleted before a prune is erased the same way
@@ -155,7 +156,9 @@ Namespace prefixes match case-sensitively, exactly like the scope checks (`agent
 (`--memory-read`, default `*`), and write patterns (`--memory-write`, default `*`). Patterns are namespaces or `fnmatch`
 globs, and a pattern also covers the namespaces below it. `{bot}` expands to the active bot (`default` without bots) and
 `{run}` to the run id, verbatim, so `--memory-write 'agents/{bot}'` gives each bot its own writable namespace and
-`--memory-namespace 'runs/{run}'` gives each run a scratch namespace. An id that is not a safe namespace segment
+`--memory-namespace 'runs/{run}'` gives each run a scratch namespace. A namespace segment holds at most one
+placeholder (`agents/{bot}/{run}`, not `agents/{bot}-{run}`, which would give bot `writer-a` in run `x` and bot
+`writer` in run `a-x` the same namespace). An id that is not a safe namespace segment
 (1-64 letters, digits, `_`, `.`, `-`, nothing that looks like personal data, and not starting with `x--`), such as
 `nightly-20261206-0001` or `1733500000` (both look like phone numbers), expands to `x--` and 24 letters derived from
 its SHA-256 instead: stable, valid, and never equal to another id's namespace. Runs without a bot share `{bot}` =
@@ -172,9 +175,14 @@ version, expiry, and what redaction replaced.
 its source run recorded after the fork point: when the fork repeats a read (same tool and arguments, matched in order)
 it gets the recorded hits, `source: "recorded"` with `recorded_from` naming the source run and event, and the model
 sees exactly the text the source saw. Reads the source never made, and reads of a namespace the fork itself changed
-(read-your-writes: a changed write, a write that sets a TTL, or any delete), query the live store (`source: "live"`).
+(read-your-writes: any successful write, an `unchanged` one too, or any delete), query the live store
+(`source: "live"`).
 A read that failed in the source's store (`status: "error"`) is replayed as the same failure, since the source's
-decisions followed it; refused and invalid reads are decided again by the fork's own scope and validation. Steps before the fork point are not re-executed at all:
+decisions followed it; refused and invalid reads are decided again by the fork's own scope and validation, and a
+recorded search is reused only when the fork's store accepts the same request (its result limit, say). A read a
+guardrail withheld in the source recorded no result: the fork reads the live store, its own guardrails check the
+result, and the event names the withheld read in `withheld_in_source` (see
+[Limitations and roadmap](#limitations-and-roadmap)). Steps before the fork point are not re-executed at all:
 their reads are inherited with the copied events. `resume` continues a run against the live store and records its
 reads like any run.
 
@@ -212,7 +220,9 @@ new key beyond that is `invalid` until items are deleted or pruned.
 | `--memory-ttl-seconds N` | `MULTIBOT_MEMORY_TTL_SECONDS` | never | Expiry of bot writes that set no `ttl_seconds` |
 
 A flag replaces its environment variable. A scope flag without a store, a store that is the event log or one of its
-SQLite files, an `--output-file` that is the store or one of its files, an unknown placeholder, a malformed pattern, or
+SQLite files (compared by path before the event log is opened, so neither file is touched, also by `resume` of a
+finished run and by `fork --dry-run`), a store path that cannot be created, an `--output-file` that is the store or
+one of its files, an unknown placeholder, two placeholders in one namespace segment, a malformed pattern, or
 a non-blank `MULTIBOT_MEMORY_READ`/`MULTIBOT_MEMORY_WRITE` that names no pattern (such as `,`) is an error (exit 2)
 before anything runs. The run records the store and the
 effective scope in its `run_created` event (a fork in its `run_forked` event). `resume` and `fork` use the memory
@@ -233,13 +243,13 @@ is refused as `not a memory store` and left untouched. `--namespace` defaults to
 | `memory search QUERY [--namespace NS] [--limit N] [--format text\|json]` | Keyword search, ranked as described above (`--limit` 1-20, default 5) | Ranked hits with score and provenance |
 | `memory show KEY [--namespace NS] [--format text\|json]` | One item (also an expired one) with its provenance and full history; a deleted key shows its history | Item and history |
 | `memory put --text TEXT [--key K] [--namespace NS] [--metadata JSON] [--ttl-seconds N] [--by WHO]` | Writes like `memory_put`, recorded as `source: cli` | JSON: `status`, `item`, `redactions` |
-| `memory delete KEY [--namespace NS] [--purge] [--by WHO]` | Deletes the key (recorded in its history); `--purge` also erases its history | JSON; exit 2 when there was nothing to delete |
+| `memory delete KEY [--namespace NS] [--purge] [--by WHO]` | Deletes the key (recorded in its history); `--purge` also erases its history | JSON (with `wal_cleared` for a purge, see [Safety and limitations](#safety-and-limitations)); exit 2 when there was nothing to delete |
 | `memory export [--namespace NS] [--output PATH]` | Live items as JSON Lines (with versions, timestamps, and provenance); `--output` may not be the store or its SQLite files | JSONL on stdout or in the file |
 | `memory import PATH\|- [--by WHO]` | Writes exported records with `put`'s rules; every record is checked first and the import is one transaction (all or nothing); expired records are skipped | JSON counts: `created`, `updated`, `unchanged`, `skipped_expired`, `redactions` |
-| `memory prune [--dry-run]` | Erases expired items with their history, and history entries whose own expiry passed | JSON: the pruned `namespace#key` list and `history_entries` |
+| `memory prune [--dry-run]` | Erases expired items with their history, and history entries whose own expiry passed | JSON: the pruned `namespace#key` list, `history_entries`, and `wal_cleared` |
 
-Exit codes: 0 on success, 2 for invalid input, a missing store, key, or nothing to delete, or a file that is not a
-memory store.
+Exit codes: 0 on success, 2 for invalid input, a missing store, key, or nothing to delete, a file that is not a
+memory store, or a store or `--output` path that cannot be created or written.
 
 `replay --format text` summarizes memory events, `report` adds a `memory` entry to runs that used memory, and
 `trace` marks memory tool calls (see [How it interacts with other features](#how-it-interacts-with-other-features)).
@@ -277,7 +287,8 @@ are `MemoryLimits` fields in the Python API.
 ```
 
 A reused read in a fork has `"source": "recorded"` and `"recorded_from": {"run_id": "run-2", "seq": 18}`, with the
-recorded `hits` and `search` mode. `memory_write`:
+recorded `hits` and `search` mode. A fork's live read in place of a read a guardrail withheld in its source adds
+`"withheld_in_source": {"run_id": "run-2", "seq": 18, "guardrail": "no-secrets"}`. `memory_write`:
 
 ```json
 {
@@ -428,9 +439,11 @@ sequenceDiagram
   `approve --args '{"text": "..."}'` can edit what gets stored, and the provenance points at the resumed call's
   `action_requested` event.
 - **Guardrails.** With `--guardrails`, memory tool calls and their results pass the `tool_call` and `tool_result`
-  guardrails like every tool ([Guardrails guide](GUARDRAILS_GUIDE.md)). When a tripwire blocks a memory result, its
-  content is withheld from both the `action_result` and the `memory_read`/`memory_write` event (which keep only the
-  digest and size), so the blocked text never reaches the event log.
+  guardrails like every tool ([Guardrails guide](GUARDRAILS_GUIDE.md)). The `tool_result` check covers everything the
+  memory event records, not only the text the model sees: each hit's metadata and provenance, and a write's stored
+  text and metadata. When a tripwire blocks a memory result, its content (hits, stored text and metadata, or a failed
+  call's error) is withheld from both the `action_result` and the `memory_read`/`memory_write` event (which keep only
+  the digest and size), so the blocked text never reaches the event log.
 - **Usage limits.** Memory calls are tool calls and cost no tokens, but the tool catalog adds the four tool
   descriptions to every model request, and recalled memories become model input on the next call.
 - **Resume.** A resumed run reads the live store. A write that ran before a crash but was not recorded is written
@@ -457,7 +470,10 @@ event log of the run that made them.
 **Redaction.** Every write passes through the
 [observation redactor](OBSERVATION_REDACTOR_GUIDE.md): emails become `[EMAIL]`, phone numbers `[PHONE]`, SSN-like
 numbers `[SSN]`, and `Bearer`/`sk-` tokens `[TOKEN]`, in the text and in metadata string values. Keys and namespaces that
-contain such values are refused, because they would be stored verbatim, and so are metadata field names that do. The redactor is pattern-based: names,
+contain such values are refused, because they would be stored verbatim, and so are metadata field names that do
+(a key the store already holds can still be written, so a derived `m-` key whose digits look like a phone number stays
+updatable). A metadata number that looks like personal data (a phone number stored as a number) is refused rather
+than redacted, so other numbers keep their JSON type. The redactor is pattern-based: names,
 addresses, and free-text secrets are not detected, so scope what bots may write and review memories with
 `memory list`. The event log still holds the model's raw tool request (its `TOOL:` directive and the decision's
 arguments), as it does for every tool; `trace` redacts content on export.
@@ -469,7 +485,11 @@ on a schedule: it erases expired items and their history. Expired items are hidd
 of earlier versions stays there for audit); `memory delete --purge` erases the history as well. The store uses
 SQLite's `secure_delete`, and purges and prunes compact the FTS5 index, so erased text is not left behind in the
 database file's index or free pages (a store opened by a Python without FTS5 empties its index copy, which is rebuilt
-later). Neither touches event
+later). The store runs in WAL mode, so its `-wal` file can still hold copies of the erased pages: after a purge or
+prune commits, the store checkpoints and truncates the WAL and reports `wal_cleared: true`. While another connection
+(a running run, say) reads an older snapshot, the WAL cannot be truncated: the result reports `wal_cleared: false`,
+the CLI says so on stderr, and the copies stay in the `-wal` file until the last connection closes (SQLite then
+checkpoints and removes it) or a later `memory prune` truncates it. Neither touches event
 logs: runs that read or wrote a memory keep their recorded copies (that is what makes replay and forks deterministic),
 and a fork can reuse a recorded read of a purged memory. To erase a memory completely, purge it and delete the runs
 that recorded it (or their event log).
@@ -504,6 +524,13 @@ refuses it; fork the run to retry). Such an orphaned write is visible in the sto
 - The `LIKE` fallback matches whole words and simple plurals only, and is case-insensitive for ASCII letters only.
 - `resume` and `fork` take memory settings from their own flags, not from the recorded configuration (each memory
   event records the settings it used, and `report` shows them).
+- A fork does not replay a guardrail trip on a memory read. The source recorded no result to reuse (its content was
+  withheld), so the fork reads the live store and its own guardrails decide, like any tool call the fork re-executes;
+  `withheld_in_source` marks the read. If the memory was cleaned up after the trip, the fork continues where its
+  source stopped.
+- Erased text can stay in the store's `-wal` file while other connections hold read snapshots (`wal_cleared: false`)
+  until they close or a later `memory prune` runs. Copies in backups, file-system snapshots, or freed disk blocks are
+  outside the store's reach.
 
 ## Troubleshooting
 
@@ -517,6 +544,9 @@ refuses it; fork the run to retry). Such an orphaned write is visible in the sto
 | `memory_put invalid: namespace N already holds 1000 items` | Delete or prune items, or use more specific namespaces |
 | `memory list` says `search: like` | This Python's SQLite has no FTS5; search uses the `LIKE` fallback. Opening the store later with FTS5 rebuilds the index |
 | A fork recalls an old memory | Intended: forks reuse the reads their source recorded. Start a new `run` to read the live store |
+| `error: cannot open memory store PATH: Not a directory` (or `File exists`) | A parent of the store path is a file: choose another path |
+| `--memory-namespace ... combines placeholders in one segment` | Use one placeholder per segment, such as `agents/{bot}/{run}` |
+| `note: another process is reading the memory store, so erased text may remain in its -wal file ...` | A purge or prune could not truncate the WAL; run `memory prune` again once the other run or process has closed the store |
 | `error: memory store not found` | `list`, `search`, `show`, `delete`, `export`, and `prune` never create a store: check the path |
 | `error: ... is not a memory store (it holds other tables)` | The path is another database (an event log, say); memory needs its own file |
 | A `{run}` namespace reads `runs/x--...` | The run id is not a safe namespace segment (for example `1733500000` looks like a phone number), so it is encoded; choose a simpler `--run-id` for readable namespaces |
@@ -534,8 +564,8 @@ concurrent runs and humans are serialized safely; the last write of a key wins a
 with `memory put --namespace team ...`.
 
 **Why does a fork not see a memory I just changed?** Because it reuses the reads its source run recorded, so it sees
-what the source saw, which makes forks reproducible. Reads the source never made, and reads after the fork changed the
-namespace, use the live store.
+what the source saw, which makes forks reproducible. Reads the source never made, reads a guardrail withheld in the
+source, and reads after the fork wrote to or deleted from the namespace use the live store.
 
 **Does `replay` re-run anything?** No. `replay`, `report`, `history`, and `trace` read the event log only.
 

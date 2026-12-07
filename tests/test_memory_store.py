@@ -474,3 +474,179 @@ def test_a_store_opened_without_fts5_discards_the_index_copy(tmp_path: Path, mon
     monkeypatch.undo()
     with MemoryStore(path) as memory:
         assert [hit.item.key for hit in memory.search("n", "ordinary memory")] == ["keep"]
+
+
+# Post-merge review of PR #365: identifiers, timing, purge counts, updates, and metadata types.
+
+
+@pytest.mark.parametrize(("namespace", "key"), [("team\n", "k"), ("team", "k\n")])
+def test_identifiers_with_a_trailing_newline_are_refused(store: MemoryStore, namespace: str, key: str) -> None:
+    with pytest.raises(MemoryStoreError, match="invalid"):
+        store.put(namespace, key, "text")
+    assert store.list_items() == []
+
+
+def test_the_ttl_starts_when_the_write_lock_is_held(tmp_path: Path) -> None:
+    import sqlite3
+    import threading
+    import time
+
+    path = tmp_path / "memory.sqlite"
+    with MemoryStore(path) as memory:
+        locked = threading.Event()
+
+        def hold_the_write_lock() -> None:
+            other = sqlite3.connect(path)
+            other.execute("BEGIN IMMEDIATE")
+            locked.set()
+            time.sleep(1.5)
+            other.rollback()
+            other.close()
+
+        holder = threading.Thread(target=hold_the_write_lock)
+        holder.start()
+        locked.wait()
+        memory.put("n", "k", "short-lived note", ttl_seconds=1)
+        holder.join()
+        assert memory.get("n", "k") is not None
+
+
+def test_purging_an_expired_key_counts_the_erased_history(store: MemoryStore, clock: Clock) -> None:
+    store.put("n", "k", "expiring note", ttl_seconds=10)
+    clock.advance(11)
+    result = store.delete("n", "k", purge=True)
+    assert (result.deleted, result.purged) == (False, 1)
+    assert store.history("n", "k") == []
+
+
+def test_a_derived_key_can_be_updated_and_reimported(store: MemoryStore) -> None:
+    key = store.put("n", None, "fact 1201").item.key
+    assert key == "m-445500249487"
+    updated = store.put("n", key, "fact 1202, corrected")
+    assert (updated.status, updated.item.version) == ("updated", 2)
+    record = {"namespace": "n", "key": key, "text": "fact 1203"}
+    assert store.import_items([record]).updated == 1
+    with pytest.raises(MemoryStoreError, match="personal data"):
+        store.put("other", key, "a new key that looks like a phone number")
+
+
+def test_metadata_changes_of_json_type_are_new_versions(store: MemoryStore) -> None:
+    store.put("n", "k", "feature flag", metadata={"enabled": True})
+    changed = store.put("n", "k", "feature flag", metadata={"enabled": 1})
+    assert changed.status == "updated"
+    item = store.get("n", "k")
+    assert item is not None
+    assert item.metadata == {"enabled": 1} and item.metadata["enabled"] is not True
+
+
+@pytest.mark.parametrize("metadata", [{"phone": 4155550134}, {"nested": [{"cell": 4155550134}]}])
+def test_numeric_metadata_that_looks_sensitive_is_refused(store: MemoryStore, metadata: dict[str, object]) -> None:
+    with pytest.raises(MemoryStoreError, match="metadata value"):
+        store.put("n", "k", "contact card", metadata=metadata)
+    assert store.put("n", "k", "contact card", metadata={"count": 3, "ratio": 0.5, "ok": True}).status == "created"
+
+
+# Post-merge review of PR #365: erased text in the WAL, and FTS5 / non-FTS5 handles on one store.
+
+
+def _files_contain(directory: Path, needle: str) -> bool:
+    return any(needle.encode() in path.read_bytes() for path in directory.iterdir() if path.is_file())
+
+
+def test_purge_and_prune_truncate_the_wal(tmp_path: Path, clock: Clock) -> None:
+    import sqlite3
+
+    directory = tmp_path / "store"
+    path = directory / "memory.sqlite"
+    with MemoryStore(path, clock=clock) as memory:
+        memory.put("n", "keep", "an ordinary memory")
+        memory.put("n", "k", "the zebra codeword")
+        purged = memory.delete("n", "k", purge=True)
+        assert purged.wal_cleared is True
+        assert not _files_contain(directory, "zebra codeword")
+
+        memory.put("n", "t", "the quokka codeword", ttl_seconds=5)
+        reader = sqlite3.connect(path)
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM memory_items").fetchone()
+        clock.advance(6)
+        pinned = memory.prune()
+        assert [item.key for item in pinned.items] == ["t"]
+        assert pinned.wal_cleared is False  # the open reader still needs the old WAL frames
+        reader.rollback()
+        reader.close()
+        assert memory.prune().wal_cleared is True
+        assert not _files_contain(directory, "quokka codeword")
+
+
+def _fallback_store(path: Path, monkeypatch: pytest.MonkeyPatch) -> MemoryStore:
+    from multi_bot_agentic.memory import store as store_module
+
+    monkeypatch.setattr(store_module, "fts5_available", lambda: False)
+    try:
+        return MemoryStore(path)
+    finally:
+        monkeypatch.undo()
+
+
+@needs_fts5
+def test_a_purge_without_fts5_leaves_no_tokens_in_a_rebuilt_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "memory.sqlite"
+    reader = MemoryStore(path)
+    reader.put("n", "keep", "an ordinary memory")
+    reader.put("n", "k", "the zebra codeword")
+    fallback = _fallback_store(path, monkeypatch)
+    try:
+        assert [hit.item.key for hit in reader.search("n", "zebra")] == ["k"]  # the index is rebuilt
+        fallback.delete("n", "k", purge=True)
+        assert not _database_contains(path, "zebra")
+        assert reader.search("n", "zebra") == []
+    finally:
+        fallback.close()
+        reader.close()
+
+
+@needs_fts5
+def test_an_fts5_write_after_another_handle_emptied_the_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "memory.sqlite"
+    writer = MemoryStore(path)
+    for number in range(40):
+        writer.put("n", f"k{number}", f"ordinary memory {number}")
+    _fallback_store(path, monkeypatch).close()  # empties the index segments and marks the index stale
+    try:
+        writer.put("n", "new", "a fresh walrus memory")
+        writer.delete("n", "k1", purge=True)
+        assert [hit.item.key for hit in writer.search("n", "walrus")] == ["new"]
+        assert len(writer.search("n", "ordinary", limit=20)) == 20
+    finally:
+        writer.close()
+
+
+@needs_fts5
+def test_a_search_never_mixes_index_and_items_of_different_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "memory.sqlite"
+    reader = MemoryStore(path)
+    reader.put("n", "a", "alpha original text")
+    fallback = _fallback_store(path, monkeypatch)
+    reader.search("n", "alpha")  # rebuild after the fallback store marked the index stale
+    original_check = reader._index_stale
+    changed: list[bool] = []
+
+    def check_then_let_another_writer_commit() -> bool:
+        stale = original_check()
+        if not changed:
+            changed.append(True)
+            fallback.put("n", "a", "beta replacement text")
+        return stale
+
+    monkeypatch.setattr(reader, "_index_stale", check_then_let_another_writer_commit)
+    try:
+        hits = reader.search("n", "alpha")
+        assert all("alpha" in hit.item.text for hit in hits)
+    finally:
+        fallback.close()
+        reader.close()

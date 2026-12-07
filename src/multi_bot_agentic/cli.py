@@ -52,6 +52,7 @@ from multi_bot_agentic.mcp import McpConfigError, McpServerStatus, McpToolset, l
 from multi_bot_agentic.memory.cli import (
     add_memory_flags,
     add_memory_parser,
+    check_memory_not_event_log,
     check_output_not_memory,
     memory_command,
     memory_event_detail,
@@ -539,6 +540,7 @@ def run_command(args: argparse.Namespace) -> int:
         guardrails,
     )
     try:
+        check_memory_not_event_log(args, config.event_log)
         check_output_file(args.output_file, config.event_log)
         check_output_not_memory(args.output_file, args)
     except ValueError as error:
@@ -910,6 +912,12 @@ def resume_command(args: argparse.Namespace) -> int:
         ),
         guardrails,
     )
+    try:
+        # Before any event-log access, even the early returns below (opening the log changes an aliased store).
+        check_memory_not_event_log(args, config.event_log)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     if _event_log_missing(config.event_log):
         return 2
     if not _run_recorded(config.event_log, args.run_id):
@@ -1557,6 +1565,12 @@ def fork_command(args: argparse.Namespace) -> int:
     """
 
     path: Path = args.event_log
+    try:
+        # Before any event-log access, --dry-run included (opening the log changes an aliased store).
+        check_memory_not_event_log(args, path)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     if _event_log_missing(path):
         return 2
     if not _run_recorded(path, args.run_id):

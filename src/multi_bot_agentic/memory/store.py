@@ -34,8 +34,9 @@ SCHEMA_VERSION: Final[int] = 1
 SEARCH_FTS5: Final[str] = "fts5"
 SEARCH_LIKE: Final[str] = "like"
 # Namespace paths are 1-8 slash-separated segments; keys are one segment-like token.
-_SEGMENT: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_KEY: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+# Used with fullmatch: a "$" anchor would also accept a trailing newline.
+_SEGMENT: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_KEY: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 MAX_NAMESPACE_DEPTH: Final[int] = 8
 MAX_NAMESPACE_CHARS: Final[int] = 200
 _WORD: Final[re.Pattern[str]] = re.compile(r"\w+")
@@ -317,6 +318,9 @@ class DeleteResult:
         deleted: Whether a live item was removed.
         version: Version the delete recorded (``None`` when nothing was deleted).
         purged: Number of history entries erased (``purge=True``).
+        wal_cleared: For a purge, whether the write-ahead log was checkpointed and truncated, so the erased
+            text has no copy left in the store's ``-wal`` file; ``False`` while another connection's open read
+            transaction still needs older frames (purge or prune again once it is closed).
     """
 
     namespace: str
@@ -324,6 +328,7 @@ class DeleteResult:
     deleted: bool
     version: int | None
     purged: int = 0
+    wal_cleared: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -333,10 +338,13 @@ class PruneResult:
     Attributes:
         items: Expired items erased (or, in a dry run, that would be), ordered by namespace and key.
         history_entries: History entries erased with them or because their own expiry passed.
+        wal_cleared: Whether the write-ahead log was checkpointed and truncated after the erasure (``None`` for a
+            dry run); see :attr:`DeleteResult.wal_cleared`.
     """
 
     items: list[MemoryItem]
     history_entries: int
+    wal_cleared: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -397,7 +405,7 @@ def validate_namespace(namespace: Any) -> str:
         not namespace
         or len(namespace) > MAX_NAMESPACE_CHARS
         or len(segments) > MAX_NAMESPACE_DEPTH
-        or not all(_SEGMENT.match(segment) for segment in segments)
+        or not all(_SEGMENT.fullmatch(segment) for segment in segments)
     ):
         raise MemoryStoreError(
             f"invalid namespace {namespace[:80]!r}: use 1-{MAX_NAMESPACE_DEPTH} '/'-separated segments of letters, "
@@ -427,7 +435,7 @@ def validate_key(key: Any, *, check_sensitive: bool = True) -> str:
         MemoryStoreError: If it is invalid (or, when checked, looks like personal data or a secret).
     """
 
-    if not isinstance(key, str) or not _KEY.match(key):
+    if not isinstance(key, str) or not _KEY.fullmatch(key):
         shown = key[:80] if isinstance(key, str) else key
         raise MemoryStoreError(f"invalid key {shown!r}: use 1-128 letters, digits, '_', '.', ':', '-'")
     if check_sensitive:
@@ -628,12 +636,14 @@ class MemoryStore:
             MemoryStoreError: If an argument is invalid or a limit is exceeded; nothing was written.
         """
 
-        now = self.now()
-        expires = None if ttl_seconds is None else now + timedelta(seconds=self._ttl(ttl_seconds))
+        ttl = None if ttl_seconds is None else self._ttl(ttl_seconds)
         prepared = self._prepare(namespace, key, text, metadata)
         with self._write_transaction():
+            # The clock starts once the write lock is held, so waiting for it never shortens the TTL.
+            now = self.now()
+            expires = None if ttl is None else now + timedelta(seconds=ttl)
             writer = provenance or Provenance("api")
-            return self._write(prepared, expires, now, writer, explicit_expiry=ttl_seconds is not None)
+            return self._write(prepared, expires, now, writer, explicit_expiry=ttl is not None)
 
     def get(self, namespace: str, key: str, *, include_expired: bool = False) -> MemoryItem | None:
         """Return the item stored under ``namespace``/``key``, or ``None`` (expired items count as missing)."""
@@ -666,6 +676,21 @@ class MemoryStore:
             MemoryStoreError: If the prefix or limit is invalid or the query has no words.
         """
 
+        prefix, words, count = self.check_search(namespace_prefix, query, limit)
+        if self.search_mode == SEARCH_FTS5:
+            return self._search_fts(prefix, words, count, include_expired)
+        return self._search_like(prefix, words, count, include_expired)
+
+    def check_search(self, namespace_prefix: str, query: Any, limit: Any) -> tuple[str, tuple[str, ...], int]:
+        """Validate a search request without running it (forks check recorded reads with it).
+
+        Returns:
+            The prefix, the query words, and the result count.
+
+        Raises:
+            MemoryStoreError: If the prefix or limit is invalid or the query has no words.
+        """
+
         prefix = validate_prefix(namespace_prefix)
         count = self._limit(limit)
         if not isinstance(query, str):
@@ -673,9 +698,7 @@ class MemoryStore:
         words = query_words(query)
         if not words:
             raise MemoryStoreError("query has no words to search for")
-        if self.search_mode == SEARCH_FTS5:
-            return self._search_fts(prefix, words, count, include_expired)
-        return self._search_like(prefix, words, count, include_expired)
+        return prefix, words, count
 
     def list_items(
         self, namespace_prefix: str = "", *, limit: int | None = None, include_expired: bool = False
@@ -739,16 +762,17 @@ class MemoryStore:
 
         validate_namespace(namespace)
         validate_key(key, check_sensitive=False)
-        now = self.now()
         with self._write_transaction():
+            now = self.now()
             row = self._connection.execute(
                 "SELECT id, version, expires_at FROM memory_items WHERE namespace = ? AND key = ?", (namespace, key)
             ).fetchone()
             version: int | None = None
+            erased = 0
             if row is not None:
                 self._remove(int(row[0]))
                 if row[2] is not None and row[2] <= _iso(now):
-                    self._erase_history(namespace, key)
+                    erased = self._erase_history(namespace, key)
                     self._compact_index()
                     row = None
                 else:
@@ -756,10 +780,19 @@ class MemoryStore:
                     if not purge:
                         writer = provenance or Provenance("api")
                         self._record(namespace, key, version, "delete", None, None, None, now, writer)
-            purged = self._erase_history(namespace, key) if purge else 0
+            # A purge counts the history it erased, also when the key had already expired.
+            purged = erased + self._erase_history(namespace, key) if purge else 0
             if purge:
                 self._compact_index()
-        return DeleteResult(namespace=namespace, key=key, deleted=row is not None, version=version, purged=purged)
+        wal_cleared = self._truncate_wal() if purge else None
+        return DeleteResult(
+            namespace=namespace,
+            key=key,
+            deleted=row is not None,
+            version=version,
+            purged=purged,
+            wal_cleared=wal_cleared,
+        )
 
     def prune(self, *, dry_run: bool = False) -> PruneResult:
         """Erase expired items with their history, and every expired version left in a history (retention).
@@ -771,11 +804,11 @@ class MemoryStore:
             The expired items (ordered by namespace and key) and the number of history entries erased.
         """
 
-        now = _iso(self.now())
         if self._connection.in_transaction:
             self._connection.commit()
         self._connection.execute("BEGIN IMMEDIATE")
         try:
+            now = _iso(self.now())
             rows = self._connection.execute(
                 f"SELECT id, {_ITEM_COLUMNS} FROM memory_items WHERE expires_at IS NOT NULL AND expires_at <= ? "
                 "ORDER BY namespace, key",
@@ -798,9 +831,9 @@ class MemoryStore:
             raise
         if dry_run:
             self._connection.rollback()
-        else:
-            self._connection.commit()
-        return PruneResult(items=items, history_entries=erased)
+            return PruneResult(items=items, history_entries=erased)
+        self._connection.commit()
+        return PruneResult(items=items, history_entries=erased, wal_cleared=self._truncate_wal())
 
     def export_items(self, namespace_prefix: str = "") -> list[dict[str, Any]]:
         """Return the live items under ``namespace_prefix`` as dictionaries (for ``memory export`` JSONL)."""
@@ -869,8 +902,15 @@ class MemoryStore:
         if size > self.limits.max_metadata_bytes:
             raise MemoryStoreError(f"metadata is {size} bytes as JSON; the limit is {self.limits.max_metadata_bytes}")
         derived = derive_key(clean)
-        # A key equal to the text's digest is not personal data, even when its digits look like a phone number.
-        resolved = derived if key is None or key == derived else validate_key(key)
+        # A key equal to the text's digest is not personal data, even when its digits look like a phone number,
+        # and neither is a key the store already holds (a derived key updated with new text): only new keys
+        # are checked for personal data.
+        if key is None or key == derived:
+            resolved = derived
+        else:
+            resolved = validate_key(key, check_sensitive=False)
+            if not self._known_key(namespace, resolved):
+                validate_key(resolved)
         redactions = Redactions(
             count=scrubbed.redaction_count + count,
             categories=tuple(sorted(set(scrubbed.categories) | categories)),
@@ -897,6 +937,15 @@ class MemoryStore:
                 found.append(result.redaction_count)
                 categories.update(result.categories)
                 return result.redacted_text
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                found_in_number = self._redactor.redact(str(value))
+                if found_in_number.redaction_count:
+                    # Redacting would turn the number into text, so it is refused instead.
+                    raise MemoryStoreError(
+                        "a metadata value looks like personal data or a secret "
+                        f"({', '.join(found_in_number.categories)}); numbers are refused rather than redacted"
+                    )
+                return value
             if isinstance(value, list):
                 return [scrub(item) for item in value]
             if isinstance(value, dict):
@@ -942,7 +991,8 @@ class MemoryStore:
         if row is not None and current is not None:
             item_id = int(row[0])
             wanted = _iso(expires) if expires is not None else None
-            if current.text == entry.text and current.metadata == entry.metadata:
+            # Canonical JSON, not dict equality: true and 1 are different JSON values.
+            if current.text == entry.text and _json(current.metadata) == entry.metadata_json:
                 if explicit_expiry and wanted != current.expires_at:
                     current = replace(current, expires_at=wanted)
                     self._connection.execute("UPDATE memory_items SET expires_at = ? WHERE id = ?", (wanted, item_id))
@@ -1013,7 +1063,6 @@ class MemoryStore:
     def _search_fts(self, prefix: str, words: Sequence[str], count: int, include_expired: bool) -> list[MemoryHit]:
         """Rank matches with FTS5 BM25 (any query word matches)."""
 
-        self._refresh_index()
         match = " OR ".join('"' + word.replace('"', '""') + '"' for word in words)
         columns = ", ".join(f"i.{name.strip()}" for name in _ITEM_COLUMNS.split(","))
         sql = (
@@ -1027,7 +1076,7 @@ class MemoryStore:
             params.append(_iso(self.now()))
         sql += " ORDER BY relevance, i.updated_at DESC, i.namespace, i.key LIMIT ?"
         params.append(count)
-        rows = self._connection.execute(sql, params).fetchall()
+        rows = self._read_index_consistently(sql, params)
         # bm25() is lower for better matches; report it negated (4 significant digits) so higher is better.
         return [
             MemoryHit(item=_item(row[:9]), score=float(f"{-float(row[9]):.4g}") + 0.0, rank=index)
@@ -1073,11 +1122,23 @@ class MemoryStore:
         """Remove one item from the FTS5 index (without FTS5: its stored copy, and mark the index stale)."""
 
         if self._fts_module:
+            # Another handle may have emptied or outdated the index: rebuild it first (in this transaction).
+            self._ensure_index_locked()
             self._connection.execute("DELETE FROM memory_fts WHERE rowid = ?", (item_id,))
             return
         self._mark_index_stale()
         if self._has_table("memory_fts_content"):
             self._connection.execute("DELETE FROM memory_fts_content WHERE id = ?", (item_id,))
+
+    def _known_key(self, namespace: str, key: str) -> bool:
+        """Return whether ``namespace``/``key`` is stored or has history (it passed the checks when created)."""
+
+        row = self._connection.execute(
+            "SELECT 1 FROM memory_items WHERE namespace = ? AND key = ? "
+            "UNION ALL SELECT 1 FROM memory_history WHERE namespace = ? AND key = ? LIMIT 1",
+            (namespace, key, namespace, key),
+        ).fetchone()
+        return row is not None
 
     def _erase_history(self, namespace: str, key: str) -> int:
         """Delete every history entry of one key and return how many there were."""
@@ -1110,10 +1171,43 @@ class MemoryStore:
         return row is not None and row[0] == "1"
 
     def _compact_index(self) -> None:
-        """Merge the FTS5 index so erased text leaves no tokens behind in older index segments."""
+        """Leave no tokens of erased text in the index: merge the FTS5 segments, or without FTS5 empty them."""
 
         if self._fts_module:
+            self._ensure_index_locked()
             self._connection.execute("INSERT INTO memory_fts (memory_fts) VALUES ('optimize')")
+        else:
+            self._wipe_index_locked()
+
+    def _truncate_wal(self) -> bool:
+        """Checkpoint the write-ahead log into the database and truncate it, after a commit that erased text.
+
+        Returns:
+            ``False`` when another connection's open read transaction kept older frames (and their text) alive.
+        """
+
+        row = self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        return row is None or int(row[0]) == 0
+
+    def _read_index_consistently(self, sql: str, params: Sequence[Any]) -> list[Any]:
+        """Run an FTS5 query and the staleness check in one read snapshot, rebuilding a stale index first.
+
+        Raises:
+            MemoryStoreError: If writers without FTS5 kept changing the store during three attempts.
+        """
+
+        for _ in range(3):
+            self._refresh_index()
+            if self._connection.in_transaction:
+                self._connection.commit()
+            self._connection.execute("BEGIN")
+            try:
+                if not self._has_table("memory_fts") or self._index_stale():
+                    continue
+                return list(self._connection.execute(sql, params).fetchall())
+            finally:
+                self._connection.rollback()
+        raise MemoryStoreError("the search index kept changing during the search; try again")
 
     def _record(
         self,
@@ -1182,30 +1276,42 @@ class MemoryStore:
         if self._has_table("memory_fts") and not self._index_stale():
             return
         with self._write_transaction():
-            exists, stale = self._has_table("memory_fts"), self._index_stale()
-            if exists and not stale:
-                return
-            if exists:
-                self._connection.execute("DROP TABLE memory_fts")
-            self._connection.execute(_FTS_SQL)
-            self._connection.execute(
-                "INSERT INTO memory_fts (rowid, namespace, key, text) SELECT id, namespace, key, text FROM memory_items"
-            )
-            self._connection.execute("INSERT OR REPLACE INTO memory_meta (name, value) VALUES ('fts_stale', '0')")
+            self._ensure_index_locked()
+
+    def _ensure_index_locked(self) -> None:
+        """Inside a write transaction (never committing it): create or rebuild a missing or stale FTS5 index."""
+
+        exists = self._has_table("memory_fts")
+        if exists and not self._index_stale():
+            return
+        if exists:
+            self._connection.execute("DROP TABLE memory_fts")
+        self._connection.execute(_FTS_SQL)
+        self._connection.execute(
+            "INSERT INTO memory_fts (rowid, namespace, key, text) SELECT id, namespace, key, text FROM memory_items"
+        )
+        self._connection.execute("INSERT OR REPLACE INTO memory_meta (name, value) VALUES ('fts_stale', '0')")
 
     def _discard_index_copy(self) -> None:
         """Without FTS5, empty an FTS5 index written elsewhere (it cannot be kept current); it is rebuilt later."""
 
+        if not any(self._has_table(name) for name in _FTS_SHADOW_TABLES):
+            return
+        with self._write_transaction():
+            self._wipe_index_locked()
+
+    def _wipe_index_locked(self) -> None:
+        """Without FTS5, empty an FTS5 index written elsewhere and mark it stale (inside a write transaction)."""
+
         shadows = [name for name in _FTS_SHADOW_TABLES if self._has_table(name)]
         if not shadows:
             return
-        with self._write_transaction():
-            for name in shadows:
-                # FTS5 must still be able to open the table to drop it later: keep its text-free averages (id 1)
-                # and structure (id 10) records, and erase the segments that hold the indexed words.
-                where = " WHERE id NOT IN (1, 10)" if name == "memory_fts_data" else ""
-                self._connection.execute(f"DELETE FROM {name}{where}")
-            self._mark_index_stale()
+        for name in shadows:
+            # FTS5 must still be able to open the table to drop it later: keep its text-free averages (id 1)
+            # and structure (id 10) records, and erase the segments that hold the indexed words.
+            where = " WHERE id NOT IN (1, 10)" if name == "memory_fts_data" else ""
+            self._connection.execute(f"DELETE FROM {name}{where}")
+        self._mark_index_stale()
 
 
 @dataclass(frozen=True)

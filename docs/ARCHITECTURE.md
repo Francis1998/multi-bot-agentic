@@ -280,8 +280,9 @@ TOOL:memory_*:<args> -> decision engine (allowlist) -> approval gate -> runner._
   provenance, and the event payloads; `memory/cli.py` adds the `--memory-*` flags and the `memory` commands.
 - Determinism: `replay`, `report`, `history`, and `trace` read recorded events only. `AgentRunner.fork` hands the
   toolkit the source run's successful `memory_read` events after the fork point; a repeated read (same tool and
-  arguments, in order) reuses the recorded hits, while unmatched reads and reads of namespaces the fork changed go to
-  the live store. `resume` always reads the live store.
+  arguments, in order) reuses the recorded hits, while unmatched reads, reads a guardrail withheld in the source
+  (marked `withheld_in_source`), and reads of namespaces the fork wrote to or deleted from go to the live store.
+  `resume` always reads the live store.
 - `report` adds a per-run `memory` summary, and `trace` adds `multi_bot_agentic.memory.*` attributes to memory tool
   spans and `ok (search: N hits, live|recorded)` to Mermaid replies.
 

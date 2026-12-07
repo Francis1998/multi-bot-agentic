@@ -259,8 +259,9 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
   of a bot's write, or the `--by` name of a CLI write or import. Every version stays in the key's history.
 - **Redaction.** Every write passes through the observation redactor (emails, phone numbers, SSN-like numbers,
   `Bearer`/`sk-` tokens become placeholders), in the text and in metadata string values; keys and namespaces that
-  contain such values, and metadata field names that do, are refused. Detection is pattern-based: names, addresses,
-  and free-text secrets are not caught.
+  contain such values, and metadata field names that do, are refused, and so are metadata numbers that look like
+  personal data (they are not redacted, so other numbers keep their JSON type). Detection is pattern-based: names,
+  addresses, and free-text secrets are not caught.
 - **Scopes.** Memory tools obey `allowed_tools`, bot scopes, and `require_approval` like every tool, and each call is
   also checked against the run's namespace scopes. Out-of-scope reads and writes are refused, recorded, and change
   nothing. Memories become model input in later runs, so a bot that can write a shared namespace can plant
@@ -268,7 +269,10 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
   `--require-approval memory_put` where it matters.
 - **Retention.** `--memory-ttl-seconds` (or a call's `ttl_seconds`) makes items expire; expired items are hidden at
   once, and `memory prune` erases them with their history, plus every history entry whose own expiry passed.
-  Deleted text is overwritten on disk (`secure_delete`) and purges and prunes compact the FTS5 index.
+  Deleted text is overwritten in the database file (`secure_delete`); purges and prunes compact the FTS5 index and
+  then checkpoint and truncate the write-ahead log. While another connection reads an older snapshot the `-wal` file
+  cannot be truncated and can still hold erased text: the result reports `wal_cleared: false` (the CLI warns on
+  stderr) until the last connection closes or a later `memory prune` truncates it.
 - **Deletion.** `memory delete` removes an item and records the delete in its history; `--purge` erases the history
   too. Event logs are not touched: runs that read or wrote a memory keep their recorded copies (`memory_read` hits,
   `memory_write` text, and the model's raw tool request), which is what makes replay and forks deterministic. To erase
@@ -276,13 +280,15 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
 - **Isolation limits.** Scopes govern the store, not a run's context: within one run every bot sees the run's
   observations, including memories an earlier bot recalled, and forks inherit them. Run bots whose memories must stay
   private in separate runs. Namespace prefixes match case-sensitively, like the scope checks, and `{bot}`/`{run}`
-  expand to the id verbatim (an id that is not a safe namespace segment is encoded from its SHA-256), so distinct ids
-  never share a namespace.
+  expand to the id verbatim (an id that is not a safe namespace segment is encoded from its SHA-256), one placeholder
+  per namespace segment, so distinct ids never share a namespace.
 - **Integrity.** Each memory call's event and its `action_result` are one transaction, every write runs under
   SQLite's write lock, and an `unchanged` write adds no version. The store is a separate database from the event log:
   a crash after a write commits but before it is recorded makes `resume` re-run the step (at least once, like every
   side-effecting tool), and an approved call is never re-executed. `--memory-db` and `--output-file` may not name the
-  event log, the memory store, or their SQLite files. See the
+  event log, the memory store, or their SQLite files (compared by path before either file is opened). With
+  `--guardrails`, `tool_result` checks cover everything a memory event records (hit metadata and provenance, a
+  write's text and metadata), and a blocked result is withheld from the memory event too. See the
   [Long-Term Memory Guide](guides/LONG_TERM_MEMORY_GUIDE.md#safety-and-limitations).
 
 ## Guardrails

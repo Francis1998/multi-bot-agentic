@@ -50,7 +50,7 @@ ENCODED_ID_PREFIX: Final[str] = "x--"
 _HEX_TO_LETTERS: Final[dict[int, int]] = str.maketrans("0123456789abcdef", "abcdefghijklmnop")
 _PLACEHOLDER: Final[re.Pattern[str]] = re.compile(r"\{([^{}]*)\}")
 _PLACEHOLDERS: Final[frozenset[str]] = frozenset({"bot", "run"})
-_PATTERN_CHARS: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.*?!\[\]/-]{1,200}$")
+_PATTERN_CHARS: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_.*?!\[\]/-]{1,200}")
 
 _NAMESPACE_ARGUMENT: Final[dict[str, Any]] = {
     "type": "string",
@@ -154,7 +154,7 @@ class MemoryScope:
                 raise MemoryScopeError(f"memory {label} scope must be a tuple of namespace patterns")
             for pattern in patterns:
                 checked = _check_placeholders(pattern, f"memory {label} pattern")
-                if not _PATTERN_CHARS.match(checked):
+                if not _PATTERN_CHARS.fullmatch(checked):
                     raise MemoryScopeError(
                         f"memory {label} pattern {pattern!r} may only use letters, digits, '_', '.', '-', '/', "
                         "glob characters, and the {bot}/{run} placeholders"
@@ -211,7 +211,8 @@ class RecordedReads:
     (``error``), queued per request (tool and arguments) in recorded order; refused and invalid reads are not
     reused, because the fork's own scope and validation decide those. A read the fork repeats gets the next
     recorded result for the same request; other reads, and reads of a namespace the fork itself changed, query
-    the live store.
+    the live store. A read a guardrail withheld in the source is queued too but holds no result, so the fork
+    reads it live and its event names the withheld source read (``withheld_in_source``).
 
     Args:
         source_run_id: Run the reads were recorded in.
@@ -227,8 +228,8 @@ class RecordedReads:
             key = payload.get("request_key")
             if event.event_type != EventType.MEMORY_READ.value or not isinstance(key, str):
                 continue
-            succeeded = payload.get("status") == "ok" and isinstance(payload.get("hits"), list)
-            if succeeded or payload.get("status") == "error":
+            kept = isinstance(payload.get("hits"), list) or isinstance(payload.get("withheld"), dict)
+            if (payload.get("status") == "ok" and kept) or payload.get("status") == "error":
                 self._queues.setdefault(key, deque()).append(event)
 
     def __len__(self) -> int:
@@ -361,7 +362,16 @@ class MemoryToolkit:
             request["key"] = args["key"]
         key = request_key(tool, request)
         event = base | {"request": request, "request_key": key}
+        if tool == MEMORY_SEARCH:
+            # A recorded read is only reused for a request this store would accept (its result limit).
+            self.store.check_search(namespace, request["query"], request["limit"])
         pinned = recorded.take(key, namespace) if recorded is not None else None
+        if recorded is not None and pinned is not None and isinstance(pinned.payload.get("withheld"), dict):
+            # A guardrail withheld the source's result, so there is nothing to reuse: read live (the fork's own
+            # guardrails check the result) and say which recorded read this replaces.
+            guardrail = pinned.payload["withheld"].get("guardrail")
+            event["withheld_in_source"] = {"run_id": recorded.source_run_id, "seq": pinned.seq, "guardrail": guardrail}
+            pinned = None
         if recorded is not None and pinned is not None:
             event |= {"source": "recorded", "recorded_from": {"run_id": recorded.source_run_id, "seq": pinned.seq}}
             if pinned.payload.get("status") == "error":
@@ -422,8 +432,9 @@ class MemoryToolkit:
                 provenance=provenance,
             )
             item = result.item
-            # A TTL refresh changes the item's expiry even when its text is unchanged.
-            changed = result.status != "unchanged" or ttl is not None
+            # Every successful put counts, unchanged ones too: the live store may hold what the fork just wrote
+            # while the source recorded something else, and the fork must read its own write.
+            changed = True
             event = base | {
                 "status": result.status,
                 "key": item.key,
@@ -545,6 +556,25 @@ def render_read(tool: str, request: Mapping[str, Any], hits: Sequence[Mapping[st
     return "\n".join(lines)
 
 
+def guarded_text(outcome: MemoryOutcome) -> str:
+    """Return what tool-result guardrails check for a memory call: its result text plus everything else its
+    memory event persists from stored data (hit metadata and provenance, or the written text and metadata)."""
+
+    extra: list[str] = []
+    hits = outcome.event.get("hits")
+    for hit in hits if isinstance(hits, list) else []:
+        if isinstance(hit, dict):
+            details = {name: hit[name] for name in ("metadata", "provenance") if hit.get(name)}
+            if details:
+                label = f"{hit.get('namespace')}#{hit.get('key')}"
+                extra.append(f"{label}: {json.dumps(details, sort_keys=True, ensure_ascii=False)}")
+    for name in ("text", "metadata"):
+        value = outcome.event.get(name)
+        if value:
+            extra.append(value if isinstance(value, str) else json.dumps(value, sort_keys=True, ensure_ascii=False))
+    return "\n".join([outcome.result.content, *extra])
+
+
 def hit_texts(content: str) -> list[str]:
     """Return the memory texts in a ``memory_search``/``memory_get`` result rendered by :func:`render_read`."""
 
@@ -574,6 +604,12 @@ def _check_placeholders(template: Any, label: str) -> str:
     unknown = sorted(set(_PLACEHOLDER.findall(template)) - _PLACEHOLDERS)
     if unknown:
         raise MemoryScopeError(f"{label} {template!r} uses unknown placeholder(s): {', '.join(unknown)}")
+    if any(len(_PLACEHOLDER.findall(segment)) > 1 for segment in template.split("/")):
+        # {bot}-{run} would map writer-a/x and writer/a-x to the same namespace.
+        raise MemoryScopeError(
+            f"{label} {template!r} combines placeholders in one segment; use one placeholder per segment "
+            "(for example agents/{bot}/{run}) so distinct ids never share a namespace"
+        )
     return _PLACEHOLDER.sub("x", template)
 
 

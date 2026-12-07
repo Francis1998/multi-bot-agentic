@@ -214,6 +214,25 @@
 
 ### Fixed
 
+- Long-term memory, post-merge review of #365. Data integrity: keys, namespaces, and scope patterns that end in a
+  newline are refused (`fullmatch`); a write's TTL counts from when it holds the write lock; `memory delete --purge`
+  of an expired key reports the history it erased instead of exiting 2; a derived `m-` key whose digits look like a
+  phone number can be updated; metadata whose JSON type changes (`true` to `1`) is a new version instead of
+  `unchanged`; metadata numbers that look like personal data are refused. Erasure: purges and prunes checkpoint and
+  truncate the write-ahead log and report `wal_cleared` (`false`, with a CLI note, while another connection still
+  reads an older snapshot). Store handles with and without FTS5 now coordinate under the write lock: an erasure
+  without FTS5 clears the index copy, an FTS5 write first rebuilds a stale index inside its own transaction (no more
+  `database disk image is malformed`), and a search checks staleness and queries in one snapshot, so it never matches
+  an item's new text by its old terms or misses a fresh item.
+  Scopes and forks: a namespace segment holds at most one placeholder (`agents/{bot}-{run}` let two id pairs share a
+  namespace); every successful write, an `unchanged` one too, invalidates a fork's overlapping recorded reads; a
+  recorded search is reused only within the fork's result limit; and a read a guardrail withheld in the source is
+  read live with `withheld_in_source` instead of being dropped silently. Guardrails: `tool_result` checks cover hit
+  metadata and provenance and a write's stored text and metadata, so a secret there trips the guardrail instead of
+  reaching the event log, and a blocked failed call's `error` is withheld from its memory event. CLI: a store path
+  under a regular file and an export to a directory or unwritable path exit 2 with an error instead of a traceback,
+  and `run`, `resume`, and `fork` (also `--dry-run` and `resume` of a finished run) compare `--memory-db` with the
+  event log by path before opening it, so an aliased store is no longer written to or deleted as the log's `-wal`.
 - An output schema's `pattern` can no longer hide a catastrophic-backtracking shape from the check that refuses such patterns when the schema is loaded. The check scanned the pattern without reading comments, so for `(?#[)(a+)+]` it took the `[` inside the `(?#...)` comment for a character class and skipped `)(a+)+` up to the final `]`, while Python's `re` compiles a comment, the nested quantifier `(a+)+`, and a literal `]`: `run --output-schema` accepted the schema, and checking an answer of 28 `a`s against it took about 10 seconds, each further `a` roughly doubling that (`re` has no timeout), so one short answer could stall a run for hours. `#` comments and whitespace in verbose mode (`(?x)`, `(?x:...)`), a comment or global flags such as `(?i)` between a group and its quantifier, verbose mode switched on mid-pattern (Python 3.10 still accepts that), and the `{,n}` and `{,}` quantifiers got past the check the same way, and a comment could hide a backreference. The check now reads a pattern as `re` does (comments, verbose-mode whitespace, and global flags add nothing, and scoped flags such as `(?x:...)` and `(?-x:...)` switch verbose mode per group), so these patterns are refused with `the pattern repeats a group whose content varies in length ...` before anything runs, and a safe pattern whose comment mentions `(a+)+` is no longer refused. See `docs/guides/STRUCTURED_OUTPUT_GUIDE.md#safety`.
 - A run on the deprecated `gemini-4-argon` can be cost-limited again. The price table had no entry for it, so with
   `GEMINI_MODEL=gemini-4-argon` (or `MULTIBOT_FAKE_MODEL=gemini-4-argon`) and `--max-cost-usd` every run stopped after
