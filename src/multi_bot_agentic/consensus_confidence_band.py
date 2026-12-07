@@ -3,7 +3,7 @@
 Maps winning vote share into confidence bands for HITL review. Distinct from
 ``BotVoteConsensusAggregator`` (winner selection) and ``CriticBotVerdictGate``
 (accept/revise/reject). Fills a gap vs AutoGen / CrewAI / LangGraph confidence
-reporting. Works with GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro.
+reporting. Works with GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro.
 Never performs network I/O.
 """
 

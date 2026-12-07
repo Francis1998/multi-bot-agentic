@@ -3,7 +3,7 @@
 Caps the number of turns per ``session_id`` with advisory or hard gating.
 Distinct from ``BudgetedStepPlanner`` (token/step preflight) and
 ``RunDeadlineWatchdog`` (wall-clock) — this is a thin, stdlib-only
-conversation-turn counter for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+conversation-turn counter for GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro multi-bot chats. Fills a gap vs AutoGen/CrewAI/LangGraph, which
 often bound graph steps or tokens without an explicit per-session turn
 budget with advisory vs hard modes.

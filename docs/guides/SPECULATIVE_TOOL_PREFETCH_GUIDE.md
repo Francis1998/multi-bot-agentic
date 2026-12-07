@@ -5,7 +5,7 @@
 Rank likely next tools from recent history + optional hint — **never executes**
 tools. Suitable for warming adapters/caches before the next ODA step.
 
-Works with **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro** tool loops.
+Works with **GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro** tool loops.
 
 ## Gap vs LangGraph / CrewAI
 

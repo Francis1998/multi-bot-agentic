@@ -5,7 +5,7 @@ from an HTML snippet before the next LLM turn. Asking a language model to
 invent attribute values drifts across turns and hallucinates URLs. This tool
 walks markup with stdlib :class:`html.parser.HTMLParser` and returns matching
 attribute values as newline-separated text. It never executes code and never
-makes network requests. Safe for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+makes network requests. Safe for GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro.
 """
 

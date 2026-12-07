@@ -5,7 +5,7 @@ slashes, or fragment noise. Asking a model to canonicalize those forms is
 unreliable. This tool normalizes a URL via stdlib ``urllib.parse``: lowercases
 the scheme/host, drops default ``:80``/``:443`` ports, strips fragments, and
 optionally collapses a trailing slash on the path. It never executes code and
-never makes network requests. Safe for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+never makes network requests. Safe for GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro workers.
 """
 

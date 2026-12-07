@@ -5,7 +5,7 @@
 Per-tool failure isolation with classic **closed → open → half-open** states.
 Distinct from LangGraph retry policies and CrewAI crew-level failure handling.
 
-Works with **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro** tool loops.
+Works with **GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro** tool loops.
 
 ## Gap vs LangGraph / CrewAI
 
