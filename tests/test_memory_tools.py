@@ -226,14 +226,21 @@ def test_recorded_reads_survive_unchanged_writes(store: MemoryStore) -> None:
 # Review round 1 (PR #365): identities in placeholders, and recorded-read invalidation.
 
 
-@pytest.mark.parametrize("run_id", ["nightly 2026/12/06", "writer/a", "x" * 65, "4155550134"])
-def test_ids_that_are_not_safe_namespace_segments_are_refused(store: MemoryStore, run_id: str) -> None:
+@pytest.mark.parametrize(
+    "run_id", ["nightly-20261206-0001", "1733500000", "nightly 2026/12/06", "writer/a", "x" * 65, "x--abc"]
+)
+def test_unsafe_placeholder_ids_get_stable_distinct_namespaces(store: MemoryStore, run_id: str) -> None:
+    import re
+
     toolkit = MemoryToolkit(store, MemoryScope(namespace="runs/{run}", read=("runs/{run}",), write=("runs/{run}",)))
-    outcome = _call(toolkit, "memory_put", "scratch note", MemoryCallContext(run_id=run_id))
-    assert (outcome.result.ok, outcome.event["status"]) == (False, "invalid")
-    assert "cannot be used in a {run} namespace" in outcome.event["error"]
-    assert store.list_items() == []
-    assert _call(toolkit, "memory_put", "note", MemoryCallContext(run_id="writer-a")).event["status"] == "created"
+    first = _call(toolkit, "memory_put", "scratch note", MemoryCallContext(run_id=run_id))
+    assert first.event["status"] == "created"
+    assert re.fullmatch(r"runs/x--[a-p]{24}", first.event["namespace"])
+    again = _call(toolkit, "memory_search", "scratch", MemoryCallContext(run_id=run_id))
+    assert (again.event["namespace"], len(again.event["hits"])) == (first.event["namespace"], 1)
+    plain = _call(toolkit, "memory_put", "note", MemoryCallContext(run_id="writer-a"))
+    assert plain.event["namespace"] == "runs/writer-a"
+    assert plain.event["namespace"] != first.event["namespace"]
 
 
 def test_a_ttl_refresh_invalidates_recorded_reads(store: MemoryStore) -> None:
@@ -255,3 +262,31 @@ def test_a_delete_of_a_missing_key_invalidates_recorded_reads(store: MemoryStore
     assert toolkit.call("memory_delete", {"text": "gone"}, RUN, recorded=recorded).event["status"] == "missing"
     after = toolkit.call("memory_get", {"text": "gone"}, RUN, recorded=recorded)
     assert (after.event["source"], after.event["hits"]) == ("live", [])
+
+
+# Review round 2 (PR #365).
+
+
+def test_recorded_store_errors_are_replayed_in_forks(store: MemoryStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    toolkit = MemoryToolkit(store)
+
+    def locked(*args: object, **kwargs: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "search", locked)
+    failed = _call(toolkit, "memory_search", "anything")
+    monkeypatch.undo()
+    assert (failed.result.ok, failed.event["status"]) == (False, "error")
+    assert failed.event["request"] == {"namespace": "default", "query": "anything", "limit": 5}
+    event = EventRecord("source", 4, "t", EventType.MEMORY_READ.value, "acting", failed.event)
+    replayed = toolkit.call("memory_search", {"text": "anything"}, RUN, recorded=RecordedReads("source", [event]))
+    assert (replayed.result.ok, replayed.event["status"], replayed.event["source"]) == (False, "error", "recorded")
+    assert replayed.result.content == failed.result.content
+
+
+def test_direct_calls_keep_argument_types(store: MemoryStore) -> None:
+    outcome = MemoryToolkit(store).call("memory_put", {"text": 5}, RUN)
+    assert (outcome.result.ok, outcome.event["error"]) == (False, "argument text must be a non-empty string")
+    assert store.list_items() == []

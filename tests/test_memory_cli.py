@@ -361,3 +361,14 @@ def test_memory_commands_refuse_an_event_log(
     assert main(["memory", "list", "--memory-db", str(runs)]) == 2
     assert "is not a memory store" in capsys.readouterr().err
     assert runs.read_bytes() == before
+
+
+def test_export_refuses_the_wal_of_a_symlinked_store(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    real = tmp_path / "real.sqlite"
+    assert main(["memory", "put", "--memory-db", str(real), "--key", "k", "--text", "keep me"]) == 0
+    alias = tmp_path / "alias.sqlite"
+    alias.symlink_to(real)
+    capsys.readouterr()
+    code = main(["memory", "export", "--memory-db", str(alias), "--output", f"{real}-wal"])
+    assert code == 2
+    assert "is the memory store or one of its SQLite files" in capsys.readouterr().err

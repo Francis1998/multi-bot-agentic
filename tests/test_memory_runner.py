@@ -302,3 +302,25 @@ def test_trace_content_redacts_memory_namespaces_and_keys(event_log: SQLiteEvent
     )
     assert span.attributes["multi_bot_agentic.memory.key"] == "password:[REDACTED]"
     assert "hunter2" not in render_mermaid(events, include_content=True).split("ok (")[1].split(")")[0]
+
+
+def test_resume_records_a_changed_memory_configuration(event_log: SQLiteEventLog, tmp_path: Path) -> None:
+    first_store = MemoryStore(tmp_path / "first.sqlite")
+    second_store = MemoryStore(tmp_path / "second.sqlite")
+    try:
+        policy = SafetyPolicy(max_steps=6, require_approval=frozenset({"memory_search"}))
+        paused = _runner(event_log, first_store, "memory_search", policy=policy).run(QUESTION, run_id="moved")
+        assert paused.interrupt is not None
+        decide_interrupt(event_log, paused.interrupt.interrupt_id, ApprovalDecision.APPROVED, decided_by="alice")
+        resumer = _runner(event_log, second_store, "memory_search", policy=policy, scope=MemoryScope(namespace="b"))
+        resumer.resume("moved")
+        events = event_log.list_events("moved")
+        (read,) = _memory_events(events)
+        assert (read.payload["config"]["store"], read.payload["config"]["namespace"]) == (str(second_store.path), "b")
+        summary = memory_summary(events)
+        assert summary is not None
+        assert summary["config"]["store"] == str(first_store.path)
+        assert [config["store"] for config in summary["configs_used"]] == [str(second_store.path)]
+    finally:
+        first_store.close()
+        second_store.close()
