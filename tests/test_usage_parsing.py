@@ -285,6 +285,19 @@ def test_price_file_adds_and_replaces_entries(tmp_path: Path) -> None:
     assert table.get("gpt-6.2-sol") is not None
 
 
+def test_a_price_file_entry_keeps_the_built_in_lifecycle_note(tmp_path: Path) -> None:
+    """A negotiated price for the deprecated ``gemini-4-argon`` replaces the rate, not the deprecation."""
+
+    path = tmp_path / "prices.json"
+    path.write_text(json.dumps({"models": {"gemini-4-argon": {"input": 3, "output": 15, "source": "contract"}}}))
+    usage = Usage(input_tokens=1_000_000, output_tokens=0)
+    cost = price_call(usage, model="gemini-4-argon", provider_cost=None, table=PriceTable.load(path), on=DAY)
+
+    assert (cost.usd, cost.rate["source"]) == (3.0, "contract")
+    assert len(cost.notes) == 1
+    assert all(fact in cost.notes[0] for fact in ("deprecated", "2026-12-15", "gemini-4-carbon"))
+
+
 @pytest.mark.parametrize(
     ("document", "message"),
     [
