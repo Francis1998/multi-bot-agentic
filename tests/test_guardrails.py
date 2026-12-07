@@ -14,6 +14,7 @@ from multi_bot_agentic.guardrails import (
     GuardrailContext,
     GuardrailResult,
     GuardrailSet,
+    GuardrailUnavailableError,
     argument_text,
     custom_guardrail,
     find_pii,
@@ -193,7 +194,7 @@ def test_tool_args_url_hosts(url: str, passed: bool) -> None:
     assert payload["outcome"] == ("passed" if passed else "rejected")
 
 
-def test_json_schema_records_error_locations_only() -> None:
+def test_json_schema_records_error_counts_only() -> None:
     schema = {"type": "object", "properties": {"token": {"type": "integer"}}, "required": ["token", "id"]}
     guardrails = _set({"name": "shape", "type": "json_schema", "stages": ["tool_result", "output"], "schema": schema})
 
@@ -201,7 +202,7 @@ def test_json_schema_records_error_locations_only() -> None:
     not_json = _evaluate(guardrails, "tool_result", "plain text", tool="echo")
     from_value = _evaluate(guardrails, "output", "ignored", value={"token": 1, "id": 2})
 
-    assert invalid["reason"] == "does not match the JSON schema (2 errors, at $.id, $.token)"
+    assert invalid["reason"] == "does not match the JSON schema (2 errors)"
     assert SECRET not in json.dumps(invalid)
     assert not_json["reason"] == "is not a JSON document"
     assert from_value["outcome"] == "passed"
@@ -235,6 +236,10 @@ def _raises(context: GuardrailContext) -> GuardrailResult:
     raise RuntimeError("classifier unavailable")
 
 
+def _unavailable(context: GuardrailContext) -> GuardrailResult:
+    raise GuardrailUnavailableError("classifier timed out after 2s")
+
+
 def _returns_bool(context: GuardrailContext) -> Any:
     return True
 
@@ -250,7 +255,9 @@ def _returns_no_verdict(context: GuardrailContext) -> GuardrailResult:
 @pytest.mark.parametrize(
     ("check", "error"),
     [
-        (_raises, "RuntimeError: classifier unavailable"),
+        # Only the type of an ordinary exception is recorded; its message could quote the content.
+        (_raises, "RuntimeError"),
+        (_unavailable, "GuardrailUnavailableError: classifier timed out after 2s"),
         (_returns_bool, "returned bool, not a GuardrailResult"),
         (_returns_unserializable, "metadata that is not a JSON object"),
         (_returns_no_verdict, "not true or false"),
@@ -264,6 +271,7 @@ def test_a_guardrail_without_a_valid_verdict_fails_closed(check: Any, error: str
     assert payload["outcome"] == "tripped"
     assert payload["checks"][0]["action"] == "block"
     assert error in payload["checks"][0]["error"]
+    assert "classifier unavailable" not in json.dumps(payload)
 
 
 def test_evaluation_runs_every_guardrail_in_order_and_the_most_severe_failure_decides() -> None:

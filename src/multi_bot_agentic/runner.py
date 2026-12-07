@@ -26,7 +26,7 @@ from multi_bot_agentic.bots import BotSpec
 from multi_bot_agentic.checkpoint import CheckpointSnapshot, load_latest_checkpoint, save_checkpoint
 from multi_bot_agentic.decision import DeterministicDecisionEngine
 from multi_bot_agentic.event_log import EventRecord, RunLease, SQLiteEventLog
-from multi_bot_agentic.fork import ForkPlan, plan_fork
+from multi_bot_agentic.fork import ForkPlan, parse_lineage, plan_fork
 from multi_bot_agentic.guardrails import (
     GUARDRAILS_KEY,
     INPUT,
@@ -454,6 +454,13 @@ class AgentRunner:
             self._guardrails = continued_guardrails(events, self._initial_guardrails, run_id=run_id)
         except GuardrailConfigError as error:
             raise ResumeError(f"cannot resume run {run_id}: {error}") from error
+        unchecked = self._unchecked_goal(events, snapshot)
+        if unchecked is not None:
+            # The run (a fork that died before its starting state was written) never checked its goal.
+            goal, start = unchecked
+            tripped = self._check_input(run_id, RunStateMachine(), goal, step=start)
+            if tripped is not None:
+                return tripped
         if snapshot.active_bot_id is not None:
             bot = self.bots.get(snapshot.active_bot_id)
             if bot is None:
@@ -574,15 +581,14 @@ class AgentRunner:
             self.event_log.append(new_run_id, RunState.CREATED, EventType.ACTION_RESULT, dict(plan.handoff))
         self._usage, limits = fork_usage(plan, self.safety_policy.usage_limits, reset=reset_usage_limits)
         # The fork's own starting state: a fork that dies in its first step resumes with its overrides.
-        save_checkpoint(
-            self.event_log,
+        start = CheckpointSnapshot(
             run_id=new_run_id,
             goal=plan.goal,
             step=plan.at_step,
             state=RunState.CREATED,
             observations=plan.observations,
             active_bot_id=plan.bot,
-            require_approval=plan.require_approval,
+            require_approval=tuple(sorted(set(plan.require_approval))),
             usage_limits=limits,
         )
         self.active_bot_id = plan.bot
@@ -598,9 +604,15 @@ class AgentRunner:
         )
         self._guardrails = plan.guardrails
         state_machine = RunStateMachine()
-        tripped = self._check_input(new_run_id, state_machine, plan.goal, step=plan.at_step)
-        if tripped is not None:
-            return tripped
+        # The goal's check is written with the starting checkpoint, so the fork never resumes from its own
+        # starting state without it (a resume also checks a fork whose starting state was never written).
+        evaluation = self._evaluate(INPUT, new_run_id, plan.at_step, plan.goal)
+        checks = [] if evaluation is None else [(RunState.CREATED, EventType.GUARDRAIL_RESULT, evaluation.to_payload())]
+        if evaluation is not None and evaluation.outcome == TRIPPED:
+            return self._trip(new_run_id, state_machine, checks, evaluation, steps=plan.at_step)
+        self.event_log.append_guarded(
+            new_run_id, [*checks, (RunState.CREATED, EventType.CHECKPOINT, start.to_payload())]
+        )
         return self._run_loop(new_run_id, plan.goal, plan.observations, state_machine, start_step=plan.at_step)
 
     def _run_loop(
@@ -991,6 +1003,28 @@ class AgentRunner:
         )
         return self._run_loop(run_id, snapshot.goal, observations, state_machine, start_step=snapshot.step + 1)
 
+    def _unchecked_goal(self, events: Sequence[EventRecord], snapshot: CheckpointSnapshot) -> tuple[str, int] | None:
+        """Return the goal and step of a run's own input check when its guardrails require one it never recorded.
+
+        A fork's inherited checks are the parent's, so only checks after its inherited events count.
+        """
+
+        if not self._guardrails.applicable(INPUT):
+            return None
+        ordered = sorted(events, key=lambda event: event.seq)
+        lineage = parse_lineage(ordered[0])
+        own_after = ordered[0].seq + lineage.inherited_events if lineage is not None else 0
+        for event in ordered:
+            if (
+                event.seq > own_after
+                and event.event_type == EventType.GUARDRAIL_RESULT.value
+                and event.payload.get("stage") == INPUT
+            ):
+                return None
+        if lineage is not None:
+            return (lineage.goal or snapshot.goal), lineage.fork_step
+        return snapshot.goal, 0
+
     def _with_merged_policy(self, snapshot: CheckpointSnapshot) -> CheckpointSnapshot | None:
         """Return ``snapshot`` restated with this resume's approval policy and usage limits, or ``None``.
 
@@ -1320,7 +1354,9 @@ class AgentRunner:
             return result.to_observation()
         trip = GuardrailTrip.from_evaluation(evaluation)
         if trip is not None:
+            # Metadata can hold a second copy of the content (extracted values), so it is withheld too.
             payload["content"] = withheld_content(trip)
+            payload["metadata"] = {}
             payload["withheld"] = {
                 "guardrail": trip.guardrail,
                 "content_sha256": content_digest(result.content),
@@ -1644,7 +1680,8 @@ class AgentRunner:
             raise ValueError(f"the {evaluation.stage} guardrail evaluation did not trip")
         # Validate the transition before writing anything.
         previous, current = RunStateMachine(state_machine.state).transition_to(RunState.GUARDRAIL_TRIPPED)
-        end = {"reason": trip.message, "steps": steps, "guardrail": trip.to_dict()}
+        # The reason is exported in traces, so it names the guardrail but not its check's reason.
+        end = {"reason": trip.summary, "steps": steps, "guardrail": trip.to_dict()}
         self.event_log.append_guarded(
             run_id,
             [
@@ -1658,7 +1695,7 @@ class AgentRunner:
         return RunResult(
             run_id=run_id,
             state=state_machine.state,
-            answer=trip.message,
+            answer=trip.summary,
             steps=steps,
             usage=self._usage,
             guardrail=trip,

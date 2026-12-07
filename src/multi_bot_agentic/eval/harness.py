@@ -532,20 +532,24 @@ class EvaluationHarness:
             expected_answer=scenario.expected_answer,
             expected_answer_contains=scenario.expected_answer_contains,
         )
-        output, found = _actual_output(scenario, result.output, result.answer)
-        output_score = score_output(
-            has_schema=scenario.output_schema is not None,
-            output=output,
-            output_found=found,
-            expected=scenario.expected_output,
-        )
-        usage = UsageTotals.from_events(events)
-        checks = _budget_checks(scenario, usage)
         failures = guardrail_failures(events)
         expected = scenario.expected_guardrails
         guardrail_score = 1.0 if expected is None or failures == [item.to_dict() for item in expected] else 0.0
         tripwire_expected = expected is not None and any(item.outcome == "tripped" for item in expected)
         expected_state = "guardrail_tripped" if tripwire_expected else "succeeded"
+        output, found = _actual_output(scenario, result.output, result.answer)
+        if tripwire_expected and scenario.expected_output is None:
+            # A run a guardrail stopped accepts no output: its absence is what the scenario expects.
+            output_score = 1.0 if result.output is None else 0.0
+        else:
+            output_score = score_output(
+                has_schema=scenario.output_schema is not None,
+                output=output,
+                output_found=found,
+                expected=scenario.expected_output,
+            )
+        usage = UsageTotals.from_events(events)
+        checks = _budget_checks(scenario, usage)
         passed = tool_score >= 1.0 and answer_score >= 1.0 and output_score >= 1.0 and guardrail_score >= 1.0
         passed = passed and result.state.value == expected_state and all(check["passed"] for check in checks)
         details: dict[str, Any] = {

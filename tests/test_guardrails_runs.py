@@ -252,7 +252,9 @@ def test_an_output_tripwire_ends_the_run_without_an_answer(event_log: SQLiteEven
     assert result.state is RunState.GUARDRAIL_TRIPPED
     assert result.steps == 4
     assert _events(event_log, "r", "run_completed") == []
-    assert result.answer == "guardrail short tripped at the output stage: is 36 characters; the limit is 10"
+    assert result.answer == "guardrail short tripped at the output stage"
+    assert result.guardrail is not None
+    assert result.guardrail.reason == "is 36 characters; the limit is 10"
 
 
 def test_output_guardrails_check_a_schema_valid_answer_before_it_is_accepted(event_log: SQLiteEventLog) -> None:
@@ -280,7 +282,7 @@ def test_a_crashing_guardrail_fails_closed(event_log: SQLiteEventLog) -> None:
     assert result.state is RunState.GUARDRAIL_TRIPPED
     check = _events(event_log, "r", "guardrail_result")[0].payload["checks"][0]
     assert check["action"] == "block"
-    assert check["error"] == "ValueError: model endpoint down"
+    assert check["error"] == "ValueError"
 
 
 def _paused(event_log: SQLiteEventLog, guardrails: GuardrailSet) -> None:

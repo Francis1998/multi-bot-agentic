@@ -94,12 +94,23 @@ MAX_REASON_CHARS: Final[int] = 500
 # Largest JSON (characters) a check's metadata may record.
 MAX_METADATA_CHARS: Final[int] = 4_096
 MAX_CONFIG_FILE_BYTES: Final[int] = 1_048_576
+# Longest text (characters) deny_patterns search: Python's re has no timeout, so a longer text fails closed.
+MAX_PATTERN_TEXT_CHARS: Final[int] = 65_536
+_REPETITION = re.compile(r"\{(\d*)(,?)(\d*)\}")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _REF = re.compile(r"(?P<target>[^:]+):(?P<attr>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)")
 
 
 class GuardrailConfigError(ValueError):
     """A guardrail configuration (or a recorded one) is invalid. Nothing was run or written."""
+
+
+class GuardrailUnavailableError(Exception):
+    """Raise from a check to fail closed with a message that is recorded.
+
+    Other exceptions are recorded by type only, because their messages can quote the checked content;
+    the message of this one must not.
+    """
 
 
 @dataclass(frozen=True)
@@ -326,11 +337,17 @@ class GuardrailTrip:
     target: str | None = None
 
     @property
-    def message(self) -> str:
-        """Return a one-line explanation that does not quote the checked content."""
+    def summary(self) -> str:
+        """Return which guardrail tripped where, without its reason (recorded as the run's failure reason)."""
 
         where = f"{self.stage} stage" if self.target is None else f"{self.stage} stage ({self.target})"
-        return f"guardrail {self.guardrail} tripped at the {where}: {self.reason}"
+        return f"guardrail {self.guardrail} tripped at the {where}"
+
+    @property
+    def message(self) -> str:
+        """Return the summary with the check's reason (built-in reasons never quote the checked content)."""
+
+        return f"{self.summary}: {self.reason}"
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
@@ -544,12 +561,14 @@ def custom_guardrail(
     imported from an event log.
     """
 
+    module = getattr(check, "__module__", None) or type(check).__module__
+    qualname = getattr(check, "__qualname__", None) or type(check).__qualname__
     entry: dict[str, Any] = {
         "name": name,
         "type": "custom",
         "stages": list(stages),
         "action": action,
-        "check": f"{getattr(check, '__module__', '?')}:{getattr(check, '__qualname__', '?')}",
+        "check": f"{module}:{qualname}",
     }
     if tools:
         entry["tools"] = list(tools)
@@ -685,6 +704,11 @@ def _deny_patterns(entry: Mapping[str, Any], where: str, base_dir: Path | None) 
         if not isinstance(pattern, str) or not pattern:
             raise GuardrailConfigError(f"{where}: pattern {number} must be a non-empty string")
         problem = pattern_problem(pattern)
+        if problem is None and _variable_repetitions(pattern) > 1:
+            problem = (
+                "uses more than one unbounded repetition (*, +, {n,}, or a count range wider than one), "
+                "which can backtrack polynomially on long text; keep one, or split the pattern"
+            )
         if problem is not None:
             raise GuardrailConfigError(f"{where}: pattern {number} {problem}")
         try:
@@ -697,6 +721,11 @@ def _deny_patterns(entry: Mapping[str, Any], where: str, base_dir: Path | None) 
         recorded.append({"pattern": pattern, "label": label} if label is not None else pattern)
 
     def check(context: GuardrailContext) -> GuardrailResult:
+        size = len(context.text)
+        if size > MAX_PATTERN_TEXT_CHARS:
+            raise GuardrailUnavailableError(
+                f"the text is {size} characters; deny_patterns search at most {MAX_PATTERN_TEXT_CHARS}"
+            )
         for number, (label, regex) in enumerate(compiled, 1):
             if regex.search(context.text):
                 return GuardrailResult.fail(f"matched denied pattern {label}", pattern=number)
@@ -706,6 +735,56 @@ def _deny_patterns(entry: Mapping[str, Any], where: str, base_dir: Path | None) 
     if ignore_case:
         settings["ignore_case"] = True
     return settings, check
+
+
+def _variable_repetitions(pattern: str) -> int:
+    """Count the repetitions in ``pattern`` that can match a variable, long run (``*``, ``+``, ``{n,}``, ``{n,m}``).
+
+    With at most one such repetition (and no repeated variable-length group, which ``pattern_problem``
+    refuses), a search backtracks at most quadratically in the text length. ``?`` and ranges such as
+    ``{3,4}`` vary by one character and are not counted.
+    """
+
+    count, index, length = 0, 0, len(pattern)
+    while index < length:
+        char = pattern[index]
+        quantified = False
+        if char == "\\":
+            index += 2
+            continue
+        if char == "[":
+            index = _character_class_end(pattern, index)
+            continue
+        if pattern.startswith("(?", index):
+            index += 2
+            continue
+        if char in "*+":
+            count, index, quantified = count + 1, index + 1, True
+        elif char == "?":
+            index, quantified = index + 1, True
+        elif char == "{" and (match := _REPETITION.match(pattern, index)) is not None and match.group(0) != "{}":
+            low, comma, high = match.group(1), match.group(2), match.group(3)
+            if comma and (not high or int(high) - int(low or 0) > 1):
+                count += 1
+            index, quantified = match.end(), True
+        else:
+            index += 1
+        if quantified and index < length and pattern[index] in "?+":
+            index += 1
+    return count
+
+
+def _character_class_end(pattern: str, index: int) -> int:
+    """Return the index just after the character class that starts at ``index``."""
+
+    position = index + 1
+    if position < len(pattern) and pattern[position] == "^":
+        position += 1
+    if position < len(pattern) and pattern[position] == "]":
+        position += 1
+    while position < len(pattern) and pattern[position] != "]":
+        position += 2 if pattern[position] == "\\" else 1
+    return position + 1
 
 
 def _max_chars(entry: Mapping[str, Any], where: str, base_dir: Path | None) -> tuple[dict[str, Any], Check]:
@@ -754,7 +833,11 @@ def _secrets(entry: Mapping[str, Any], where: str, base_dir: Path | None) -> tup
 
 
 def _tool_args(entry: Mapping[str, Any], where: str, base_dir: Path | None) -> tuple[dict[str, Any], Check]:
-    """``tool_args``: every checked argument must be a path under an allowed prefix, or a URL on an allowed host."""
+    """``tool_args``: every checked argument must be a path under an allowed prefix, or a URL on an allowed host.
+
+    Values are checked exactly as the tool receives them: nothing is trimmed or rewritten, and a value
+    that a tool could read differently (a backslash, a control character) is refused.
+    """
 
     has_paths, has_hosts = "path_prefixes" in entry, "url_hosts" in entry
     if has_paths == has_hosts:
@@ -766,21 +849,31 @@ def _tool_args(entry: Mapping[str, Any], where: str, base_dir: Path | None) -> t
     if has_paths:
         if "url_schemes" in entry:
             raise GuardrailConfigError(f"{where}: url_schemes needs url_hosts")
-        prefixes = tuple(
+        prefixes = _unique(
             _normalize_prefix(item, where)
             for item in _string_list(entry["path_prefixes"], f"{where}: path_prefixes", allow_empty=False)
         )
         settings["path_prefixes"] = list(prefixes)
+        root = entry.get("path_root")
+        if root is not None:
+            if not isinstance(root, str) or not root.strip():
+                raise GuardrailConfigError(f"{where}: path_root must be a directory path")
+            settings["path_root"] = root
         allowed = ", ".join(prefixes)
 
         def problem(value: str) -> str | None:
-            return _path_problem(value, prefixes, allowed)
+            found = _path_problem(value, prefixes, allowed)
+            if found is None and root is not None:
+                found = _resolved_path_problem(value, prefixes, Path(root), allowed)
+            return found
 
     else:
-        hosts = tuple(
+        if "path_root" in entry:
+            raise GuardrailConfigError(f"{where}: path_root needs path_prefixes")
+        hosts = _unique(
             item.strip().lower() for item in _string_list(entry["url_hosts"], f"{where}: url_hosts", allow_empty=False)
         )
-        schemes = tuple(
+        schemes = _unique(
             item.strip().lower()
             for item in _string_list(entry.get("url_schemes", ["https"]), f"{where}: url_schemes", allow_empty=False)
         )
@@ -806,11 +899,23 @@ def _tool_args(entry: Mapping[str, Any], where: str, base_dir: Path | None) -> t
     return settings, check
 
 
+def _unique(items: Iterable[str]) -> tuple[str, ...]:
+    """Return ``items`` without repeats, in order (normalized entries such as ``docs`` and ``docs/`` coincide)."""
+
+    return tuple(dict.fromkeys(items))
+
+
+def _unreadable(value: str) -> bool:
+    """Return whether a path or URL holds characters tools read differently (backslashes, control characters)."""
+
+    return "\\" in value or any(ord(char) < 32 or ord(char) == 127 for char in value)
+
+
 def _normalize_prefix(prefix: str, where: str) -> str:
     """Normalize one allowed path prefix (``docs/`` -> ``docs``; ``/srv/data/`` -> ``/srv/data``)."""
 
-    candidate = prefix.strip().replace("\\", "/")
-    if candidate.startswith("~") or re.match(r"[A-Za-z]:", candidate):
+    candidate = prefix.strip()
+    if _unreadable(candidate) or candidate.startswith("~") or re.match(r"[A-Za-z]:", candidate):
         raise GuardrailConfigError(f"{where}: path prefix {prefix!r} must be a relative or POSIX absolute path")
     normalized = posixpath.normpath(candidate)
     if normalized == ".." or normalized.startswith("../"):
@@ -819,15 +924,15 @@ def _normalize_prefix(prefix: str, where: str) -> str:
 
 
 def _path_problem(value: str, prefixes: tuple[str, ...], allowed: str) -> str | None:
-    """Return why a path argument is refused, or ``None`` when it is under an allowed prefix."""
+    """Return why a path argument is refused, or ``None`` when it is lexically under an allowed prefix."""
 
-    raw = value.strip()
-    if not raw or "\x00" in raw:
+    if not value.strip():
         return "is not a usable path"
-    candidate = raw.replace("\\", "/")
-    if candidate.startswith("~") or re.match(r"[A-Za-z]:", candidate):
+    if _unreadable(value):
+        return "contains a backslash or a control character"
+    if value.startswith("~") or re.match(r"[A-Za-z]:", value):
         return f"is outside the allowed path prefixes ({allowed})"
-    normalized = posixpath.normpath(candidate)
+    normalized = posixpath.normpath(value)
     absolute = normalized.startswith("/")
     if not absolute and (normalized == ".." or normalized.startswith("../")):
         return f"leaves the working directory (allowed path prefixes: {allowed})"
@@ -839,11 +944,28 @@ def _path_problem(value: str, prefixes: tuple[str, ...], allowed: str) -> str | 
     return f"is outside the allowed path prefixes ({allowed})"
 
 
+def _resolved_path_problem(value: str, prefixes: tuple[str, ...], root: Path, allowed: str) -> str | None:
+    """Return why a path is refused once symlinks are followed under ``root``, or ``None`` when it stays inside."""
+
+    try:
+        base = root.resolve()
+        target = (base / value).resolve()
+        targets = [(base / prefix).resolve() for prefix in prefixes]
+    except (OSError, RuntimeError, ValueError):
+        return "cannot be resolved"
+    if any(target == prefix or prefix in target.parents for prefix in targets):
+        return None
+    return f"is outside the allowed path prefixes ({allowed}) once symlinks are followed"
+
+
 def _url_problem(value: str, hosts: tuple[str, ...], schemes: tuple[str, ...]) -> str | None:
     """Return why a URL argument is refused, or ``None`` when its scheme and host are allowed."""
 
+    # WHATWG URL parsers read "\\" as "/" and drop some whitespace, so such URLs can reach another host.
+    if _unreadable(value) or any(char.isspace() for char in value):
+        return "contains a backslash, whitespace, or a control character"
     try:
-        parts = urlsplit(value.strip())
+        parts = urlsplit(value)
         host = parts.hostname
     except ValueError:
         return "is not a valid URL"
@@ -859,9 +981,11 @@ def _url_problem(value: str, hosts: tuple[str, ...], schemes: tuple[str, ...]) -
 def _argument_values(arguments: Mapping[str, Any], names: tuple[str, ...]) -> list[tuple[str, Any]]:
     """Return the ``(name, value)`` pairs a ``tool_args`` check reads.
 
-    With ``names``, every listed argument that is present (at the top level, or inside a ``text``
-    argument holding a JSON object, the way MCP tools receive structured arguments). Without
-    ``names``, every string argument, the ones inside such a JSON object included.
+    A ``text`` argument that holds a JSON object is decoded, the way MCP tools receive structured
+    arguments. With ``names``, every listed argument that is present, and every value nested in it
+    (arrays and objects are walked); when none is present and ``text`` is plain text, the text itself,
+    which the MCP bridge passes as the tool's single property. Without ``names``, every string in the
+    arguments, at any depth.
     """
 
     nested: Mapping[str, Any] = {}
@@ -873,15 +997,33 @@ def _argument_values(arguments: Mapping[str, Any], names: tuple[str, ...]) -> li
             decoded = None
         if isinstance(decoded, dict):
             nested = decoded
-    if names:
-        values = [(name, arguments[name]) for name in names if name in arguments]
-        values += [(name, nested[name]) for name in names if name not in arguments and name in nested]
-        return values
-    pairs = [(str(key), value) for key, value in sorted(arguments.items(), key=lambda item: str(item[0]))]
+    source: Mapping[str, Any] = arguments
     if nested:
-        pairs = [pair for pair in pairs if pair[0] != "text"]
-        pairs += [(str(key), value) for key, value in sorted(nested.items(), key=lambda item: str(item[0]))]
-    return [(key, value) for key, value in pairs if isinstance(value, str)]
+        source = {**{key: value for key, value in arguments.items() if key != "text"}, **nested}
+    if names:
+        values = [pair for name in names if name in source for pair in _leaves(name, source[name])]
+        if not values and isinstance(text, str) and not nested:
+            values = [(f"text (as {'/'.join(names)})", text)]
+        return values
+    return [(key, value) for key, value in _leaves("", source) if isinstance(value, str)]
+
+
+def _leaves(label: str, value: Any) -> list[tuple[str, Any]]:
+    """Return every scalar inside ``value`` with a path label such as ``paths[0]`` or ``options.dir``."""
+
+    leaves: list[tuple[str, Any]] = []
+    stack: list[tuple[str, Any]] = [(label, value)]
+    while stack:
+        path, item = stack.pop()
+        if isinstance(item, Mapping):
+            for key in sorted(item, key=str, reverse=True):
+                stack.append((f"{path}.{key}" if path else str(key), item[key]))
+        elif isinstance(item, (list, tuple)):
+            for index in range(len(item) - 1, -1, -1):
+                stack.append((f"{path}[{index}]", item[index]))
+        else:
+            leaves.append((path, item))
+    return leaves
 
 
 def _json_schema(entry: Mapping[str, Any], where: str, base_dir: Path | None) -> tuple[dict[str, Any], Check]:
@@ -918,10 +1060,10 @@ def _json_schema(entry: Mapping[str, Any], where: str, base_dir: Path | None) ->
                 return GuardrailResult.fail("is not a JSON document")
         errors = schema.validate(value)
         if errors:
-            # Only the locations are recorded: error messages can describe the checked values.
-            paths = [error.split(":", 1)[0] for error in errors[:5]]
-            reason = f"does not match the JSON schema ({_plural(len(errors), 'error')}, at {', '.join(paths)})"
-            return GuardrailResult.fail(reason, errors=len(errors), paths=paths)
+            # Only the count is recorded: messages and locations can quote the document (keys included).
+            return GuardrailResult.fail(
+                f"does not match the JSON schema ({_plural(len(errors), 'error')})", errors=len(errors)
+            )
         return GuardrailResult.ok()
 
     return {"schema": schema.value, "schema_sha256": schema.sha256}, check
@@ -936,7 +1078,9 @@ def _custom(
     """``custom``: call ``check`` (``module:function`` or ``file.py:function``) with the context."""
 
     ref = entry.get("check")
-    if not isinstance(ref, str) or not _REF.fullmatch(ref.strip()):
+    # A function given in Python is recorded by a descriptive reference only, and never imported.
+    valid = isinstance(ref, str) and (bool(ref.strip()) if function is not None else bool(_REF.fullmatch(ref.strip())))
+    if not valid or not isinstance(ref, str):
         message = f"{where}: check must be 'module:function' or 'path/to/file.py:function', got {ref!r}"
         raise GuardrailConfigError(message)
     options = entry.get("options", {})
@@ -1029,7 +1173,7 @@ _TYPE_FIELDS: Final[Mapping[str, tuple[tuple[str, ...], list[str] | None]]] = {
     "max_chars": (("max_chars",), None),
     "pii": (("kinds",), None),
     "secrets": (("kinds",), None),
-    "tool_args": (("arguments", "path_prefixes", "url_hosts", "url_schemes"), [TOOL_CALL]),
+    "tool_args": (("arguments", "path_prefixes", "path_root", "url_hosts", "url_schemes"), [TOOL_CALL]),
 }
 # Types that check some stages only.
 _TYPE_STAGES: Final[Mapping[str, frozenset[str]]] = {
@@ -1212,22 +1356,32 @@ def run_check(guardrail: Guardrail, context: GuardrailContext) -> GuardrailCheck
     name = guardrail.name
     try:
         result = guardrail.check(context)
+    except GuardrailUnavailableError as error:
+        return _failed_closed(name, f"{type(error).__name__}: {error}", "could not check the content")
     except Exception as error:  # a guardrail that crashes must not let content through
-        return _failed_closed(name, f"{type(error).__name__}: {error}", "raised an exception")
+        # Only the type is recorded: an exception message can quote the checked content.
+        return _failed_closed(name, type(error).__name__, "raised an exception")
     if not isinstance(result, GuardrailResult):
         return _failed_closed(name, f"returned {type(result).__name__}, not a GuardrailResult", "returned no verdict")
-    metadata = result.metadata
-    if not isinstance(metadata, Mapping) or not is_json_compatible(dict(metadata)):
+    if result.passed is not True and result.passed is not False:
+        return _failed_closed(name, "returned passed that is not true or false", "returned no verdict")
+    try:
+        metadata = dict(result.metadata)
+        valid = is_json_compatible(metadata)
+        size = len(canonical_json(metadata)) if valid else 0
+        reason = _clip(" ".join(str(result.reason or "failed").split()), MAX_REASON_CHARS)
+    except Exception:  # cyclic or non-finite metadata, or a reason that cannot be read
+        return _failed_closed(
+            name, "returned metadata or a reason that cannot be recorded", "returned invalid metadata"
+        )
+    if not valid:
         return _failed_closed(name, "returned metadata that is not a JSON object", "returned invalid metadata")
-    if len(canonical_json(dict(metadata))) > MAX_METADATA_CHARS:
+    if size > MAX_METADATA_CHARS:
         problem = f"returned metadata larger than {MAX_METADATA_CHARS} characters"
         return _failed_closed(name, problem, "returned too much metadata")
-    if result.passed is True:
+    if result.passed:
         return GuardrailCheck(guardrail=name, passed=True, action=guardrail.action)
-    if result.passed is not False:
-        return _failed_closed(name, f"returned passed={result.passed!r}, not true or false", "returned no verdict")
-    reason = _clip(" ".join(str(result.reason or "failed").split()), MAX_REASON_CHARS)
-    return GuardrailCheck(guardrail=name, passed=False, action=guardrail.action, reason=reason, metadata=dict(metadata))
+    return GuardrailCheck(guardrail=name, passed=False, action=guardrail.action, reason=reason, metadata=metadata)
 
 
 def _failed_closed(name: str, error: str, what: str) -> GuardrailCheck:
