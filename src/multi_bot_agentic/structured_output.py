@@ -217,6 +217,8 @@ def _pointer(path: str, token: str) -> str:
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _BRACE_QUANTIFIER = re.compile(r"\{(\d+)(,(\d*))?\}")
+# An inline-flag construct: ``(?m)``, a scoped group such as ``(?i-m:``, or a plain ``(?:``.
+_INLINE_FLAGS = re.compile(r"\(\?([aiLmsux]*)(?:-([imsx]*))?([:)])")
 _LOCAL_REF = re.compile(r"#(?:/(?:[^~/]|~[01])*)*")
 # Longest error message kept (paths and previews come from model output).
 _MAX_ERROR_CHARS: Final[int] = 300
@@ -317,6 +319,52 @@ def _class_end(pattern: str, index: int) -> int:
         else:
             position += 1
     return len(pattern)
+
+
+def _end_of_input_anchors(pattern: str, *, multiline: bool = False) -> str:
+    """Return ``pattern`` with each ``$`` anchor rewritten to ``\\Z``, the end of the string.
+
+    JSON Schema patterns follow ECMA-262, where ``$`` matches only at the end of the input.
+    Python's ``$`` also matches just before a final newline, so ``^[A-Z]{3}$`` would accept
+    ``"USD\\n"``. An escaped ``\\$`` and a ``$`` in a character class stay literal, and a ``$``
+    where multi-line mode is on (``(?m)``, ``(?m:...)``) keeps its end-of-line meaning.
+
+    Args:
+        pattern: A regular expression that compiles.
+        multiline: Whether multi-line mode is on for the whole pattern (a global ``(?m)``).
+
+    Returns:
+        The pattern to compile for validation.
+    """
+
+    parts: list[str] = []
+    # One flag per open group: is multi-line mode on inside it?
+    scopes = [multiline]
+    index, length = 0, len(pattern)
+    while index < length:
+        char = pattern[index]
+        end = index + 1
+        if char == "\\":
+            end = index + 2
+        elif char == "[":
+            end = _class_end(pattern, index)
+        elif char == "(":
+            flags = _INLINE_FLAGS.match(pattern, index)
+            if flags is None:
+                scopes.append(scopes[-1])
+            else:
+                end = flags.end()
+                if flags.group(3) == ":":
+                    scopes.append((scopes[-1] or "m" in flags.group(1)) and "m" not in (flags.group(2) or ""))
+        elif char == ")" and len(scopes) > 1:
+            scopes.pop()
+        elif char == "$" and not scopes[-1]:
+            parts.append(r"\Z")
+            index = end
+            continue
+        parts.append(pattern[index:end])
+        index = end
+    return "".join(parts)
 
 
 class _SchemaChecker:
@@ -429,7 +477,11 @@ class _SchemaChecker:
             raise SchemaError(f"schema {at}: {problem}, got {preview(value)}")
 
     def _pattern(self, value: Any) -> str | None:
-        """Compile a ``pattern`` once, or return why it is refused."""
+        """Compile a ``pattern`` once, or return why it is refused.
+
+        The compiled pattern is the one validation searches with: its ``$`` anchors match only at
+        the end of the string (:func:`_end_of_input_anchors`), as in ECMA-262.
+        """
 
         if not isinstance(value, str):
             return "expected a regular expression string"
@@ -437,7 +489,8 @@ class _SchemaChecker:
         if problem is not None:
             return f"the pattern {problem}"
         try:
-            self.patterns[value] = re.compile(value)
+            multiline = bool(re.compile(value).flags & re.MULTILINE)
+            self.patterns[value] = re.compile(_end_of_input_anchors(value, multiline=multiline))
         except re.error as error:
             return f"invalid regular expression ({error})"
         return None
