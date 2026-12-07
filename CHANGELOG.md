@@ -83,6 +83,19 @@
 
 ### Changed
 
+- Refreshed the model stack to the lineup verified on 2026-12-06. Google deprecated Gemini 4 Argon
+  (`gemini-4-argon`) on 2026-12-01: from 2026-12-15 it can't be selected in Google AI Studio and every API request
+  to it is served by Gemini 4 Carbon at Carbon rates (the same $4 / $20 Standard price). The README,
+  `docs/CONFIGURATION.md`, `.env.example`, and use-case docs no longer list Argon as a current model. The new
+  `docs/CONFIGURATION.md#model-lifecycle` table records it with Google's replacements (Carbon, or Gemini 4 Neon for
+  faster turns) and the other lifecycle changes since 2026-11-26: `gemini-2.5-pro` and `gemini-2.5-flash` are routed
+  to `gemini-3.8-flash` and `gemini-3.5-flash-lite` (2026-12-01), Claude Sonnet 4.5 retired on 2026-11-30, Claude
+  Opus 4.5 retires on 2027-01-22, and Kimi K2.6 and K2.7 Code retire at the end of December 2026. No default
+  changed: none pointed at Argon, `gemini-3.8-flash` stays the Gemini default, and `GEMINI_MODEL=gemini-4-argon`
+  keeps working. The "GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro" phrase of guides, catalogs,
+  and module docstrings (583 occurrences in 463 files) now names the current flagships, "GPT-6.2 Astra / Claude Opus
+  5.5 / Gemini 4 Carbon / Kimi K3.1 Pro", and `tests/test_docs_model_stack_current.py` flags Gemini 4 Argon, GPT-6
+  Astra, the routed Gemini 2.5 ids, and the Claude 4.5 ids in model lists.
 - Refreshed the model stack to the lineup verified against the providers' model pages on 2026-11-19. GPT-6.2 Sol
   (`gpt-6.2-sol`, released 2026-11-17) is the new `OPENAI_MODEL` default, replacing `gpt-6.1-sol` at the same
   price, and GPT-6.2 Astra (`gpt-6.2-astra`) is listed as OpenAI's flagship. The superseded `gpt-6.1-sol` and
@@ -132,6 +145,18 @@
 
 ### Fixed
 
+- A run on the deprecated `gemini-4-argon` can be cost-limited again. The price table had no entry for it, so with
+  `GEMINI_MODEL=gemini-4-argon` (or `MULTIBOT_FAKE_MODEL=gemini-4-argon`) and `--max-cost-usd` every run stopped after
+  its first model call with `max_cost_usd=1 cannot be enforced: 1 model call(s) reported no cost (unpriced model)`
+  (exit code 5). Argon is now priced from 2026-12-01 at the $4 / $0.20 cached / $20 Standard rates it shares with
+  Gemini 4 Carbon, which Google keeps billing after it routes Argon to Carbon on 2026-12-15; earlier calls stay
+  unpriced because Argon's introductory price is not in the table. A price entry can now carry a lifecycle note, and
+  every priced Argon call records `gemini-4-argon is deprecated (2026-12-01): from 2026-12-15 Google serves it with
+  gemini-4-carbon at the same rates` in `cost.notes`.
+- Cache hits on Gemini 4 Carbon (from 2026-12-01), Gemini 4 Hydrogen, and Kimi K3.1 Pro are priced at their published
+  cached-input rates ($0.20, $0.075, and $0.20 per 1M tokens, verified 2026-12-06) instead of at the full input rate
+  as an upper bound. Gemini 4 implicit cache hits are more frequent since durable (SSD) caching for up to 12 hours
+  launched on 2026-12-04. Gemini prices now cite the Gemini API pricing page, and `PRICES_VERIFIED` is 2026-12-06.
 - An output schema's `pattern` anchored with `^...$` no longer accepts a string with a trailing newline. Validation searched with Python's `re`, whose `$` also matches just before a final newline, so `{"currency": "USD\n"}` validated against `"pattern": "^[A-Z]{3}$"`: the run ended `succeeded` on its first answer, recorded that value as its `final_output`, and wrote it to `--output-file`, although the structured-output guide promises that `^...$` is a full match and JSON Schema patterns follow ECMA-262, where `$` matches only at the end of the input. Patterns are now compiled with each `$` anchor rewritten to `\Z` (the end of the string), so such an answer fails with `$.currency: does not match pattern "^[A-Z]{3}$"` and gets a correction round. A `$` in a character class or a comment, an escaped `\$`, and a `$` under the multi-line flag (`(?m)`, `(?m:...)`) keep their meaning, and errors still quote the pattern as written. `resume` re-checks a recorded output against its schema, so a finished run whose recorded output relied on the old behaviour now reports that it no longer validates. See `docs/guides/STRUCTURED_OUTPUT_GUIDE.md#limitations-and-roadmap`.
 - `run --run-id <id>` no longer appends a second run to a run the event log already holds. Running the README quickstart twice against the same `--event-log` exited 0 and added the second run's events to `demo`, so `demo` held two `run_created` events: `history` showed the first run's goal next to the second run's steps, `report` counted both runs' decisions and tool calls, and `fork --at-step 1` branched from the second run's state while inheriting the first run's `run_completed` event. Like `fork --new-run-id`, `run` now refuses an id the log already holds with one line, `error: run <id> already exists in event log <path>; choose a new --run-id (resume continues an interrupted run)`, and exit code 2, before it starts MCP servers or builds the provider, and writes nothing. `AgentRunner.run` raises the new `RunExistsError` (a `ValueError`) for library callers. A run without `--run-id` still gets a fresh UUID. See `docs/QUICKSTART.md`.
 - A `--run-id` that the event log doesn't hold is now a clean error in every command that takes one. `resume --run-id <unknown>` crashed with a Python traceback (`ValueError: no checkpoint found for run_id=...`, exit code 1), and it did so after starting MCP servers and building the provider. `replay --run-id <unknown>` printed nothing and `report --run-id <unknown>` printed `{"runs": []}`, both with exit code 0, as if the run existed but was empty. `resume`, `replay`, `report`, `history`, `trace`, and `fork` now print one line, `error: run <id> not found in event log <path> (recent runs: ...)`, that names up to five of the log's most recently active runs, exit with code 2, and write nothing. `resume` checks the run before it starts MCP servers or builds the provider. `resume` also no longer crashes on a run it cannot continue: a run killed before its first checkpoint, or a checkpoint that records a bot the CLI can't register (an interrupted `fork --bot`), is one `error: cannot resume run <id>: ...` line with exit code 2. `AgentRunner.resume` raises the new `RunNotFoundError` for an unknown run and `ResumeError` for the other refusals. Both subclass `ValueError`, which it raised before. A `replay --event-type` filter that matches no events still exits 0. See `docs/guides/CHECKPOINT_RESUME_GUIDE.md#which-runs-resume` and `docs/QUICKSTART.md`.
