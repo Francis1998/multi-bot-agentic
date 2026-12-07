@@ -406,8 +406,10 @@ def _delete(store: MemoryStore, args: argparse.Namespace) -> int:
             "deleted": result.deleted,
             "version": result.version,
             "purged_history": result.purged,
+            "wal_cleared": result.wal_cleared,
         }
     )
+    _note_wal(result.wal_cleared)
     if not result.deleted and not result.purged:
         print(f"error: no memory {namespace}#{args.key} to delete", file=sys.stderr)
         return 2
@@ -445,7 +447,15 @@ def _import(store: MemoryStore, args: argparse.Namespace) -> int:
 def _prune(store: MemoryStore, args: argparse.Namespace) -> int:
     result = store.prune(dry_run=args.dry_run)
     pruned = [f"{item.namespace}#{item.key}" for item in result.items]
-    _print_json({"dry_run": args.dry_run, "pruned": pruned, "history_entries": result.history_entries})
+    _print_json(
+        {
+            "dry_run": args.dry_run,
+            "pruned": pruned,
+            "history_entries": result.history_entries,
+            "wal_cleared": result.wal_cleared,
+        }
+    )
+    _note_wal(result.wal_cleared)
     return 0
 
 
@@ -459,6 +469,17 @@ _HANDLERS = {
     "import": _import,
     "prune": _prune,
 }
+
+
+def _note_wal(cleared: bool | None) -> None:
+    """Warn when another connection kept erased text alive in the store's write-ahead log."""
+
+    if cleared is False:
+        print(
+            "note: another process is reading the memory store, so erased text may remain in its -wal file "
+            "until that process closes it; run 'memory prune' again afterwards",
+            file=sys.stderr,
+        )
 
 
 def _read_jsonl(handle: TextIO, name: str) -> list[Any]:

@@ -318,6 +318,9 @@ class DeleteResult:
         deleted: Whether a live item was removed.
         version: Version the delete recorded (``None`` when nothing was deleted).
         purged: Number of history entries erased (``purge=True``).
+        wal_cleared: For a purge, whether the write-ahead log was checkpointed and truncated, so the erased
+            text has no copy left in the store's ``-wal`` file; ``False`` while another connection's open read
+            transaction still needs older frames (purge or prune again once it is closed).
     """
 
     namespace: str
@@ -325,6 +328,7 @@ class DeleteResult:
     deleted: bool
     version: int | None
     purged: int = 0
+    wal_cleared: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -334,10 +338,13 @@ class PruneResult:
     Attributes:
         items: Expired items erased (or, in a dry run, that would be), ordered by namespace and key.
         history_entries: History entries erased with them or because their own expiry passed.
+        wal_cleared: Whether the write-ahead log was checkpointed and truncated after the erasure (``None`` for a
+            dry run); see :attr:`DeleteResult.wal_cleared`.
     """
 
     items: list[MemoryItem]
     history_entries: int
+    wal_cleared: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -764,7 +771,15 @@ class MemoryStore:
             purged = erased + self._erase_history(namespace, key) if purge else 0
             if purge:
                 self._compact_index()
-        return DeleteResult(namespace=namespace, key=key, deleted=row is not None, version=version, purged=purged)
+        wal_cleared = self._truncate_wal() if purge else None
+        return DeleteResult(
+            namespace=namespace,
+            key=key,
+            deleted=row is not None,
+            version=version,
+            purged=purged,
+            wal_cleared=wal_cleared,
+        )
 
     def prune(self, *, dry_run: bool = False) -> PruneResult:
         """Erase expired items with their history, and every expired version left in a history (retention).
@@ -803,9 +818,9 @@ class MemoryStore:
             raise
         if dry_run:
             self._connection.rollback()
-        else:
-            self._connection.commit()
-        return PruneResult(items=items, history_entries=erased)
+            return PruneResult(items=items, history_entries=erased)
+        self._connection.commit()
+        return PruneResult(items=items, history_entries=erased, wal_cleared=self._truncate_wal())
 
     def export_items(self, namespace_prefix: str = "") -> list[dict[str, Any]]:
         """Return the live items under ``namespace_prefix`` as dictionaries (for ``memory export`` JSONL)."""
@@ -1035,7 +1050,6 @@ class MemoryStore:
     def _search_fts(self, prefix: str, words: Sequence[str], count: int, include_expired: bool) -> list[MemoryHit]:
         """Rank matches with FTS5 BM25 (any query word matches)."""
 
-        self._refresh_index()
         match = " OR ".join('"' + word.replace('"', '""') + '"' for word in words)
         columns = ", ".join(f"i.{name.strip()}" for name in _ITEM_COLUMNS.split(","))
         sql = (
@@ -1049,7 +1063,7 @@ class MemoryStore:
             params.append(_iso(self.now()))
         sql += " ORDER BY relevance, i.updated_at DESC, i.namespace, i.key LIMIT ?"
         params.append(count)
-        rows = self._connection.execute(sql, params).fetchall()
+        rows = self._read_index_consistently(sql, params)
         # bm25() is lower for better matches; report it negated (4 significant digits) so higher is better.
         return [
             MemoryHit(item=_item(row[:9]), score=float(f"{-float(row[9]):.4g}") + 0.0, rank=index)
@@ -1095,6 +1109,8 @@ class MemoryStore:
         """Remove one item from the FTS5 index (without FTS5: its stored copy, and mark the index stale)."""
 
         if self._fts_module:
+            # Another handle may have emptied or outdated the index: rebuild it first (in this transaction).
+            self._ensure_index_locked()
             self._connection.execute("DELETE FROM memory_fts WHERE rowid = ?", (item_id,))
             return
         self._mark_index_stale()
@@ -1142,10 +1158,43 @@ class MemoryStore:
         return row is not None and row[0] == "1"
 
     def _compact_index(self) -> None:
-        """Merge the FTS5 index so erased text leaves no tokens behind in older index segments."""
+        """Leave no tokens of erased text in the index: merge the FTS5 segments, or without FTS5 empty them."""
 
         if self._fts_module:
+            self._ensure_index_locked()
             self._connection.execute("INSERT INTO memory_fts (memory_fts) VALUES ('optimize')")
+        else:
+            self._wipe_index_locked()
+
+    def _truncate_wal(self) -> bool:
+        """Checkpoint the write-ahead log into the database and truncate it, after a commit that erased text.
+
+        Returns:
+            ``False`` when another connection's open read transaction kept older frames (and their text) alive.
+        """
+
+        row = self._connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        return row is None or int(row[0]) == 0
+
+    def _read_index_consistently(self, sql: str, params: Sequence[Any]) -> list[Any]:
+        """Run an FTS5 query and the staleness check in one read snapshot, rebuilding a stale index first.
+
+        Raises:
+            MemoryStoreError: If writers without FTS5 kept changing the store during three attempts.
+        """
+
+        for _ in range(3):
+            self._refresh_index()
+            if self._connection.in_transaction:
+                self._connection.commit()
+            self._connection.execute("BEGIN")
+            try:
+                if not self._has_table("memory_fts") or self._index_stale():
+                    continue
+                return list(self._connection.execute(sql, params).fetchall())
+            finally:
+                self._connection.rollback()
+        raise MemoryStoreError("the search index kept changing during the search; try again")
 
     def _record(
         self,
@@ -1214,30 +1263,42 @@ class MemoryStore:
         if self._has_table("memory_fts") and not self._index_stale():
             return
         with self._write_transaction():
-            exists, stale = self._has_table("memory_fts"), self._index_stale()
-            if exists and not stale:
-                return
-            if exists:
-                self._connection.execute("DROP TABLE memory_fts")
-            self._connection.execute(_FTS_SQL)
-            self._connection.execute(
-                "INSERT INTO memory_fts (rowid, namespace, key, text) SELECT id, namespace, key, text FROM memory_items"
-            )
-            self._connection.execute("INSERT OR REPLACE INTO memory_meta (name, value) VALUES ('fts_stale', '0')")
+            self._ensure_index_locked()
+
+    def _ensure_index_locked(self) -> None:
+        """Inside a write transaction (never committing it): create or rebuild a missing or stale FTS5 index."""
+
+        exists = self._has_table("memory_fts")
+        if exists and not self._index_stale():
+            return
+        if exists:
+            self._connection.execute("DROP TABLE memory_fts")
+        self._connection.execute(_FTS_SQL)
+        self._connection.execute(
+            "INSERT INTO memory_fts (rowid, namespace, key, text) SELECT id, namespace, key, text FROM memory_items"
+        )
+        self._connection.execute("INSERT OR REPLACE INTO memory_meta (name, value) VALUES ('fts_stale', '0')")
 
     def _discard_index_copy(self) -> None:
         """Without FTS5, empty an FTS5 index written elsewhere (it cannot be kept current); it is rebuilt later."""
 
+        if not any(self._has_table(name) for name in _FTS_SHADOW_TABLES):
+            return
+        with self._write_transaction():
+            self._wipe_index_locked()
+
+    def _wipe_index_locked(self) -> None:
+        """Without FTS5, empty an FTS5 index written elsewhere and mark it stale (inside a write transaction)."""
+
         shadows = [name for name in _FTS_SHADOW_TABLES if self._has_table(name)]
         if not shadows:
             return
-        with self._write_transaction():
-            for name in shadows:
-                # FTS5 must still be able to open the table to drop it later: keep its text-free averages (id 1)
-                # and structure (id 10) records, and erase the segments that hold the indexed words.
-                where = " WHERE id NOT IN (1, 10)" if name == "memory_fts_data" else ""
-                self._connection.execute(f"DELETE FROM {name}{where}")
-            self._mark_index_stale()
+        for name in shadows:
+            # FTS5 must still be able to open the table to drop it later: keep its text-free averages (id 1)
+            # and structure (id 10) records, and erase the segments that hold the indexed words.
+            where = " WHERE id NOT IN (1, 10)" if name == "memory_fts_data" else ""
+            self._connection.execute(f"DELETE FROM {name}{where}")
+        self._mark_index_stale()
 
 
 @dataclass(frozen=True)
