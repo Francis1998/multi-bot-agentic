@@ -50,7 +50,7 @@ ENCODED_ID_PREFIX: Final[str] = "x--"
 _HEX_TO_LETTERS: Final[dict[int, int]] = str.maketrans("0123456789abcdef", "abcdefghijklmnop")
 _PLACEHOLDER: Final[re.Pattern[str]] = re.compile(r"\{([^{}]*)\}")
 _PLACEHOLDERS: Final[frozenset[str]] = frozenset({"bot", "run"})
-_PATTERN_CHARS: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.*?!\[\]/-]{1,200}$")
+_PATTERN_CHARS: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_.*?!\[\]/-]{1,200}")
 
 _NAMESPACE_ARGUMENT: Final[dict[str, Any]] = {
     "type": "string",
@@ -154,7 +154,7 @@ class MemoryScope:
                 raise MemoryScopeError(f"memory {label} scope must be a tuple of namespace patterns")
             for pattern in patterns:
                 checked = _check_placeholders(pattern, f"memory {label} pattern")
-                if not _PATTERN_CHARS.match(checked):
+                if not _PATTERN_CHARS.fullmatch(checked):
                     raise MemoryScopeError(
                         f"memory {label} pattern {pattern!r} may only use letters, digits, '_', '.', '-', '/', "
                         "glob characters, and the {bot}/{run} placeholders"
