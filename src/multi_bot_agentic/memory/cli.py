@@ -72,11 +72,12 @@ def add_memory_flags(parser: argparse.ArgumentParser) -> None:
             parser.add_argument(flag, action="append", default=None, metavar="NS[,NS]", help=text)
 
 
-def open_memory(args: argparse.Namespace, event_log: Path) -> MemoryToolkit | None:
+def open_memory(args: argparse.Namespace, event_log: Path, *, dry_run: bool = False) -> MemoryToolkit | None:
     """Open the long-term memory of a ``run``/``resume``/``fork``, or return ``None`` when it is off.
 
     ``--memory-db`` (else ``MULTIBOT_MEMORY_DB``) turns memory on; each ``--memory-*`` flag replaces its
-    environment variable.
+    environment variable. With ``dry_run`` (``fork --dry-run``) the settings are checked and the tools are
+    registered, but the store is a throwaway in-memory one, so the store file is never created or opened.
 
     Raises:
         ValueError: If a scope flag is given without a store, the store is the event log, a pattern or
@@ -97,7 +98,7 @@ def open_memory(args: argparse.Namespace, event_log: Path) -> MemoryToolkit | No
         write=args.memory_write,
         ttl_seconds=args.memory_ttl_seconds,
     )
-    return MemoryToolkit(open_store(database), scope)
+    return MemoryToolkit(open_store(Path(":memory:") if dry_run else database), scope)
 
 
 def scope_from_settings(
@@ -475,7 +476,7 @@ def _provenance_text(provenance: Provenance) -> str:
         if provenance.event_seq is not None:
             text += f" (event {provenance.event_seq})"
         return text
-    return f"{provenance.source}" + (f" by {provenance.by}" if provenance.by else "")
+    return f"{provenance.by} via {provenance.source}" if provenance.by else provenance.source
 
 
 def _history_text(entry: HistoryEntry) -> str:

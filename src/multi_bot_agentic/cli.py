@@ -1421,7 +1421,7 @@ def fork_command(args: argparse.Namespace) -> int:
         event_log = SQLiteEventLog(path)
         cleanup.callback(event_log.close)
         try:
-            memory = open_memory(args, path)
+            memory = open_memory(args, path, dry_run=args.dry_run)
             if memory is not None:
                 cleanup.callback(memory.store.close)
             tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory)
