@@ -18,6 +18,7 @@ from multi_bot_agentic.memory import (
     RecordedReads,
     hit_texts,
 )
+from multi_bot_agentic.memory.tools import request_key
 from multi_bot_agentic.models import EventType, ToolInvocation
 from multi_bot_agentic.safety import SafetyPolicy
 
@@ -290,3 +291,64 @@ def test_direct_calls_keep_argument_types(store: MemoryStore) -> None:
     outcome = MemoryToolkit(store).call("memory_put", {"text": 5}, RUN)
     assert (outcome.result.ok, outcome.event["error"]) == (False, "argument text must be a non-empty string")
     assert store.list_items() == []
+
+
+# Post-merge review of PR #365: scope templates, and what forks may reuse.
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"namespace": "agents/{bot}-{run}"}, {"read": ("teams/{bot}{run}",)}, {"write": ("a/x{run}_{bot}/notes",)}],
+)
+def test_one_placeholder_per_namespace_segment(kwargs: dict[str, Any]) -> None:
+    with pytest.raises(MemoryScopeError, match="one placeholder per segment"):
+        MemoryScope(**kwargs)
+    MemoryScope(namespace="agents/{bot}/{run}", read=("agents/{bot}/*",), write=("runs/r-{run}",))
+
+
+def test_a_scope_pattern_with_a_trailing_newline_is_refused() -> None:
+    with pytest.raises(MemoryScopeError, match="may only use"):
+        MemoryScope(read=("team\n",))
+
+
+def test_every_successful_put_invalidates_recorded_reads(store: MemoryStore) -> None:
+    toolkit = MemoryToolkit(store)
+    key = _call(toolkit, "memory_get", "k").event["request_key"]
+    recorded = RecordedReads("source", [_read_event(3, key, [])])  # the source saw no such memory
+    store.put("default", "k", "added later by a human")
+    put = toolkit.call("memory_put", {"text": '{"key": "k", "text": "added later by a human"}'}, RUN, recorded=recorded)
+    assert put.event["status"] == "unchanged"
+    after = toolkit.call("memory_get", {"text": "k"}, RUN, recorded=recorded)
+    assert (after.event["source"], len(after.event["hits"])) == ("live", 1)
+
+
+def test_recorded_reads_respect_the_current_result_limit(tmp_path: Path) -> None:
+    from multi_bot_agentic.memory import MemoryLimits
+
+    with MemoryStore(tmp_path / "small.sqlite", limits=MemoryLimits(max_results=2)) as small:
+        toolkit = MemoryToolkit(small)
+        request = {"text": '{"query": "anything", "limit": 5}'}
+        key = request_key("memory_search", {"namespace": "default", "query": "anything", "limit": 5})
+        hits = [{"namespace": "default", "key": f"k{n}", "version": 1, "text": "x"} for n in range(5)]
+        outcome = toolkit.call(
+            "memory_search", request, RUN, recorded=RecordedReads("source", [_read_event(3, key, hits)])
+        )
+        assert (outcome.result.ok, outcome.event["status"]) == (False, "invalid")
+
+
+def test_a_withheld_recorded_read_is_reread_live_and_says_so(store: MemoryStore) -> None:
+    toolkit = MemoryToolkit(store)
+    key = _call(toolkit, "memory_search", "deploy").event["request_key"]
+    withheld = {"guardrail": "no-secrets", "content_sha256": "0" * 64, "content_chars": 10}
+    event = EventRecord(
+        "source",
+        7,
+        "t",
+        EventType.MEMORY_READ.value,
+        "acting",
+        {"request_key": key, "status": "ok", "withheld": withheld},
+    )
+    store.put("default", "runbook", "the deploy runbook, cleaned up")
+    outcome = toolkit.call("memory_search", {"text": "deploy"}, RUN, recorded=RecordedReads("source", [event]))
+    assert (outcome.event["source"], len(outcome.event["hits"])) == ("live", 1)
+    assert outcome.event["withheld_in_source"] == {"run_id": "source", "seq": 7, "guardrail": "no-secrets"}
