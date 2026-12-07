@@ -596,11 +596,13 @@ def memory_summary(events: Sequence[EventRecord], *, inherited_through_seq: int 
         namespaces it touched.
     """
 
+    # A run's own first event holds its memory configuration: run_created, or run_forked for a fork (whose
+    # inherited run_created copy holds its source's).
+    first = min(events, key=lambda event: event.seq, default=None)
     config: Any = None
-    for event in events:
-        if event.event_type in {EventType.RUN_CREATED.value, EventType.RUN_FORKED.value}:
-            recorded = event.payload.get("memory")
-            config = recorded if isinstance(recorded, dict) else config
+    if first is not None and first.event_type in {EventType.RUN_CREATED.value, EventType.RUN_FORKED.value}:
+        recorded = first.payload.get("memory")
+        config = recorded if isinstance(recorded, dict) else None
     own = [
         event
         for event in events

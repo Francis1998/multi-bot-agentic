@@ -136,7 +136,9 @@ write, `by` (`--by`, default the OS user).
 
 **Expiry.** `ttl_seconds` on a write (or `--memory-ttl-seconds` for every bot write that sets none) sets `expires_at`.
 Expired items are invisible to search, get, and list at once; `memory prune` erases them together with their history.
-An update without a TTL keeps the key's expiry; writing an unchanged item with a TTL refreshes it.
+An expired item that is written again or deleted before a prune is erased the same way first, so writing it again
+starts a new history at version 1 and deleting it finds nothing. An update without a TTL keeps the key's expiry;
+writing an unchanged item with a TTL refreshes it.
 
 **Search.** The query is split into words, common English stopwords are dropped (unless nothing else is left), and an
 item matches when its key or text contains any of the words. With FTS5 the items are ranked by BM25 with Porter
@@ -215,7 +217,7 @@ the others report `error: memory store not found` (exit 2). `--namespace` defaul
 | `memory show KEY [--namespace NS] [--format text\|json]` | One item (also an expired one) with its provenance and full history; a deleted key shows its history | Item and history |
 | `memory put --text TEXT [--key K] [--namespace NS] [--metadata JSON] [--ttl-seconds N] [--by WHO]` | Writes like `memory_put`, recorded as `source: cli` | JSON: `status`, `item`, `redactions` |
 | `memory delete KEY [--namespace NS] [--purge] [--by WHO]` | Deletes the key (recorded in its history); `--purge` also erases its history | JSON; exit 2 when there was nothing to delete |
-| `memory export [--namespace NS] [--output PATH]` | Live items as JSON Lines (with versions, timestamps, and provenance) | JSONL on stdout or in the file |
+| `memory export [--namespace NS] [--output PATH]` | Live items as JSON Lines (with versions, timestamps, and provenance); `--output` may not be the store or its SQLite files | JSONL on stdout or in the file |
 | `memory import PATH\|- [--by WHO]` | Writes exported records with `put`'s rules; every record is checked first and the import is one transaction (all or nothing); expired records are skipped | JSON counts: `created`, `updated`, `unchanged`, `skipped_expired`, `redactions` |
 | `memory prune [--dry-run]` | Erases expired items and their history | JSON: the pruned `namespace#key` list |
 

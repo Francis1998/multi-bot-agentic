@@ -692,6 +692,8 @@ class MemoryStore:
     ) -> DeleteResult:
         """Delete ``namespace``/``key``; the delete is recorded in its history unless ``purge`` erases that too.
 
+        An expired item counts as missing: it is erased with its history, as ``prune`` would erase it.
+
         Args:
             namespace: Namespace path.
             key: Key.
@@ -708,20 +710,20 @@ class MemoryStore:
         now = self.now()
         with self._write_transaction():
             row = self._connection.execute(
-                "SELECT id, version FROM memory_items WHERE namespace = ? AND key = ?", (namespace, key)
+                "SELECT id, version, expires_at FROM memory_items WHERE namespace = ? AND key = ?", (namespace, key)
             ).fetchone()
             version: int | None = None
             if row is not None:
                 self._remove(int(row[0]))
-                version = int(row[1]) + 1
-                if not purge:
-                    writer = provenance or Provenance("api")
-                    self._record(namespace, key, version, "delete", None, None, None, now, writer)
-            purged = 0
-            if purge:
-                purged = self._connection.execute(
-                    "DELETE FROM memory_history WHERE namespace = ? AND key = ?", (namespace, key)
-                ).rowcount
+                if row[2] is not None and row[2] <= _iso(now):
+                    self._erase_history(namespace, key)
+                    row = None
+                else:
+                    version = int(row[1]) + 1
+                    if not purge:
+                        writer = provenance or Provenance("api")
+                        self._record(namespace, key, version, "delete", None, None, None, now, writer)
+            purged = self._erase_history(namespace, key) if purge else 0
         return DeleteResult(namespace=namespace, key=key, deleted=row is not None, version=version, purged=purged)
 
     def prune(self, *, dry_run: bool = False) -> list[MemoryItem]:
@@ -741,9 +743,7 @@ class MemoryStore:
             if not dry_run:
                 for row, item in zip(rows, items, strict=True):
                     self._remove(int(row[0]))
-                    self._connection.execute(
-                        "DELETE FROM memory_history WHERE namespace = ? AND key = ?", (item.namespace, item.key)
-                    )
+                    self._erase_history(item.namespace, item.key)
         return items
 
     def export_items(self, namespace_prefix: str = "") -> list[dict[str, Any]]:
@@ -852,7 +852,9 @@ class MemoryStore:
         ).fetchone()
         current = _item(row[1:]) if row is not None else None
         if row is not None and current is not None and self._expired(current):
+            # Erase the expired item as prune would, so its old versions never outlive it in the history.
             self._remove(int(row[0]))
+            self._erase_history(entry.namespace, entry.key)
             row = current = None
         stamp = _iso(now)
         if row is not None and current is not None:
@@ -981,6 +983,15 @@ class MemoryStore:
             self._connection.execute("DELETE FROM memory_fts WHERE rowid = ?", (item_id,))
         elif self._fts_table:
             self._mark_index_stale()
+
+    def _erase_history(self, namespace: str, key: str) -> int:
+        """Delete every history entry of one key and return how many there were."""
+
+        return int(
+            self._connection.execute(
+                "DELETE FROM memory_history WHERE namespace = ? AND key = ?", (namespace, key)
+            ).rowcount
+        )
 
     def _index(self, item_id: int, entry: _Prepared) -> None:
         """Replace the search index entry of one item."""

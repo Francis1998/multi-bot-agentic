@@ -387,6 +387,10 @@ def _delete(store: MemoryStore, args: argparse.Namespace) -> int:
 
 
 def _export(store: MemoryStore, args: argparse.Namespace) -> int:
+    if args.output is not None and any(
+        _same_file(args.output, Path(f"{store.path}{suffix}")) for suffix in ("", "-wal", "-shm", "-journal")
+    ):
+        raise ValueError(f"--output {args.output} is the memory store or one of its SQLite files; choose another path")
     records = store.export_items(args.namespace)
     lines = "".join(json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n" for record in records)
     if args.output is None:
