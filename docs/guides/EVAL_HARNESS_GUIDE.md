@@ -109,7 +109,8 @@ guardrail refuses, and the model's answer without it.
 - `guardrail_score` is `1.0` when the scenario sets no `expected_guardrails`, or when the run's failed guardrail
   checks (`details.guardrail_failures`) equal them; otherwise `0.0`. The summary reports `mean_guardrail_score`.
 - A scenario passes when all four scores are `1.0`, the run succeeded (or ended in `guardrail_tripped` when
-  `expected_guardrails` holds a `tripped` entry), and every budget it sets holds (an unknown total fails its budget).
+  `expected_guardrails` holds a `tripped` entry; then, without `expected_output`, the output score asserts that no
+  output was accepted), and every budget it sets holds (an unknown total fails its budget).
   Each scenario's `details` hold its `usage` and, with budgets, `budget_checks`; the summary adds `usage_totals`
   across scenarios. `eval` exits `2` when any scenario fails.
 

@@ -256,9 +256,15 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
 - Every check is recorded (`guardrail_result`) in the same transaction as its consequence, and the guardrails are
   recorded with their SHA-256 digest in the run's first event: `resume` refuses different guardrails and never
   imports custom checks from an event log; `fork` inherits them or records the replacement as an override.
-- Reasons and metadata of the built-in checks never quote the checked content, and deny patterns are named by label
-  or number, never quoted, since a pattern can itself be a secret. Trace exports include reasons only with
+- Reasons and metadata of the built-in checks never quote the checked content (`json_schema` records an error count,
+  not locations), deny patterns are named by label or number, never quoted, since a pattern can itself be a secret,
+  and a crashing check is recorded by its exception type only. A withheld tool result's metadata is dropped too. The
+  run's failure reason names the guardrail but not its check's reason, so traces export reasons only with
   `--include-content`, redacted.
+- `tool_args` checks arguments exactly as tools receive them (no trimming; backslashes and control characters are
+  refused; every string in nested arrays and objects is checked), refuses URLs with backslashes or whitespace, and
+  with `path_root` follows symlinks the way `readonly_file` does. Deny patterns may hold at most one unbounded
+  repetition and search at most 65,536 characters (a longer text fails closed), since Python's `re` has no timeout.
 - Pattern, PII, and credential checks are heuristics, not a security boundary: they miss obfuscated or paraphrased
   content. Custom checks (`module:function`, `file.py:function`) run in-process with the CLI's privileges; reference
   only code you trust. See the [Guardrails Guide](guides/GUARDRAILS_GUIDE.md#safety-and-limitations).

@@ -106,7 +106,16 @@
   outcomes), `trace` (`multi_bot_agentic.guardrail` span events, root attributes, `error.type`
   `guardrail_tripped`, withheld tool results, Mermaid notes), and `eval` (`guardrails`, `expected_guardrails`,
   `guardrail_score`, the packaged `guardrail_reject_then_replan` scenario) show them. `scripts/check.sh`
-  smoke-tests a rejected call that recovers and an output tripwire (exit 6).
+  smoke-tests a rejected call that recovers and an output tripwire (exit 6). Review hardening: deny patterns may hold
+  one unbounded repetition and search at most 65,536 characters (longer text fails closed); `tool_args` checks
+  arguments exactly as the tool receives them (no trimming, backslashes and control characters refused, nested
+  arrays and objects walked, a plain-text MCP payload checked as the named argument) and `path_root` follows
+  symlinks; URLs with backslashes or whitespace are refused; `json_schema` records error counts only; a crashing
+  check is recorded by exception type (`GuardrailUnavailableError` carries a content-free message) and NaN or cyclic
+  metadata fails closed; a withheld tool result drops its metadata; the run's failure reason (and trace status) no
+  longer carries the check's reason; normalized duplicate prefixes and hosts survive the run record;
+  `custom_guardrail` accepts any callable; a fork's input check is written with its starting checkpoint and resume
+  checks a fork that died before it; eval scenarios with an output schema can expect a tripwire.
 
 ### Changed
 

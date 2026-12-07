@@ -19,7 +19,7 @@ $ multi-bot-agentic replay --event-log demo-output/guardrails.sqlite --run-id le
 066 validating state_transition
 067 validating guardrail_result stage=output step=6 outcome=tripped checks=3 failed=1 guardrail=no-pii-in-answers action=block reason="contains personal data (email address)"
 068 guardrail_tripped state_transition
-069 guardrail_tripped run_failed result={'guardrail': {'guardrail': 'no-pii-in-answers', 'reason': 'contains personal data (email address)', 'stage': 'output', 'step': 6, 'target': None}, 'reason': 'guardrail no-pii-in-answers tripped at the output stage: contains personal data (email address)', 'steps': 6}
+069 guardrail_tripped run_failed result={'guardrail': {'guardrail': 'no-pii-in-answers', 'reason': 'contains personal data (email address)', 'stage': 'output', 'step': 6, 'target': None}, 'reason': 'guardrail no-pii-in-answers tripped at the output stage', 'steps': 6}
 $ ls demo-output/plan.json 2>&1; multi-bot-agentic report --event-log demo-output/guardrails.sqlite | jq -c ".runs[] | {run_id, final_state, outcomes: .guardrails.outcomes}"
 ls: demo-output/plan.json: No such file or directory
 {"run_id":"leak","final_state":"guardrail_tripped","outcomes":{"passed":3,"warned":0,"rejected":0,"tripped":1}}

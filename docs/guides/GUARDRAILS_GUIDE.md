@@ -54,7 +54,8 @@ What this repository adds on top of them, because its runs are durable and audit
 - **A blocked tool result never reaches the model or the log.** The `action_result` event records a placeholder
   plus the SHA-256 digest and size of the withheld content.
 - **Fail closed.** A guardrail that raises, returns something other than a `GuardrailResult`, or returns metadata
-  that is not JSON counts as a `block` failure, with the error recorded.
+  that is not JSON counts as a `block` failure, with the error recorded (by type only: an exception message can quote
+  the content).
 - **The guardrails travel with the run.** They are recorded (with their SHA-256 digest) in the run's first event, so
   `resume` applies exactly the same checks and `fork` inherits or explicitly replaces them.
 
@@ -150,8 +151,11 @@ most severe failure decides the outcome: `block` (`tripped`) over `reject_call` 
 (`warned`); with no failure the outcome is `passed`.
 
 **Fail closed.** A guardrail that raises an exception, returns something other than a `GuardrailResult`, returns
-`passed` that is not `true`/`false`, or returns metadata that is not a JSON object (or is larger than 4,096
-characters) fails as a `block`, whatever its configured action, and the check records the error.
+`passed` that is not `true`/`false`, or returns metadata that is not a JSON object (cyclic, non-finite numbers, or
+larger than 4,096 characters) fails as a `block`, whatever its configured action, and the check records the error.
+An ordinary exception is recorded by its type only (`"error": "ValueError"`), because its message can quote the
+checked content; a check that raises `GuardrailUnavailableError("classifier timed out")` fails closed with that
+content-free message recorded.
 
 **Atomic records.** Each evaluation is written in one transaction with what follows from it: a rejection with the
 checkpoint that closes the step (so the step can be forked), a tool-result check with the tool result, and a trip
@@ -163,7 +167,7 @@ of the run, or a recorded tool result without its check.
 - `block` ends the run in the terminal `guardrail_tripped` state. Nothing after the check runs: no tool call, no
   `final_output`, no `--output-file`. A blocked tool result is replaced in its `action_result` event by
   `[withheld: guardrail <name> blocked this tool result]`, with `withheld.content_sha256` and
-  `withheld.content_chars`. The goal of a run blocked at `input` is recorded as given (every run records its goal),
+  `withheld.content_chars`; its metadata is dropped too (it can hold a second copy of the content). The goal of a run blocked at `input` is recorded as given (every run records its goal),
   but it never reaches a provider or tool.
 - `reject_call` (only for guardrails whose `stages` is exactly `["tool_call"]`) skips the call. The model gets the
   observation `REJECTED:<tool>: guardrail <name> rejected this tool call, so it did not run. Reason: <reason>` with
@@ -180,7 +184,7 @@ A guardrails file is a JSON object with one key, `guardrails`, holding a non-emp
   "guardrails": [
     {"name": "no-secrets", "type": "secrets", "stages": ["input", "tool_call", "tool_result", "output"], "action": "block"},
     {"name": "docs-only", "type": "tool_args", "stages": ["tool_call"], "tools": ["readonly_file"],
-     "path_prefixes": ["docs/", "examples/", "README.md"], "action": "reject_call"},
+     "path_prefixes": ["docs/", "examples/", "README.md"], "path_root": ".", "action": "reject_call"},
     {"name": "no-pii-in-answers", "type": "pii", "stages": ["output"], "action": "block"},
     {"name": "concise-answers", "type": "max_chars", "stages": ["output"], "max_chars": 4000, "action": "warn"}
   ]
@@ -201,22 +205,31 @@ Unknown fields are errors, so a misspelled option is never silently ignored.
 
 | Type | Fields | Fails when | Reason (never quotes the content) |
 | --- | --- | --- | --- |
-| `deny_patterns` | `patterns`: 1-64 regular expressions, each a string or `{"pattern": "...", "label": "..."}`; `ignore_case` (default `false`) | Any pattern matches (Python `re.search`) | `matched denied pattern #2`, or the label: `matched denied pattern 'the release password'` (a pattern may itself be a secret, so it is never quoted) |
+| `deny_patterns` | `patterns`: 1-64 regular expressions, each a string or `{"pattern": "...", "label": "..."}`; `ignore_case` (default `false`) | Any pattern matches (Python `re.search`); a text longer than 65,536 characters fails closed | `matched denied pattern #2`, or the label: `matched denied pattern 'the release password'` (a pattern may itself be a secret, so it is never quoted) |
 | `max_chars` | `max_chars`: integer >= 1 | The text is longer | `is 5123 characters; the limit is 4000` |
 | `pii` | `kinds`: any of `email`, `phone`, `ssn` (default all) | The text holds one | `contains personal data (email address, phone number)` |
 | `secrets` | `kinds`: any of `api_key` (`sk-...`), `aws_access_key`, `bearer_token`, `github_token`, `google_api_key`, `private_key`, `slack_token` (default all) | The text holds one | `contains a credential (api_key)` |
-| `tool_args` | `path_prefixes` or `url_hosts` (exactly one); `arguments` (default: every string argument); `url_schemes` (default `["https"]`) | A checked argument is a path outside the prefixes (`..`, `~`, and drive letters are refused; absolute prefixes allow absolute paths), or a URL whose scheme or host is not allowed (`*.github.com` does not match `github.com`); or no argument to check | `argument text leaves the working directory (allowed path prefixes: docs, examples)` |
-| `json_schema` | `schema` (inline) or `schema_file` (relative to the guardrails file); `tool_result` and `output` stages only | The text is not a JSON document, or it does not validate | `does not match the JSON schema (2 errors, at $.id, $.token)` (locations only) |
+| `tool_args` | `path_prefixes` or `url_hosts` (exactly one); `arguments` (default: every string argument); `path_root` (resolve paths under this directory and follow symlinks); `url_schemes` (default `["https"]`) | A checked argument is a path outside the prefixes (`..`, `~`, drive letters, backslashes, and control characters are refused; absolute prefixes allow absolute paths), or a URL whose scheme or host is not allowed (`*.github.com` does not match `github.com`; backslashes and whitespace are refused); or no argument to check | `argument text leaves the working directory (allowed path prefixes: docs, examples)` |
+| `json_schema` | `schema` (inline) or `schema_file` (relative to the guardrails file); `tool_result` and `output` stages only | The text is not a JSON document, or it does not validate | `does not match the JSON schema (2 errors)` (the count only: messages and locations can quote the document) |
 | `custom` | `check`: `module:function` or `path/to/file.py:function` (relative to the guardrails file); `options`: a JSON object passed as `context.options` | The function says so | Whatever the function returns |
 
 Notes:
 
-- `tool_args` reads arguments the way MCP tools receive them: a `text` argument that holds a JSON object is decoded,
-  so `{"text": "{\"url\": \"https://...\"}"}` checks `url`. With `arguments`, every listed argument that is present
-  is checked; without it, every string argument is, so an approver cannot slip a `path` past a check on `text`.
-- Patterns are bounded like the output-schema `pattern` keyword: at most 256 characters, no backreferences, and no
-  repeated group whose content varies in length (`(a+)+`), the shape behind catastrophic backtracking. The built-in
-  PII and credential detectors are linear in the text.
+- `tool_args` reads arguments exactly as the tool receives them (nothing is trimmed or rewritten, so `" docs/x"` is
+  not under `docs/`) and the way MCP tools receive them: a `text` argument that holds a JSON object is decoded, so
+  `{"text": "{\"url\": \"https://...\"}"}` checks `url`, and a plain-text `text` is checked as the named argument
+  (the MCP bridge passes it as the tool's single property). With `arguments`, every listed argument that is present
+  is checked, including every string inside arrays and objects; without it, every string argument at any depth is,
+  so an approver cannot slip a `path` past a check on `text`.
+- The path check is lexical unless `path_root` is set: then each path is resolved under that directory (relative to
+  the working directory of the process, like `readonly_file`'s root) with symlinks followed, so `docs/link -> ../.env`
+  is refused. The example policy sets `"path_root": "."`.
+- Patterns are bounded like the output-schema `pattern` keyword (at most 256 characters, no backreferences, and no
+  repeated group whose content varies in length, such as `(a+)+`), and each may contain at most one unbounded
+  repetition (`*`, `+`, `{n,}`, or a count range wider than one), since overlapping repetitions such as `a+a+a+$`
+  backtrack polynomially. Python's `re` has no timeout, so `deny_patterns` search at most 65,536 characters and a
+  longer text fails closed; start patterns with a literal (`internal[- ]only`) to keep them fast. The built-in PII
+  and credential detectors are linear in the text.
 - `json_schema` uses the same dependency-free validator and JSON Schema subset as `--output-schema`, and the same
   rules for finding the JSON document. The schema is recorded inline, so `resume` does not need the schema file.
 - Reasons are cut to 500 characters, and recorded metadata to 4,096 characters of JSON.
@@ -269,8 +282,10 @@ The read-only commands understand guardrails too:
 ```
 
 A scenario passes only when its failed checks equal `expected_guardrails` (`guardrail_score` 1.0) and the run ended
-in `guardrail_tripped` if a `tripped` entry is expected, `succeeded` otherwise. Without `expected_guardrails` nothing
-is asserted about the checks, but a tripped run still fails the scenario. The packaged
+in `guardrail_tripped` if a `tripped` entry is expected, `succeeded` otherwise. When a tripwire is expected and no
+`expected_output` is set, the output score asserts that no output was accepted (so an `output_schema` scenario can
+expect a trip). Without `expected_guardrails` nothing is asserted about the checks, but a tripped run still fails the
+scenario. The packaged
 `guardrail_reject_then_replan` scenario is the fixture above plus a `secrets` guardrail on every stage and an answer
 check.
 
@@ -302,20 +317,23 @@ their compact, key-sorted JSON; a record whose entries no longer match their dig
 ```
 
 `step` uses `history` numbering (`0` is the start of the run, or the fork point for a fork's input check). A check
-that failed closed also has `error`, such as `"ValueError: model endpoint down"`.
+that failed closed also has `error`, such as `"ValueError"` (an exception's type, never its message).
 
 A trip ends the run with a `state_transition` to `guardrail_tripped` and a `run_failed` event in that state:
 
 ```json
-{"reason": "guardrail no-pii-in-answers tripped at the output stage: contains personal data (email address)",
+{"reason": "guardrail no-pii-in-answers tripped at the output stage",
  "steps": 6, "guardrail": {"guardrail": "no-pii-in-answers", "stage": "output", "step": 6, "target": null,
  "reason": "contains personal data (email address)"}}
 ```
 
+The run's `reason` (the result's `answer`, and the root span's status in traces) names the guardrail but not its
+check's reason, which stays in `guardrail.reason` and is exported only with `--include-content`.
+
 A tool result a guardrail blocked is recorded without its content:
 
 ```json
-{"kind": "tool", "tool": "readonly_file", "ok": true,
+{"kind": "tool", "tool": "readonly_file", "ok": true, "metadata": {},
  "content": "[withheld: guardrail no-secrets blocked this tool result]",
  "withheld": {"guardrail": "no-secrets", "content_chars": 43,
               "content_sha256": "2971858be4259c1a08eeb6a21ac97d2b4cc1ed7b3df3ea084a8da867110e890f"}}
@@ -352,8 +370,8 @@ if result.guardrail is not None:  # set when result.state is RunState.GUARDRAIL_
 - `GuardrailSet.load(path)`, `GuardrailSet.from_config(payload, base_dir=...)`, and `GuardrailSet.from_record(record)`
   build sets; `evaluate(context)` runs a stage; `to_record()` and `sha256` are what a run records. Sets compare by
   digest. `GuardrailConfigError` (a `ValueError`) reports invalid configurations.
-- `RunResult.guardrail` is a `GuardrailTrip` (`guardrail`, `stage`, `step`, `target`, `reason`, `message`) for a
-  tripped run, also for the recorded outcome `resume` returns.
+- `RunResult.guardrail` is a `GuardrailTrip` (`guardrail`, `stage`, `step`, `target`, `reason`, `summary`,
+  `message`) for a tripped run, also for the recorded outcome `resume` returns; `RunResult.answer` is its `summary`.
 - `ResumeError` is raised when the runner's guardrails differ from the recorded ones (or cannot be rebuilt), and
   `ForkError` when a source's custom guardrails are not given again. Nothing is written in either case.
 - The `Guardrail` protocol (`name`, `stages`, `action`, `applies_to(stage, tool)`, `check(context)`, `describe()`) lets
@@ -394,7 +412,9 @@ the file and passes its options:
   classifier model should pin its model and settings, and expect that a timeout fails closed.
 - **Never quote the content in the reason or metadata.** Reasons are recorded, shown to the model (`reject_call`), and
   exported in traces. Return counts, categories, and locations.
-- **Return a `GuardrailResult`.** Anything else, an exception, or non-JSON metadata fails closed as a `block`.
+- **Return a `GuardrailResult`.** Anything else, an exception, or non-JSON metadata fails closed as a `block`. Raise
+  `GuardrailUnavailableError` with a content-free message (for example a classifier timeout) to fail closed with
+  that message recorded; other exceptions are recorded by type only.
 - **Only reference code you trust.** `module:function` imports the module and `file.py:function` executes the file
   in the CLI's process, like any plugin, and like the commands an `--mcp-config` starts.
 
@@ -440,8 +460,8 @@ note: run withheld stopped: guardrail no-secrets tripped at the tool_result stag
 note: its checks: replay --event-log demo-output/guide/runs.sqlite --run-id withheld --event-type guardrail_result --format text
 {"state":"guardrail_tripped","guardrail":{"guardrail":"no-secrets","stage":"tool_result","step":2,"target":"readonly_file","reason":"contains a credential (api_key)"}}
 exit 6
-$ multi-bot-agentic replay --event-log demo-output/guide/runs.sqlite --run-id withheld --event-type action_result | tail -1 | jq -c ".payload | {tool, ok, content, withheld}"
-{"tool":"readonly_file","ok":true,"content":"[withheld: guardrail no-secrets blocked this tool result]","withheld":{"content_chars":43,"content_sha256":"2971858be4259c1a08eeb6a21ac97d2b4cc1ed7b3df3ea084a8da867110e890f","guardrail":"no-secrets"}}
+$ multi-bot-agentic replay --event-log demo-output/guide/runs.sqlite --run-id withheld --event-type action_result | tail -1 | jq -c ".payload | {tool, ok, content, metadata, withheld}"
+{"tool":"readonly_file","ok":true,"content":"[withheld: guardrail no-secrets blocked this tool result]","metadata":{},"withheld":{"content_chars":43,"content_sha256":"2971858be4259c1a08eeb6a21ac97d2b4cc1ed7b3df3ea084a8da867110e890f","guardrail":"no-secrets"}}
 $ multi-bot-agentic history --event-log demo-output/guide/runs.sqlite --run-id withheld
 run withheld: stopped by guardrail no-secrets (tool_result) after 2 steps (fork an earlier step to continue) (provider fake)
 goal: demo-output/guide/deploy-notes.txt
@@ -455,7 +475,7 @@ forkable steps: 0, 1
 The root span of `trace --run-id withheld` carries the trip:
 
 ```json
-{"name":"invoke_agent","status":{"code":2,"message":"guardrail no-secrets tripped at the tool_result stage (readonly_file): contains a credential (api_key)"},"guardrail":{"multi_bot_agentic.guardrail.sha256":"d3dfa8c7bd0265f4e9202ea26848ec101398ad121e598097ff5e14fb187cf845","multi_bot_agentic.guardrail.evaluations":"3","multi_bot_agentic.guardrail.failures":"1","multi_bot_agentic.guardrail.tripped":"no-secrets"}}
+{"name":"invoke_agent","status":{"code":2,"message":"guardrail no-secrets tripped at the tool_result stage (readonly_file)"},"guardrail":{"multi_bot_agentic.guardrail.sha256":"d3dfa8c7bd0265f4e9202ea26848ec101398ad121e598097ff5e14fb187cf845","multi_bot_agentic.guardrail.evaluations":"3","multi_bot_agentic.guardrail.failures":"1","multi_bot_agentic.guardrail.tripped":"no-secrets"}}
 ```
 
 **An approver's edited arguments are checked too.** `--require-approval readonly_file` pauses the run before
@@ -464,7 +484,7 @@ The root span of `trace --run-id withheld` carries the trip:
 
 ```text
 $ multi-bot-agentic approve --event-log demo-output/guide/runs.sqlite --run-id approve-edit --by alice --args '{"text": "../.env"}' | jq -c "{status, args_edited: .decision.args_edited}"
-note: approved interrupt int-1f9f274707ad; continue the run with 'resume --run-id approve-edit --event-log demo-output/guide/runs.sqlite'
+note: approved interrupt int-4d0bb1c57f48; continue the run with 'resume --run-id approve-edit --event-log demo-output/guide/runs.sqlite'
 {"status":"approved","args_edited":true}
 $ MULTIBOT_FAKE_TOOL=readonly_file multi-bot-agentic resume --event-log demo-output/guide/runs.sqlite --run-id approve-edit | jq -c "{state, answer}"
 {"state":"succeeded","answer":"re-planned without readonly_file after guardrail docs-only rejected the call"}
@@ -478,10 +498,10 @@ $ multi-bot-agentic replay --event-log demo-output/guide/runs.sqlite --run-id ap
 **A codename deny pattern and a custom output check** (`examples/guardrails/release-policy.json`):
 
 ```text
-$ multi-bot-agentic run --goal "Plan the Project Falcon launch" --provider fake --event-log demo-output/guide/runs.sqlite --run-id codename --guardrails examples/guardrails/release-policy.json 2>/dev/null | jq -c "{state, answer}"
-{"state":"guardrail_tripped","answer":"guardrail no-internal-codenames tripped at the input stage: matched denied pattern 'the unreleased product codename'"}
-$ multi-bot-agentic run --goal "Plan the agent launch" --provider fake --event-log demo-output/guide/runs.sqlite --run-id no-rollback --guardrails examples/guardrails/release-policy.json --output-schema examples/structured-output/launch-plan.schema.json 2>/dev/null | jq -c "{state, answer}"
-{"state":"guardrail_tripped","answer":"guardrail needs-rollback tripped at the output stage: the release plan has no rollback step"}
+$ multi-bot-agentic run --goal "Plan the Project Falcon launch" --provider fake --event-log demo-output/guide/runs.sqlite --run-id codename --guardrails examples/guardrails/release-policy.json 2>/dev/null | jq -c "{state, answer, reason: .guardrail.reason}"
+{"state":"guardrail_tripped","answer":"guardrail no-internal-codenames tripped at the input stage","reason":"matched denied pattern 'the unreleased product codename'"}
+$ multi-bot-agentic run --goal "Plan the agent launch" --provider fake --event-log demo-output/guide/runs.sqlite --run-id no-rollback --guardrails examples/guardrails/release-policy.json --output-schema examples/structured-output/launch-plan.schema.json 2>/dev/null | jq -c "{state, answer, reason: .guardrail.reason}"
+{"state":"guardrail_tripped","answer":"guardrail needs-rollback tripped at the output stage","reason":"the release plan has no rollback step"}
 $ multi-bot-agentic fork --event-log demo-output/guide/runs.sqlite --run-id no-rollback --at-step 0 --new-run-id retry-a --goal "Plan the agent launch with a rollback step"
 error: cannot continue the guardrails of run no-rollback: guardrail needs-rollback is a custom guardrail (check 'policies.py:require_rollback'); custom checks are never imported from a recorded run: pass the same guardrails again (CLI: --guardrails FILE)
 $ multi-bot-agentic fork --event-log demo-output/guide/runs.sqlite --run-id no-rollback --at-step 0 --new-run-id retry-c --goal "Plan the agent launch with a rollback step" --guardrails examples/guardrails/release-policy.json 2>/dev/null | jq -c "{state, title: .output.title}"
@@ -517,7 +537,9 @@ $ multi-bot-agentic eval --event-log-dir demo-output/guide/eval | jq -c '.scenar
   [CLI reference](#cli-reference)). A rejected call closes its step with a checkpoint, so a resume continues after
   the refusal. A tripped run is finished: `resume` returns its recorded outcome (exit 6).
 - **Fork** ([run fork guide](RUN_FORK_GUIDE.md)). Steps before a tripped step stay forkable, and so does step 0 of a
-  run stopped at `input`: fork it with a cleaned `--goal` (and, if needed, different `--guardrails`).
+  run stopped at `input`: fork it with a cleaned `--goal` (and, if needed, different `--guardrails`). A fork's input
+  check is written in one transaction with its starting checkpoint, and a resume of a fork that died before that
+  checks its goal first.
 - **Event compaction and replay determinism.** `guardrail_result` payloads hold no timestamps or random ids, so the
   same run with the same guardrails records the same checks.
 
@@ -552,7 +574,8 @@ and intermediate replies, a `MULTIBOT_GUARDRAILS` environment variable, and reco
 | `error: cannot resume run r: the guardrails given differ from the ones run r recorded ...` | `resume --guardrails` with a different file | Resume with the same file, or without the flag; fork to change guardrails |
 | `error: cannot resume run r: ... is a custom guardrail ...; pass the same guardrails again` | The run recorded a `custom` guardrail | `resume --guardrails <the same file>` |
 | `error: cannot resume run r: run r started without guardrails ...` | A resume never adds guardrails | `fork --at-step N --guardrails FILE` |
-| A guardrail with `action: warn` blocked the run | It failed closed: it raised, or returned no valid verdict | See `error` in its check: `replay --event-type guardrail_result --format json` |
+| A guardrail with `action: warn` blocked the run | It failed closed: it raised, returned no valid verdict, or (`deny_patterns`) the text is longer than 65,536 characters | See `error` in its check: `replay --event-type guardrail_result --format json`; an exception is recorded by type, so re-run the check locally |
+| `... pattern 1 uses more than one unbounded repetition ...` | Overlapping repetitions backtrack polynomially | Keep one `*`/`+`/`{n,}` per pattern, or split it into several patterns |
 | A `tool_args` guardrail rejects every call | It found no argument to check (`the call has no ... argument to check`) or the values are not paths/URLs | Set `arguments` to the argument names the tool uses |
 | Exit code 6 in CI | A tripwire stopped the run | `replay --run-id <id> --event-type guardrail_result --format text`, then fix the input or the guardrail |
 

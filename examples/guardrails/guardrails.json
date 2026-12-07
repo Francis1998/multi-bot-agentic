@@ -12,6 +12,7 @@
       "stages": ["tool_call"],
       "tools": ["readonly_file"],
       "path_prefixes": ["docs/", "examples/", "README.md"],
+      "path_root": ".",
       "action": "reject_call"
     },
     {
