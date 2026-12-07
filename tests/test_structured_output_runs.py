@@ -126,6 +126,17 @@ def test_exhausted_retries_end_in_output_invalid(log: SQLiteEventLog) -> None:
     assert again.already_finished and again.state is RunState.OUTPUT_INVALID
 
 
+def test_an_anchored_pattern_sends_a_trailing_newline_to_a_correction_round(log: SQLiteEventLog) -> None:
+    schema = {"type": "object", "properties": {"code": {"type": "string", "pattern": "^[A-Z]{3}$"}}}
+    provider = Scripted('DONE: {"code": "USD\\n"}', 'DONE: {"code": "USD"}')
+    result = _runner(log, provider).run("Pick a currency", run_id="r", output_contract=_contract(schema))
+
+    assert result.state is RunState.SUCCEEDED
+    assert result.output is not None and (result.output.value, result.output.attempt) == ({"code": "USD"}, 2)
+    failed = _events(log, "r", "output_validation_failed")[0].payload
+    assert failed["errors"] == ['$.code: does not match pattern "^[A-Z]{3}$"']
+
+
 def test_a_correction_round_needs_two_steps(log: SQLiteEventLog) -> None:
     result = _runner(log, Scripted("DONE: nope"), max_steps=3).run("Plan", run_id="r", output_contract=_contract())
 
