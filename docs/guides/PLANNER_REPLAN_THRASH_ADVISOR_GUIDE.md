@@ -4,7 +4,7 @@
 
 Offline HITL guard. Never network I/O. Closes gaps vs LangGraph/CrewAI/AutoGen planner replan-thrash monitors.
 
-Optional polish via **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro**.
+Optional polish via **GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro**.
 
 Distinct from `PlannerHorizonBandAdvisor` / `PlannerStepBudgetBandAdvisor`.
 

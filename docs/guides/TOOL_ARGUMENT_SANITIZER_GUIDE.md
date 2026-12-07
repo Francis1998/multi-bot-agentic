@@ -5,7 +5,7 @@
 Scrub secrets from tool **args dicts** before execute — sensitive key names
 and `Bearer` / `sk-` string values become `[REDACTED]`.
 
-Works with **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro** agent loops.
+Works with **GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro** agent loops.
 
 Distinct from:
 

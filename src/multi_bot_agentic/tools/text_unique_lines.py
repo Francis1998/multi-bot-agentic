@@ -3,7 +3,7 @@
 Agents often need to dedupe noisy logs or candidate lists without sorting.
 This tool keeps the first occurrence of each line (optionally stripped for
 comparison), preserves original line endings, and never executes code or
-makes network requests. Safe for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+makes network requests. Safe for GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro workers.
 
 Arguments may be supplied separately or in one ``text`` value split on

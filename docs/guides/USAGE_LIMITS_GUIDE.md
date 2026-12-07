@@ -334,7 +334,7 @@ prints it as JSON (keys sorted):
 | `cost.usd` | The call's cost, or `null` when unpriced |
 | `cost.source` | `provider` (reported by the provider), `price_table`, or `unpriced` |
 | `cost.rate` | Applied USD-per-1M rates, their `source`, `effective_from`, and the day the built-in price was `verified` (`null` for price-file entries) |
-| `cost.notes` | Why a call is unpriced, or what the computation assumed (long-context rates, cached tokens priced at the input rate) |
+| `cost.notes` | Why a call is unpriced, what the computation assumed (long-context rates, cached tokens priced at the input rate), or the model's lifecycle (a deprecated model id) |
 | `priced_at` | UTC day whose prices applied. Payloads hold no wall-clock time (the event's own timestamp does), so fake-provider logs stay deterministic |
 | `totals` | The run's running totals after this call, for reading the log; the runner sums `usage` and `cost.usd` instead |
 
@@ -372,16 +372,17 @@ which its top-level `usage` leaves out.
 
 ## Price table
 
-USD per 1M tokens at the Standard tier, verified on 2026-11-26. Only model ids the adapters document are listed:
+USD per 1M tokens at the Standard tier, verified on 2026-12-06. Only model ids the adapters document are listed:
 
 | Model | Input | Cached input | Output | Notes | Source |
 | --- | --- | --- | --- | --- | --- |
 | `gpt-6.2-sol` | $2.00 | $0.10 | $10.00 | More than 272,000 input tokens: 2x input and cached, 1.5x output for the whole request | [OpenAI pricing](https://developers.openai.com/api/docs/pricing) |
 | `gpt-6.2-astra` | $8.00 | $0.40 | $40.00 | Same long-context rule | [OpenAI pricing](https://developers.openai.com/api/docs/pricing) |
 | `gemini-4-neon` | $3.00 | $0.15 | $15.00 | Paid tier only | [Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon) |
-| `gemini-4-hydrogen` | $1.50 | n/a | $7.50 | Paid-tier rates (the free tier is not billed) | [Gemini changelog](https://aistudio.google.com/docs/changelog) |
-| `gemini-4-carbon` | $2.00, then $4.00 | n/a | $10.00, then $20.00 | Introductory price through 2026-11-30; list price from 2026-12-01 (by the call's UTC day) | [Gemini changelog](https://aistudio.google.com/docs/changelog) |
-| `kimi-k3.1-pro` | $2.00 | n/a | $10.00 | | [Kimi K3.1 Pro pricing](https://www.kimi.ai/resources/kimi-k3-1-pro-pricing) |
+| `gemini-4-hydrogen` | $1.50 | $0.075 | $7.50 | Paid-tier rates (the free tier is not billed); implicit caching only | [Gemini pricing](https://aistudio.google.com/docs/pricing) |
+| `gemini-4-carbon` | $2.00, then $4.00 | n/a, then $0.20 | $10.00, then $20.00 | Introductory price through 2026-11-30; list price from 2026-12-01 (by the call's UTC day) | [Gemini pricing](https://aistudio.google.com/docs/pricing) |
+| `gemini-4-argon` | $4.00 from 2026-12-01 | $0.20 | $20.00 | Deprecated 2026-12-01; from 2026-12-15 Google serves it with `gemini-4-carbon` at the same rates. Every priced call carries that note in `cost.notes`; calls before 2026-12-01 are unpriced | [Gemini changelog](https://aistudio.google.com/docs/changelog) |
+| `kimi-k3.1-pro` | $2.00 | $0.20 | $10.00 | Cache hits; new cache writes cost the input rate (5-minute TTL) | [Kimi K3.1 Pro pricing](https://www.kimi.ai/resources/kimi-k3-1-pro-pricing) |
 | `fake` | $0 | $0 | $0 | The offline fake provider is never billed | |
 
 - **Unpriced models** (for example the Gemini default `gemini-3.8-flash`, `gpt-6.1-terra`, `gpt-6-luna`,
@@ -406,8 +407,9 @@ optional:
 }
 ```
 
-An entry from the file replaces the built-in entry of the same model entirely (including its long-context rule).
-`run`, `resume`, and `fork` refuse an unreadable file or an invalid entry with exit code 2 before anything is
+An entry from the file replaces the built-in entry of the same model entirely (including its long-context rule),
+except for its lifecycle note: an entry for the deprecated `gemini-4-argon` still records the deprecation in
+`cost.notes`. `run`, `resume`, and `fork` refuse an unreadable file or an invalid entry with exit code 2 before anything is
 written.
 
 ## Python API
@@ -639,7 +641,12 @@ fork inherited is counted once, in its source run. A fork's `running` totals are
 the run totals.
 
 **Which day's price applies?** The UTC day of the call, recorded as `priced_at`. Gemini 4 Carbon calls on
-2026-11-30 are priced at $2 / $10, from 2026-12-01 at $4 / $20.
+2026-11-30 are priced at $2 / $10, from 2026-12-01 at $4 / $20 with $0.20 cached input.
+
+**Is the deprecated `gemini-4-argon` priced?** Yes, from 2026-12-01, at the Standard rates it shares with Gemini 4
+Carbon. Google keeps serving it through 2026-12-15 and then routes its requests to `gemini-4-carbon` at Carbon rates,
+so the bill doesn't change, and each call's `cost.notes` says so. Switch to `gemini-4-carbon` or `gemini-4-neon`
+([Configuration › Model lifecycle](../CONFIGURATION.md#model-lifecycle)).
 
 ## How the demo was recorded
 

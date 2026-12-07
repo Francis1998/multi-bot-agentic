@@ -2,14 +2,20 @@
 
 Guides, catalogs, and docstrings used to say a tool or advisor "works with
 GPT-5.5 / Claude Sonnet 4.6 / Gemini 3.x / Kimi K2" long after the adapters
-moved to GPT-6.1 Sol, Claude Opus 5.5, Gemini 4 Argon / 3.8 Flash, and Kimi
-K3.1 Pro. Tool guides legitimately use old model names as *sample data* (CSV
-rows, YAML lists, sorted lines), so this guard only flags retired names that
-appear inside a model list, e.g. ``GPT-5.5 / Claude ...`` or ``..., or Kimi K2``.
+moved on, and later "GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1
+Pro" after GPT-6.2 Astra superseded GPT-6 Astra (2026-11-17) and Google deprecated
+Gemini 4 Argon (2026-12-01). Tool guides legitimately use old model names as
+*sample data* (CSV rows, YAML lists, sorted lines), so this guard only flags
+retired names that appear inside a model list, e.g. ``GPT-5.5 / Claude ...`` or
+``..., or Kimi K2``.
 
-Superseded models count as retired too: Claude Fable 5.2 replaced Fable 5.1, and
-the Kimi K2 series closed to new users on 2026-10-31 (verified 2026-11-12). Model
-IDs are matched with or without backticks, e.g. ``claude-haiku-5-5, claude-fable-5-1``.
+Superseded and deprecated models count as retired too: Claude Fable 5.2 replaced
+Fable 5.1, the Kimi K2 series closed to new users on 2026-10-31, Gemini 4 Argon is
+served by Gemini 4 Carbon from 2026-12-15, Gemini 2.5 Pro and 2.5 Flash are routed
+to 3.8 Flash and 3.5 Flash-Lite, and Claude Sonnet 4.5 retired on 2026-11-30
+(verified 2026-12-06). Model IDs are matched with or without backticks, e.g.
+``claude-haiku-5-5, claude-fable-5-1``. Migration notes that name a retired model
+outside a list stay legal.
 
 Docs that state a provider's default model (the README and Configuration model-stack
 tables, the Quickstart, ``.env.example``, and "``<model>`` by default" sentences) must
@@ -32,9 +38,10 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 
 _RETIRED = (
-    r"(?:GPT-5\.\d|GPT-4o|Claude\s+(?:Sonnet|Opus)\s+4\.\d|Sonnet\s+4\.6"
-    r"|Fable\s+5\.1\b|claude-fable-5-1\b"
-    r"|Kimi\s+K2(?:\.\d+)?\b|kimi-k2[\w.-]*|Gemini\s+2\.5)"
+    r"(?:GPT-5\.\d|GPT-4o|GPT-6\s+Astra\b|Claude\s+(?:Sonnet|Opus)\s+4\.\d|Sonnet\s+4\.6"
+    r"|Fable\s+5\.1\b|claude-fable-5-1\b|claude-(?:sonnet|opus)-4-5\b"
+    r"|Kimi\s+K2(?:\.\d+)?\b|kimi-k2[\w.-]*|Gemini\s+2\.5|gemini-2\.5-(?:pro|flash)\b(?!-lite)"
+    r"|Gemini\s+4\s+Argon\b|gemini-4-argon\b)"
 )
 _FAMILY = r"(?:GPT|Claude|Sonnet|Opus|Fable|Gemini|Kimi|gpt-|claude-|gemini-|kimi-)"
 _JOIN = r"[*`]*\s*(?:/|,)\s*(?:or\s+|and\s+)?[*`]*\s*"
@@ -85,6 +92,22 @@ def test_superseded_models_are_flagged_in_id_lists() -> None:
     assert RETIRED_IN_MODEL_LIST.search("GPT-6 Astra / Kimi K2.7 Code")
     assert not RETIRED_IN_MODEL_LIST.search("`claude-fable-5-2` supersedes `claude-fable-5-1`.")
     assert not RETIRED_IN_MODEL_LIST.search("`claude-opus-5-5`, `claude-fable-5-2`, `claude-sonnet-5-5`")
+
+
+def test_lifecycle_changes_of_2026_12_06_are_flagged_in_model_lists() -> None:
+    """Gemini 4 Argon, GPT-6 Astra, Gemini 2.5 Pro/Flash, and Claude 4.5 ids are flagged in lists, not in notes."""
+    assert RETIRED_IN_MODEL_LIST.search("GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro")
+    assert RETIRED_IN_MODEL_LIST.search("Works with GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Carbon /")
+    assert RETIRED_IN_MODEL_LIST.search(
+        "`gemini-4-carbon` (strongest reasoning), `gemini-4-argon`, `gemini-3.5-flash-lite`"
+    )
+    assert RETIRED_IN_MODEL_LIST.search("`gemini-2.5-pro`, `gemini-3.8-flash`")
+    assert RETIRED_IN_MODEL_LIST.search("claude-opus-5-5, claude-sonnet-4-5-20250929")
+    assert not RETIRED_IN_MODEL_LIST.search("GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro")
+    assert not RETIRED_IN_MODEL_LIST.search("`gemini-3.8-flash`, `gemini-2.5-flash-lite`")
+    assert not RETIRED_IN_MODEL_LIST.search(
+        "Gemini 4 Argon (`gemini-4-argon`) is deprecated: from 2026-12-15 Google serves it with `gemini-4-carbon`."
+    )
 
 
 def test_no_retired_model_lists_in_prose() -> None:

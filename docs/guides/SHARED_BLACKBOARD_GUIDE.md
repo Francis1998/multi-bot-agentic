@@ -2,7 +2,7 @@
 
 ![Shared blackboard demo](../../assets/demo/shared-blackboard.gif)
 
-Bounded in-process key/value board for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro multi-bot crews.
+Bounded in-process key/value board for GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro multi-bot crews.
 
 ## Why
 

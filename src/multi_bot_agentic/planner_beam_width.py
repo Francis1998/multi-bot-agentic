@@ -3,7 +3,7 @@
 Caps planner beam width with HITL bands. Distinct from
 ``DebateRoundLimiter`` and ``PlannerReplanBudgetLimiter``.
 Fills a gap vs AutoGen / CrewAI / LangGraph planner beam-width
-controls. Works with GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+controls. Works with GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro. Never performs network I/O.
 """
 

@@ -2,7 +2,7 @@
 
 Agents often need to convert Unicode domain labels to ASCII (xn--) and back.
 Models invent Punycode. This tool uses the stdlib ``encodings.idna`` codec
-with no network access. Safe for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+with no network access. Safe for GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro workers.
 """
 

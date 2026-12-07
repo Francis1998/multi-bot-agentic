@@ -5,7 +5,7 @@ responses, filenames, or user input that combines composed and decomposed
 code points. Normalizing in-model is unreliable. This tool applies stdlib
 :func:`unicodedata.normalize` with NFC, NFD, NFKC, or NFKD on bounded input
 and returns the normalized text plus the form used. It never executes code and
-never makes network requests. Safe for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon
+never makes network requests. Safe for GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon
 / Kimi K3.1 Pro workers.
 """
 

@@ -20,19 +20,44 @@ cp .env.example .env
 
 ## Current Model Stack
 
-Defaults and model lists were verified against the providers' documentation on 2026-11-19. Override any default
+Defaults and model lists were verified against the providers' documentation on 2026-12-06. Override any default
 with the environment variables below. For prices, see each provider's pricing page; the models added on
-2026-11-19 are summarized in [GPT-6.2 and Gemini 4 Neon](#gpt-62-and-gemini-4-neon).
+2026-11-19 are summarized in [GPT-6.2 and Gemini 4 Neon](#gpt-62-and-gemini-4-neon), and deprecated or retired models
+in [Model lifecycle](#model-lifecycle).
 
 | Provider | Default here | Other current models | Notes |
 | --- | --- | --- | --- |
 | OpenAI ([models](https://developers.openai.com/api/docs/models)) | `gpt-6.2-sol` | `gpt-6.2-astra` (flagship for the hardest work), `gpt-6.1-terra` (fast), `gpt-6-luna` (fastest, lowest cost). GPT-6.2 (released 2026-11-17) supersedes `gpt-6.1-sol` and `gpt-6-astra`, which stay available | Reasoning models: the adapter calls Chat Completions with `max_completion_tokens` (default 32768, which covers reasoning and visible output; set it with `OPENAI_MAX_COMPLETION_TOKENS`) and no `temperature`/`top_p`, reasoning effort, or native tools |
 | Anthropic via Claude Code CLI ([models](https://platform.claude.com/docs/en/models/overview)) | the CLI's own setting | `claude-opus-5-5` (recommended starting point), `claude-fable-5-2` (demanding reasoning and long-horizon agentic work), `claude-sonnet-5-5`, `claude-haiku-5-5` | Choose one with `CLAUDE_CODE_COMMAND="claude -p --model claude-opus-5-5"` (keep `-p`, print mode). `claude-fable-5-2` (released 2026-11-09) supersedes Fable 5.1 and requires 30-day data retention ([Fable 5.2](https://platform.claude.com/docs/en/models/fable-5-2/overview)) |
-| Google Gemini ([models](https://aistudio.google.com/docs/models)) | `gemini-3.8-flash` | `gemini-4-hydrogen` (fast agentic model, Google's recommended upgrade from 3.8 Flash), `gemini-4-neon` (frontier-level quality with fast task completion, between Hydrogen and Carbon, paid tier only), `gemini-4-carbon` (strongest reasoning, paid tier only), `gemini-4-argon` (efficient frontier reasoning, paid tier only), `gemini-3.5-flash-lite` (fastest, lowest cost) | `generateContent` API. Gemini 4 models share one 1,048,576-token window for input, thinking, and output. See [Gemini default](#gemini-default) |
+| Google Gemini ([models](https://aistudio.google.com/docs/models)) | `gemini-3.8-flash` | `gemini-4-hydrogen` (fast agentic model, Google's recommended upgrade from 3.8 Flash), `gemini-4-neon` (frontier-level quality with fast task completion, between Hydrogen and Carbon, paid tier only), `gemini-4-carbon` (strongest reasoning, paid tier only), `gemini-3.5-flash-lite` (fastest, lowest cost) | `generateContent` API. Gemini 4 models share one 1,048,576-token window for input, thinking, and output. See [Gemini default](#gemini-default). Gemini 4 Argon is deprecated: see [Model lifecycle](#model-lifecycle) |
 | Kimi / Moonshot ([models](https://platform.kimi.ai/docs/models.md), [parameters](https://platform.kimi.ai/docs/api/models-overview.md)) | `kimi-k3.1-pro` | `kimi-k3.1-pro-highspeed` (same model, about 2-3× faster), `kimi-k3` (previous-generation flagship) | The K3 series fixes `temperature`/`top_p`/`n`/penalties and always reasons, so none of those are sent. `KIMI_MAX_COMPLETION_TOKENS` sets the budget (default 32768). The K2 series closed to new users on 2026-10-31 and retires by the end of December 2026 |
 
 If you override `OPENAI_MODEL` with an older model whose output limit is below 32768 tokens, lower
 `OPENAI_MAX_COMPLETION_TOKENS` to match. For example, `gpt-4o` documents a 16384-token output limit.
+
+### Model lifecycle
+
+Deprecations and retirements that affect model names you may still have configured, verified on 2026-12-06 against
+the [Gemini API changelog](https://aistudio.google.com/docs/changelog),
+[Gemini deprecations](https://aistudio.google.com/docs/deprecations),
+[Claude model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations), and
+[Kimi K3.1 Pro pricing](https://www.kimi.ai/resources/kimi-k3-1-pro-pricing):
+
+| Model | Status | Use instead | In this project |
+| --- | --- | --- | --- |
+| `gemini-4-argon` | Deprecated 2026-12-01. From 2026-12-15 it can no longer be selected in Google AI Studio, and every API request to it is served by `gemini-4-carbon` at Carbon rates, with the same API schema and rate limits | `gemini-4-carbon` (Google's direct replacement) or `gemini-4-neon` (faster responses and lower per-turn token spend) | `GEMINI_MODEL=gemini-4-argon` keeps working. It is priced at the $4 / $20 / $0.20-cached Standard rates that Argon and Carbon have shared since 2026-12-01, so `--max-cost-usd` stays enforceable, and each call's cost records the deprecation as a note |
+| `gemini-2.5-pro` | Deprecated. Since 2026-12-01 requests are routed to `gemini-3.8-flash` at 3.8 Flash rates | `gemini-3.8-flash`, the default here | Unpriced, like 3.8 Flash ([Usage Limits](#usage-limits)) |
+| `gemini-2.5-flash` | Deprecated. Since 2026-12-01 requests are routed to `gemini-3.5-flash-lite` at Flash-Lite rates; `gemini-2.5-flash-lite` is not deprecated | `gemini-3.5-flash-lite` | Unpriced |
+| `claude-sonnet-4-5` (`claude-sonnet-4-5-20250929`) | Retired 2026-11-30: requests fail | `claude-sonnet-5-5` | Update a `CLAUDE_CODE_COMMAND` that passes `--model claude-sonnet-4-5` |
+| `claude-opus-4-5` (`claude-opus-4-5-20251101`) | Deprecated; retires from the Claude API on 2027-01-22 | `claude-opus-5-5` | Same |
+| Kimi K2.6 and Kimi K2.7 Code | Retire at the end of December 2026; Moonshot no longer lists K2.5 or the legacy K2 | `kimi-k3.1-pro`, the default here | Only the K3 series is documented here |
+
+Google asks Argon users to review `thinking_level`, `max_output_tokens`, and client timeouts before 2026-12-15:
+Gemini 4 Carbon can spend more thinking tokens per request, which raises output-token spend and latency. The Gemini
+adapter sends neither `thinkingConfig` nor `maxOutputTokens`, so Carbon thinks at its default level (`medium`). The
+levers here are a run's usage limits (`--max-output-tokens`, `--max-cost-usd`; see [Usage Limits](#usage-limits)) and
+`MULTIBOT_TIMEOUT_SECONDS`, whose default of 30 seconds is far below the 20-minute client timeout Google recommends for
+Gemini 4 `generateContent` calls.
 
 ### GPT-6.2 and Gemini 4 Neon
 
@@ -92,7 +117,7 @@ the official docs on 2026-11-12, and the GPT-6.2 and Gemini 4 Neon rules on 2026
 | --- | --- | --- |
 | OpenAI GPT-6.2 and GPT-6 | GPT-6.2 Astra and Sol reject reasoning effort `none` (OpenAI's migration advice: use `low` instead of `none` or `minimal`), never take `temperature`, `top_p`, `logprobs`, or `top_logprobs` on Chat Completions, and require the Responses API for tool calling, although they support Chat Completions ([GPT-6.2 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra)). On GPT-6, when reasoning effort is not `none`, remove `temperature`, `top_p`, and `top_logprobs` (and `logprobs` on Chat Completions). `gpt-6.1-sol` and `gpt-6-astra` support only `low`..`max`. `gpt-6.1-terra` and `gpt-6-luna` accept `temperature` only with `reasoning_effort: none` ([GPT-6 guide](https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra.md)) | Sends only `model`, `messages`, and `max_completion_tokens` to Chat Completions: no reasoning effort (each model keeps its default), no sampling parameters, and no native `tools`. The tool catalog is part of the prompt, and the model answers with `TOOL:` text |
 | Anthropic Claude 5.5 and Fable 5.2 | A non-default `temperature`, `top_p`, or `top_k` returns 400. Since API version 2026-10-21, any of them returns 400 on every model. Use `output_config.effort` instead; Fable 5.2 and Opus 5.5 always think ([thinking](https://platform.claude.com/docs/en/build-with-claude/thinking.md), [effort](https://platform.claude.com/docs/en/build-with-claude/effort.md)) | The Claude Code CLI adapter runs only the configured command (for example `claude -p --model claude-opus-5-5`) and adds no flags of its own |
-| Google Gemini 4 and 3.x | Remove `temperature`, `top_p`, and `top_k`; if provided, they are ignored. Thinking is on by default and set with `thinkingConfig.thinkingLevel`: Hydrogen and Neon default to `high` and add `xhigh`, while Carbon, Argon, and 3.8 Flash default to `medium`. Gemini 4 and 3.8 Flash reject `minimal` ([Hydrogen migration](https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen#migrate-from-gemini-3-8-flash), [Neon migration](https://aistudio.google.com/docs/whats-new-gemini-4-neon#migration-checklist), [thinking levels](https://aistudio.google.com/docs/thinking#thinking-levels), [Gemini 3 guide](https://aistudio.google.com/docs/gemini-3.md)) | Sends only `contents`, with no `generationConfig`, so each model keeps its default thinking level |
+| Google Gemini 4 and 3.x | Remove `temperature`, `top_p`, and `top_k`; if provided, they are ignored. Thinking is on by default and set with `thinkingConfig.thinkingLevel`: Hydrogen and Neon default to `high` and add `xhigh`, while Carbon and 3.8 Flash default to `medium`. Gemini 4 and 3.8 Flash reject `minimal` ([Hydrogen migration](https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen#migrate-from-gemini-3-8-flash), [Neon migration](https://aistudio.google.com/docs/whats-new-gemini-4-neon#migration-checklist), [thinking levels](https://aistudio.google.com/docs/thinking#thinking-levels), [Gemini 3 guide](https://aistudio.google.com/docs/gemini-3.md)) | Sends only `contents`, with no `generationConfig`, so each model keeps its default thinking level |
 | Kimi K3 series (`kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k3`) | `temperature` is fixed at 1.0 (any other value errors), as are `top_p`, `n`, and penalties. Use top-level `reasoning_effort` (`low`/`high`/`max`, default `max`) ([parameters](https://platform.kimi.ai/docs/api/models-overview.md)) | Sends only `model`, `messages`, and `max_completion_tokens` |
 
 ## Provider Commands
@@ -248,10 +273,11 @@ A limit is checked before each model call and after it; a breach stops the run i
 checkpoint (exit code 5). The limits are recorded in the run: `resume` and `fork` keep them, a `--max-*` flag replaces
 one, and `--reset-usage-limits` drops them. `resume` with a higher limit continues where the run stopped.
 
-Costs come from a built-in price table (USD per 1M tokens, Standard tier, verified 2026-11-26): `gpt-6.2-sol` $2 /
+Costs come from a built-in price table (USD per 1M tokens, Standard tier, verified 2026-12-06): `gpt-6.2-sol` $2 /
 $0.10 cached / $10, `gpt-6.2-astra` $8 / $0.40 / $40 (both 2x input and 1.5x output above 272K input tokens),
-`gemini-4-neon` $3 / $0.15 / $15, `gemini-4-hydrogen` $1.50 / $7.50, `gemini-4-carbon` $2 / $10 through 2026-11-30
-and $4 / $20 from 2026-12-01, and `kimi-k3.1-pro` $2 / $10. Claude Code reports its own cost with
+`gemini-4-neon` $3 / $0.15 / $15, `gemini-4-hydrogen` $1.50 / $0.075 / $7.50, `gemini-4-carbon` $2 / $10 through
+2026-11-30 and $4 / $0.20 / $20 from 2026-12-01 (the deprecated `gemini-4-argon` costs the same from that day, and its
+calls record a deprecation note), and `kimi-k3.1-pro` $2 / $0.20 / $10. Claude Code reports its own cost with
 `--output-format json` (add it to `CLAUDE_CODE_COMMAND`; plain-text output reports no usage). Other models, including
 the Gemini default `gemini-3.8-flash`, are unpriced until `MULTIBOT_PRICES_FILE` adds them:
 

@@ -8,7 +8,7 @@ Agent toolkits (LangChain tools, CrewAI helpers, OpenAI/Anthropic agent demos)
 routinely exchange tab-separated spreadsheets for model handoffs. Pasting TSV
 into prompts is error-prone (ragged columns, mixed line endings, stray blank
 rows). **multi-bot-agentic** includes `tsv_format` as a deterministic,
-allowlisted formatter that is safe for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+allowlisted formatter that is safe for GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro workers.
 
 ## Usage
