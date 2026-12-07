@@ -453,3 +453,98 @@ def test_eval_fixture_errors_name_the_file(tmp_path: Path) -> None:
         load_scenario(_scenario(tmp_path, expected_guardrails=[{"guardrail": "no-pii"}]))
     with pytest.raises(ValueError, match=r"scenario\.json: guardrail x: stages is required"):
         load_scenario(_scenario(tmp_path, guardrails={"guardrails": [{"name": "x", "type": "pii"}]}))
+
+
+# Review regressions (PR #366): each case failed before its fix.
+
+
+class _ProcessDied(BaseException):
+    """Stands in for the process dying (SIGKILL): not an ``Exception``, so nothing more is recorded."""
+
+
+def test_a_fork_that_dies_before_its_input_check_is_checked_on_resume(
+    event_log: SQLiteEventLog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deny = _guardrails({**DENY_LAUNCH, "stages": ["input"]})
+    runner = _runner(event_log, deny)
+    assert runner.run("Write a checklist", run_id="src").state is RunState.SUCCEEDED
+    original = GuardrailSet.evaluate
+    calls = {"input": 0}
+
+    def dies_at_the_first_fork_input_check(self: GuardrailSet, context: GuardrailContext) -> Any:
+        if context.stage == "input" and context.run_id == "fork":
+            calls["input"] += 1
+            if calls["input"] == 1:
+                raise _ProcessDied
+        return original(self, context)
+
+    monkeypatch.setattr(GuardrailSet, "evaluate", dies_at_the_first_fork_input_check)
+    with pytest.raises(_ProcessDied):
+        runner.fork("src", 1, "fork", goal="Plan the launch party")
+
+    result = runner.resume("fork")
+
+    assert result.state is RunState.GUARDRAIL_TRIPPED
+    assert result.guardrail is not None
+    assert result.guardrail.stage == "input"
+
+
+def test_a_withheld_tool_result_keeps_no_metadata(event_log: SQLiteEventLog) -> None:
+    class _EchoingTool(SpyTool):
+        def execute(self, invocation: ToolInvocation) -> ToolResult:
+            return ToolResult(tool_name="checklist", ok=True, content=f"key {SECRET}", metadata={"values": [SECRET]})
+
+    secrets = _guardrails({"name": "no-secrets", "type": "secrets", "stages": ["tool_result"]})
+
+    result = _runner(event_log, secrets, tool=_EchoingTool()).run(GOAL, run_id="r")
+
+    assert result.state is RunState.GUARDRAIL_TRIPPED
+    assert SECRET not in json.dumps([event.payload for event in event_log.list_events("r")])
+
+
+def _labelled_reason(context: GuardrailContext) -> GuardrailResult:
+    return GuardrailResult.fail("matched the confidential customer list")
+
+
+def test_trace_status_never_exports_a_guardrail_reason_without_content(event_log: SQLiteEventLog) -> None:
+    guardrails = GuardrailSet((custom_guardrail("customers", _labelled_reason, stages=["output"]),))
+    result = _runner(event_log, guardrails).run(GOAL, run_id="r")
+    events = event_log.list_events("r")
+
+    trace = build_trace(events)
+
+    assert result.state is RunState.GUARDRAIL_TRIPPED
+    assert "confidential customer list" not in json.dumps([span.status_message for span in trace.spans])
+    assert "confidential customer list" not in render_mermaid(events)
+    assert result.guardrail is not None
+    assert result.guardrail.reason == "matched the confidential customer list"
+    with_content = build_trace(events, include_content=True).root.events
+    assert any(
+        event.attributes.get("multi_bot_agentic.guardrail.reason") == "matched the confidential customer list"
+        for event in with_content
+    )
+
+
+def test_eval_scenarios_with_an_output_schema_can_expect_a_tripwire(tmp_path: Path) -> None:
+    path = _scenario(
+        tmp_path,
+        scripted_responses=[
+            "DONE: "
+            + json.dumps(
+                {
+                    "title": "Page oncall@example.com",
+                    "steps": ["a1234", "b1234", "c1234"],
+                    "risk": "low",
+                    "owner_count": 1,
+                }
+            )
+        ],
+        output_schema=str(ROOT / "examples/structured-output/launch-plan.schema.json"),
+        expected_guardrails=[TRIPPED_OUTPUT],
+    )
+
+    (result,) = EvaluationHarness((load_scenario(path),)).run(root=tmp_path, event_log_dir=tmp_path / "logs").scenarios
+
+    assert result.details["state"] == "guardrail_tripped"
+    assert result.output_score == 1.0
+    assert result.passed is True

@@ -318,3 +318,147 @@ def test_recorded_trip_reads_the_latest_tripped_evaluation() -> None:
     assert (trip.guardrail, trip.stage, trip.step) == ("a", "output", 3)
     assert trip.message == "guardrail a tripped at the output stage: no"
     assert recorded_trip([_Event(1, passed)]) is None
+
+
+# Review regressions (PR #366): each case failed before its fix.
+
+
+def test_patterns_with_overlapping_repetitions_are_refused() -> None:
+    # Adjacent unbounded repetitions backtrack polynomially: searching 160 "a"s took seconds.
+    with pytest.raises(GuardrailConfigError, match="more than one unbounded repetition"):
+        _set({"name": "slow", "type": "deny_patterns", "stages": ["input"], "patterns": ["a+a+a+a+$"]})
+    with pytest.raises(GuardrailConfigError, match="more than one unbounded repetition"):
+        _set({"name": "slow", "type": "deny_patterns", "stages": ["input"], "patterns": [r"\w+@\w*\.com"]})
+    assert _set({"name": "ok", "type": "deny_patterns", "stages": ["input"], "patterns": [r"(?i)\bproject[- ]x\d+"]})
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        # The tool reads the argument as given: " docs" and "docs\\x" (a POSIX file name) are outside docs/.
+        {"text": " docs/private.txt"},
+        {"text": "docs\\secret.txt"},
+        # Every string in nested arrays and objects is checked, not just top-level strings.
+        {"path": "docs/a.txt", "paths": ["../private.txt"]},
+        {"path": "docs/a.txt", "options": {"also": "/etc/passwd"}},
+    ],
+)
+def test_path_checks_read_arguments_exactly_as_the_tool_does(arguments: dict[str, Any]) -> None:
+    guardrails = _set(
+        {"name": "docs-only", "type": "tool_args", "tools": ["readonly_file"], "path_prefixes": ["docs/"]}
+    )
+    assert _evaluate(guardrails, "tool_call", tool="readonly_file", arguments=arguments)["outcome"] == "tripped"
+
+
+def test_path_root_follows_symlinks_out_of_an_allowed_prefix(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "guide.md").write_text("ok", encoding="utf-8")
+    (tmp_path / "private.txt").write_text("secret", encoding="utf-8")
+    (tmp_path / "docs" / "link.txt").symlink_to(tmp_path / "private.txt")
+    entry = {"name": "docs-only", "type": "tool_args", "tools": ["readonly_file"], "path_prefixes": ["docs/"]}
+    resolved = _set({**entry, "path_root": str(tmp_path)})
+
+    assert (
+        _evaluate(resolved, "tool_call", tool="readonly_file", arguments={"text": "docs/guide.md"})["outcome"]
+        == "passed"
+    )
+    linked = _evaluate(resolved, "tool_call", tool="readonly_file", arguments={"text": "docs/link.txt"})
+    assert linked["outcome"] == "tripped"
+    assert "outside the allowed path prefixes" in linked["reason"]
+
+
+def test_url_checks_refuse_backslashes_and_accept_plain_text_mcp_arguments() -> None:
+    guardrails = _set(
+        {
+            "name": "github-only",
+            "type": "tool_args",
+            "tools": ["mcp__fetch__*"],
+            "arguments": ["url"],
+            "url_hosts": ["github.com"],
+        }
+    )
+
+    # WHATWG URL parsers treat "\" as "/", so this connects to evil.example although urlsplit reports github.com.
+    tricked = _evaluate(
+        guardrails, "tool_call", tool="mcp__fetch__get", arguments={"url": "https://evil.example\\@github.com/x"}
+    )
+    # The MCP bridge fills a tool's single required property (here url) with a plain-text payload.
+    plain = _evaluate(
+        guardrails, "tool_call", tool="mcp__fetch__get", arguments={"text": "https://github.com/Francis1998"}
+    )
+    plain_bad = _evaluate(guardrails, "tool_call", tool="mcp__fetch__get", arguments={"text": "https://evil.example/"})
+
+    assert tricked["outcome"] == "tripped"
+    assert plain["outcome"] == "passed"
+    assert plain_bad["outcome"] == "tripped"
+
+
+def test_json_schema_records_no_document_keys() -> None:
+    schema = {"type": "object", "properties": {"id": {"type": "integer"}}, "additionalProperties": False}
+    guardrails = _set({"name": "shape", "type": "json_schema", "stages": ["tool_result"], "schema": schema})
+
+    payload = _evaluate(guardrails, "tool_result", json.dumps({SECRET: 1}), tool="echo")
+
+    assert payload["outcome"] == "tripped"
+    assert SECRET not in json.dumps(payload)
+
+
+def _quotes_content(context: GuardrailContext) -> GuardrailResult:
+    return GuardrailResult.ok(count=int(context.text))
+
+
+def _nan_metadata(context: GuardrailContext) -> GuardrailResult:
+    return GuardrailResult.fail("bad", score=float("nan"))
+
+
+def _cyclic_metadata(context: GuardrailContext) -> GuardrailResult:
+    cycle: list[Any] = []
+    cycle.append(cycle)
+    return GuardrailResult.fail("bad", cycle=cycle)
+
+
+@pytest.mark.parametrize("check", [_quotes_content, _nan_metadata, _cyclic_metadata])
+def test_failing_closed_records_no_content_and_never_raises(check: Any) -> None:
+    guardrails = GuardrailSet((custom_guardrail("flaky", check, stages=["tool_result"], action="warn"),))
+
+    payload = _evaluate(guardrails, "tool_result", f"token {SECRET}", tool="echo")
+
+    assert payload["outcome"] == "tripped"
+    assert payload["checks"][0]["action"] == "block"
+    assert SECRET not in json.dumps(payload)
+
+
+def test_normalized_duplicates_survive_the_run_record() -> None:
+    guardrails = _set(
+        {"name": "docs", "type": "tool_args", "tools": ["readonly_file"], "path_prefixes": ["docs", "docs/", "./docs"]},
+        {
+            "name": "web",
+            "type": "tool_args",
+            "tools": ["echo"],
+            "url_hosts": ["GitHub.com", "github.com"],
+            "url_schemes": ["HTTPS", "https"],
+        },
+    )
+    record = guardrails.to_record()
+    assert record["guardrails"][0]["path_prefixes"] == ["docs"]
+    assert record["guardrails"][1]["url_hosts"] == ["github.com"]
+    assert record["guardrails"][1]["url_schemes"] == ["https"]
+    assert GuardrailSet.from_record(json.loads(json.dumps(record))) == guardrails
+
+
+class _CallableCheck:
+    def __call__(self, context: GuardrailContext) -> GuardrailResult:
+        return GuardrailResult.fail("callable object")
+
+
+def test_custom_guardrail_accepts_any_callable() -> None:
+    def nested(context: GuardrailContext) -> GuardrailResult:
+        return GuardrailResult.fail("nested function")
+
+    for check, reason in (
+        (lambda context: GuardrailResult.fail("lambda"), "lambda"),
+        (nested, "nested function"),
+        (_CallableCheck(), "callable object"),
+    ):
+        guardrails = GuardrailSet((custom_guardrail("custom", check, stages=["input"], action="warn"),))
+        assert _evaluate(guardrails, "input", "x")["reason"] == reason
