@@ -17,7 +17,7 @@ from multi_bot_agentic.llm.gemini import GeminiAdapter
 from multi_bot_agentic.llm.kimi import KimiAdapter
 from multi_bot_agentic.llm.openai import OpenAIAdapter
 from multi_bot_agentic.models import ModelRequest, Observation, Usage
-from multi_bot_agentic.pricing import PriceTable, PriceTableError, price_call
+from multi_bot_agentic.pricing import ModelPrice, PriceRate, PriceTable, PriceTableError, price_call
 from multi_bot_agentic.usage import parse_openai_usage
 
 REQUEST = ModelRequest(goal="Ship v2", observations=(Observation(source="user", content="Ship v2"),))
@@ -189,7 +189,7 @@ def test_price_table_prices_cached_input_and_long_context() -> None:
 
     # 200 x $2 + 1000 x $0.10 + 300 x $10 per 1M tokens.
     assert short.usd == pytest.approx(0.0035)
-    assert short.rate["verified"] == "2026-11-26"
+    assert short.rate["verified"] == "2026-12-06"
     # More than 272K input tokens: 2x input ($16) and 1.5x output ($60).
     assert long.usd == pytest.approx(300_000 * 16e-6 + 1000 * 60e-6)
     assert long.notes == ("long-context rates: more than 272,000 input tokens",)
@@ -202,6 +202,44 @@ def test_gemini_4_carbon_price_is_effective_dated() -> None:
 
     assert (before.usd, after.usd) == (12.0, 24.0)
     assert after.rate["effective_from"] == "2026-12-01"
+
+
+@pytest.mark.parametrize(
+    ("model", "input_rate", "cached_rate"),
+    [("gemini-4-carbon", 4.00, 0.20), ("gemini-4-hydrogen", 1.50, 0.075), ("kimi-k3.1-pro", 2.00, 0.20)],
+)
+def test_cache_hits_are_priced_at_the_published_cached_input_rate(
+    model: str, input_rate: float, cached_rate: float
+) -> None:
+    """Gemini 4 implicit cache hits (durable for up to 12 hours since 2026-12-04) and Kimi cache hits are cheap."""
+
+    usage = Usage(input_tokens=1_000_000, output_tokens=0, cached_input_tokens=400_000)
+    cost = price_call(usage, model=model, provider_cost=None, table=PriceTable(), on=date(2026, 12, 6))
+
+    assert cost.usd == pytest.approx(0.6 * input_rate + 0.4 * cached_rate)
+    assert cost.rate["cached_input"] == cached_rate
+    assert cost.notes == ()
+
+
+def test_deprecated_gemini_4_argon_is_priced_like_carbon_on_both_sides_of_its_auto_routing() -> None:
+    """``gemini-4-argon`` keeps answering: from 2026-12-15 Google serves it with Carbon, at the same list price."""
+
+    usage = Usage(input_tokens=1_000_000, output_tokens=1_000_000, cached_input_tokens=500_000)
+    table = PriceTable()
+    for day in (date(2026, 12, 1), date(2026, 12, 14), date(2026, 12, 15), date(2027, 1, 4)):
+        argon = price_call(usage, model="gemini-4-argon", provider_cost=None, table=table, on=day)
+        carbon = price_call(usage, model="gemini-4-carbon", provider_cost=None, table=table, on=day)
+
+        # 500K uncached x $4 + 500K cached x $0.20 + 1M output x $20 per 1M tokens.
+        assert argon.source == "price_table"
+        assert argon.usd == pytest.approx(22.1)
+        assert carbon.usd == pytest.approx(22.1)
+        assert (argon.rate["model"], argon.rate["effective_from"]) == ("gemini-4-argon", "2026-12-01")
+        assert len(argon.notes) == 1
+        assert all(fact in argon.notes[0] for fact in ("deprecated", "2026-12-15", "gemini-4-carbon"))
+    # Argon's introductory price is not in the table, so a call before the list price stays unpriced.
+    before = price_call(usage, model="gemini-4-argon", provider_cost=None, table=table, on=date(2026, 11, 30))
+    assert (before.usd, before.notes) == (None, ("no price in effect on 2026-11-30",))
 
 
 def test_unpriced_model_has_no_cost_and_says_why() -> None:
@@ -223,7 +261,8 @@ def test_provider_reported_cost_wins_over_the_table() -> None:
 
 def test_missing_cached_rate_prices_cache_hits_at_the_input_rate() -> None:
     usage = Usage(input_tokens=1000, output_tokens=0, cached_input_tokens=400)
-    cost = price_call(usage, model="kimi-k3.1-pro", provider_cost=None, table=PriceTable(), on=DAY)
+    table = PriceTable([ModelPrice("custom-model", "custom", "contract", (PriceRate(2.00, 10.00),))])
+    cost = price_call(usage, model="custom-model", provider_cost=None, table=table, on=DAY)
 
     assert cost.usd == pytest.approx(1000 * 2e-6)
     assert "upper bound" in cost.notes[0]
