@@ -427,6 +427,10 @@ sequenceDiagram
 - **Human approval.** `--require-approval memory_put` (or `'memory_*'`) pauses before a write (or any memory call);
   `approve --args '{"text": "..."}'` can edit what gets stored, and the provenance points at the resumed call's
   `action_requested` event.
+- **Guardrails.** With `--guardrails`, memory tool calls and their results pass the `tool_call` and `tool_result`
+  guardrails like every tool ([Guardrails guide](GUARDRAILS_GUIDE.md)). When a tripwire blocks a memory result, its
+  content is withheld from both the `action_result` and the `memory_read`/`memory_write` event (which keep only the
+  digest and size), so the blocked text never reaches the event log.
 - **Usage limits.** Memory calls are tool calls and cost no tokens, but the tool catalog adds the four tool
   descriptions to every model request, and recalled memories become model input on the next call.
 - **Resume.** A resumed run reads the live store. A write that ran before a crash but was not recorded is written

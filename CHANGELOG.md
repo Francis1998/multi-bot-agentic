@@ -33,7 +33,8 @@
   passed, imports respect the TTL limit and can clear an expiry, deletes use `secure_delete` and purges compact the
   FTS5 index (kept current even when search uses `LIKE`, and rebuilt after writes without FTS5), derived keys stay
   readable, TTL refreshes and deletes invalidate a fork's recorded reads, and `trace --include-content` redacts memory
-  namespaces and keys. `examples/memory/team-notes.jsonl` seeds a store, `scripts/check.sh` smoke-tests recall across runs, the
+  namespaces and keys. A memory result a guardrail tripwire blocks is withheld from its memory event as well as its
+  `action_result`. `examples/memory/team-notes.jsonl` seeds a store, `scripts/check.sh` smoke-tests recall across runs, the
   recorded read, and a fork that reuses it, and `.env.example`, `QUICKSTART`, `CONFIGURATION`, `SAFETY`,
   `ARCHITECTURE`, and `TOOLS` describe it.
 - Offline [rollback review demo](docs/use-cases/USE-CASE-gated-rollback.md): `scripts/run_demo.sh`
