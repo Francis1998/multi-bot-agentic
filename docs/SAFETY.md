@@ -211,9 +211,10 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
   reaches a property or item. One answer gets at most 500,000 validation steps.
 - `pattern` uses Python's `re`, which backtracks and has no timeout. Patterns are capped at 256 characters,
   backreferences and repeated groups whose content can vary in length (`(a+)+`, `(a|ab)*`) are refused, and strings
-  longer than 4,096 characters are not matched (they are reported as invalid). Several adjacent overlapping
-  quantifiers (`a*a*a*b`) can still be slow on long strings: treat schemas as trusted operator input and never load
-  one from an untrusted source.
+  longer than 4,096 characters are not matched (they are reported as invalid). The check reads a pattern as `re`
+  does, so a comment (`(?#...)`, or `#` in verbose mode), verbose-mode whitespace, or global flags cannot hide such
+  a group or separate it from its quantifier. Several adjacent overlapping quantifiers (`a*a*a*b`) can still be slow
+  on long strings: treat schemas as trusted operator input and never load one from an untrusted source.
 - Model answers are parsed as strict JSON (no `NaN`, no duplicate keys), bounded to 64 KiB of compact JSON and 64
   levels of nesting before they are validated or recorded. Correction rounds send only the (bounded) validation
   errors back to the model, at most 20 per answer.

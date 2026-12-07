@@ -216,9 +216,12 @@ def _pointer(path: str, token: str) -> str:
 
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-_BRACE_QUANTIFIER = re.compile(r"\{(\d+)(,(\d*))?\}")
+# ``{2}``, ``{2,}``, ``{2,5}``, and, as in ``re``, ``{,5}`` and ``{,}`` (``{}`` is literal text).
+_BRACE_QUANTIFIER = re.compile(r"\{(\d*)(,(\d*))?\}")
 # An inline-flag construct: ``(?m)``, a scoped group such as ``(?i-m:``, or a plain ``(?:``.
 _INLINE_FLAGS = re.compile(r"\(\?([aiLmsux]*)(?:-([imsx]*))?([:)])")
+# What ``re`` skips as whitespace in verbose mode (outside character classes).
+_VERBOSE_WHITESPACE: Final[frozenset[str]] = frozenset(" \t\n\r\v\f")
 _LOCAL_REF = re.compile(r"#(?:/(?:[^~/]|~[01])*)*")
 # Longest error message kept (paths and previews come from model output).
 _MAX_ERROR_CHARS: Final[int] = 300
@@ -234,6 +237,10 @@ def pattern_problem(pattern: str) -> str | None:
     can vary in length (``(a+)+``, ``(a|ab)*``, ``(-[a-z]+)*``), the shape behind catastrophic
     backtracking. The check is conservative: it also refuses some safe patterns.
 
+    The pattern is read the way ``re`` reads it: comments (``(?#...)``, and ``#`` to the end of the
+    line in verbose mode), verbose-mode whitespace, and global flags such as ``(?i)`` add nothing,
+    so they can neither hide part of the pattern nor separate a group from its quantifier.
+
     Args:
         pattern: Regular expression from a schema.
 
@@ -243,12 +250,41 @@ def pattern_problem(pattern: str) -> str | None:
 
     if len(pattern) > MAX_PATTERN_CHARS:
         return f"is {len(pattern)} characters long; the limit is {MAX_PATTERN_CHARS}"
-    # One flag per open group (index 0 is the whole pattern): can its content vary in length?
+    return _shape_problem(pattern, verbose=False)
+
+
+def _shape_problem(pattern: str, *, verbose: bool) -> str | None:
+    """Scan ``pattern`` for :func:`pattern_problem`, with verbose mode on outside groups when ``verbose`` is true.
+
+    Verbose mode switched on by global flags covers the whole pattern: like ``re`` on Python 3.10,
+    which still accepts global flags mid-pattern, the scan then starts over in verbose mode.
+    """
+
+    # Per open group (index 0 is the whole pattern): can its content vary in length, and is
+    # verbose mode on inside it?
     variable: list[bool] = [False]
+    verbose_scopes: list[bool] = [verbose]
+    verbose_flag_seen = False
     previous_group: bool | None = None
     index, length = 0, len(pattern)
     while index < length:
         char = pattern[index]
+        inline = _INLINE_FLAGS.match(pattern, index) if char == "(" else None
+        ignored: int | None
+        if inline is not None and inline.group(3) == ")":
+            # Global flags such as ``(?i)``. Python 3.10 still accepts them mid-pattern, and re-reads
+            # the pattern in verbose mode when it meets them outside a verbose group after a verbose flag.
+            verbose_flag_seen = verbose_flag_seen or "x" in inline.group(1)
+            if verbose_flag_seen and not verbose and not verbose_scopes[-1]:
+                return _shape_problem(pattern, verbose=True)
+            ignored = inline.end()
+        else:
+            ignored = _ignored_end(pattern, index, verbose=verbose_scopes[-1])
+        if ignored is not None:
+            # A comment, verbose-mode whitespace, or global flags add no item to the pattern, so a
+            # quantifier after one still repeats the item before it.
+            index = ignored
+            continue
         closed: bool | None = None
         quantifier = _quantifier_at(pattern, index)
         if char == "\\":
@@ -261,10 +297,18 @@ def pattern_problem(pattern: str) -> str | None:
             if pattern.startswith("(?P=", index):
                 return "uses a backreference, which is not supported"
             variable.append(False)
-            index += 2 if pattern.startswith("(?", index) else 1
+            if inline is None:
+                verbose_scopes.append(verbose_scopes[-1])
+                index += 2 if pattern.startswith("(?", index) else 1
+            else:
+                # ``(?:``, or scoped flags such as ``(?x:`` and ``(?-x:`` that switch verbose mode.
+                added, removed = inline.group(1), inline.group(2) or ""
+                verbose_scopes.append((verbose_scopes[-1] or "x" in added) and "x" not in removed)
+                index = inline.end()
         elif char == ")":
             if len(variable) > 1:
                 closed = variable.pop()
+                verbose_scopes.pop()
                 variable[-1] = variable[-1] or closed
             index += 1
         elif char == "|":
@@ -296,7 +340,7 @@ def _quantifier_at(pattern: str, index: int) -> tuple[int, bool, bool] | None:
     if char != "{":
         return None
     match = _BRACE_QUANTIFIER.match(pattern, index)
-    if match is None:
+    if match is None or not (match.group(1) or match.group(2)):
         return None
     low = int(match.group(1) or 0)
     high = low if match.group(2) is None else (int(match.group(3)) if match.group(3) else None)
@@ -346,14 +390,13 @@ def _end_of_input_anchors(pattern: str, flags: int = 0) -> str:
     while index < length:
         char = pattern[index]
         end = index + 1
-        if char == "\\":
+        ignored = _ignored_end(pattern, index, verbose="x" in scopes[-1])
+        if ignored is not None:
+            end = ignored
+        elif char == "\\":
             end = index + 2
         elif char == "[":
             end = _class_end(pattern, index)
-        elif pattern.startswith("(?#", index):
-            end = _comment_end(pattern, index + 3, ")")
-        elif char == "#" and "x" in scopes[-1]:
-            end = _comment_end(pattern, index + 1, "\n")
         elif char == "(":
             inline = _INLINE_FLAGS.match(pattern, index)
             if inline is None:
@@ -371,6 +414,22 @@ def _end_of_input_anchors(pattern: str, flags: int = 0) -> str:
         parts.append(pattern[index:end])
         index = end
     return "".join(parts)
+
+
+def _ignored_end(pattern: str, index: int, *, verbose: bool) -> int | None:
+    """Return the index just after text at ``index`` that ``re`` skips, or ``None``.
+
+    ``re`` skips ``(?#...)`` comments and, in verbose mode, whitespace and ``#`` comments to the end
+    of the line (outside character classes, which callers skip whole).
+    """
+
+    if pattern.startswith("(?#", index):
+        return _comment_end(pattern, index + 3, ")")
+    if verbose and pattern[index] == "#":
+        return _comment_end(pattern, index + 1, "\n")
+    if verbose and pattern[index] in _VERBOSE_WHITESPACE:
+        return index + 1
+    return None
 
 
 def _comment_end(pattern: str, index: int, terminator: str) -> int:
