@@ -3,7 +3,7 @@
 ![crc32 demo](../../assets/demo/crc32.gif)
 
 Compute deterministic CRC32 checksums for content-integrity checks before the
-next GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro turn.
+next GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro turn.
 
 ## Why
 

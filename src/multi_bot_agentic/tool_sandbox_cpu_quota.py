@@ -3,7 +3,7 @@
 Flags tool-sandbox CPU quota pressure with HITL bands. Distinct from
 ``ToolSandboxEgressClassGuard`` and ``ToolArgByteBudgetGuard``.
 Fills a gap vs AutoGen/CrewAI/LangGraph tool-sandbox CPU quota controls.
-Works with GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+Works with GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro. Never performs network I/O.
 """
 

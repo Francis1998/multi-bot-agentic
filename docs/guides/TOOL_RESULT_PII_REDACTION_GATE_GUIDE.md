@@ -5,7 +5,7 @@
 Offline HITL gate. Flags tool-result PII before re-entry. Closes gaps vs
 AutoGen / CrewAI / LangGraph tool-result PII controls.
 
-Optional later polish via **GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro**.
+Optional later polish via **GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro**.
 
 Distinct from `ObservationRedactor` and `RedactionTool`.
 

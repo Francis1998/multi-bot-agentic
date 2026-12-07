@@ -2,8 +2,8 @@
 
 ![text_unique_lines demo](../../assets/demo/text-unique-lines.gif)
 
-Deduplicate noisy lines in first-seen order before the next GPT-6 Astra /
-Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro turn.
+Deduplicate noisy lines in first-seen order before the next GPT-6.2 Astra /
+Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro turn.
 
 ## Why
 

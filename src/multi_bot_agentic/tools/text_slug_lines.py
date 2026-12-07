@@ -3,7 +3,7 @@
 Agents often need stable slugs for every heading or record in a document while
 retaining its line structure. This tool normalizes each line independently,
 preserves line endings, and never executes code or makes network requests. It
-is safe for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon / Kimi K3.1 Pro workers.
+is safe for GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon / Kimi K3.1 Pro workers.
 
 Arguments may be supplied separately or in one ``text`` value split on
 ``<<<TEXT_SLUG_LINES>>>`` with a ``separator:lowercase:skip_empty`` suffix.

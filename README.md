@@ -127,6 +127,12 @@ check. For example, `OPENAI_MODEL` can select another ID such as `gpt-6.2-astra`
 no vendor accounts. See [Configuration](docs/CONFIGURATION.md) and
 [`.env.example`](.env.example) for model overrides, parameter choices, and optional live setup.
 
+> **Gemini 4 Argon is deprecated** (Google, 2026-12-01). From 2026-12-15 every `gemini-4-argon` request is served by
+> Gemini 4 Carbon at the same $4 / $20 per 1M price, so `GEMINI_MODEL=gemini-4-argon` keeps working (and stays priced
+> for `--max-cost-usd`), but Carbon can think longer per request. Switch to `gemini-4-carbon`, or to `gemini-4-neon` for
+> faster, cheaper turns. This change, the Gemini 2.5 routing, and the Claude Sonnet 4.5 retirement are in
+> [Configuration › Model lifecycle](docs/CONFIGURATION.md#model-lifecycle).
+
 ## Documentation Map
 
 - **Start:** [Gated rollback: commands, artifacts, and reviewer guide](docs/use-cases/USE-CASE-gated-rollback.md),

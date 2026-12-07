@@ -232,6 +232,28 @@ def test_cost_limit_uses_the_price_table(event_log: SQLiteEventLog) -> None:
     assert result.usage is not None and result.usage.cost_usd is not None and result.usage.cost_usd > 0.0001
 
 
+def test_a_cost_limit_stays_enforceable_for_the_deprecated_gemini_4_argon(
+    event_log: SQLiteEventLog, monkeypatch: MonkeyPatch
+) -> None:
+    """``GEMINI_MODEL=gemini-4-argon`` keeps working (auto-routed to Carbon from 2026-12-15), so it must stay priced."""
+
+    monkeypatch.setattr("multi_bot_agentic.runner._utc_now", lambda: datetime(2026, 12, 15, 9, tzinfo=timezone.utc))
+    provider = FakeLLMAdapter(model="gemini-4-argon")
+    result = _runner(event_log, limits=UsageLimits(max_cost_usd=1.0), provider=provider).run(GOAL, run_id="r")
+
+    assert result.state is RunState.SUCCEEDED
+    usage_events = _of(event_log, "r", EventType.LLM_USAGE)
+    assert [event.payload["priced_at"] for event in usage_events] == ["2026-12-15"] * len(usage_events)
+    cost = usage_events[0].payload["cost"]
+    assert (cost["source"], cost["rate"]["model"], cost["rate"]["input"], cost["rate"]["output"]) == (
+        "price_table",
+        "gemini-4-argon",
+        4.0,
+        20.0,
+    )
+    assert result.usage is not None and result.usage.unpriced_requests == 0
+
+
 def test_zero_token_budget_blocks_the_first_call(event_log: SQLiteEventLog) -> None:
     result = _runner(event_log, limits=UsageLimits(max_total_tokens=0)).run(GOAL, run_id="r")
 

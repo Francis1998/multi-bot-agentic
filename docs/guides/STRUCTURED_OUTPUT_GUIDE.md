@@ -180,7 +180,7 @@ appears to enforce a constraint that is not checked.
 | `minItems`, `maxItems` | array | Item counts (`expected at least 3 items, got 1`) |
 | `uniqueItems` | array | `true`: no two items are JSON-equal (`items must be unique, but items 0 and 2 are equal`) |
 | `minLength`, `maxLength` | string | Length in Unicode code points (`expected at least 3 characters, got 2`) |
-| `pattern` | string | Python `re` search, not a full match: anchor with `^...$` (`does not match pattern "^[A-Z]{3}$"`); see [Limits](#limits) |
+| `pattern` | string | Python `re` search, not a full match: anchor with `^...$`, where `$` matches only at the end of the string as in ECMA-262 (`"USD\n"` gets `does not match pattern "^[A-Z]{3}$"`); see [Limits](#limits) |
 | `minimum`, `maximum` | number | Inclusive bounds (`expected a number >= 1, got 0`) |
 | `exclusiveMinimum`, `exclusiveMaximum` | number | Exclusive bounds, numbers only (the boolean draft-04 form is refused) |
 | `allOf` | any | Every schema of a non-empty array |
@@ -532,8 +532,10 @@ See also [Safety](../SAFETY.md#structured-output-schemas).
   `dependentSchemas`, `minProperties`/`maxProperties`, `multipleOf`, `unevaluatedProperties`/`unevaluatedItems`,
   `$id`, `$anchor`, `$dynamicRef`, and remote `$ref`.
 - **`pattern` dialect.** Python `re` syntax, which differs from ECMA-262 in places (for example `\d` matches
-  non-ASCII digits, and lookbehind rules differ). The safety check is conservative and also refuses some safe
-  patterns, such as `^[a-z]+(-[a-z]+)*$` (rewrite it as `^[a-z][a-z-]*$` or use `enum`).
+  non-ASCII digits, and lookbehind rules differ). `$` follows ECMA-262: it matches only at the end of the string,
+  where Python's own `$` also matches before a final newline; under the multi-line flag (`(?m)`, `(?m:...)`) it
+  keeps its end-of-line meaning. The safety check is conservative and also refuses some safe patterns, such as
+  `^[a-z]+(-[a-z]+)*$` (rewrite it as `^[a-z][a-z-]*$` or use `enum`).
 - **One contract per run.** A fork can replace a schema but not drop it; start a new run for free text.
 - **No partial validation while streaming**, and no Pydantic-model input: export the schema with
   `model_json_schema()` and validate the result with the model if you need Python objects.
@@ -564,7 +566,7 @@ model afterwards if you need a Python object.
 `enum: [1]` does not accept `true`.
 
 **Why is `pattern` a search?** That is the JSON Schema rule: `"pattern": "[0-9]"` accepts `a1b`. Anchor with
-`^...$` for a full match.
+`^...$` for a full match; `$` is the end of the string, so `^[A-Z]{3}$` refuses `"USD\n"`.
 
 **Does validation call the model?** No. Validation is local and deterministic; only a correction round calls the
 model, as an ordinary step of the run.

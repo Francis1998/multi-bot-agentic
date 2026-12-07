@@ -7,7 +7,7 @@
 Agents sometimes need each non-empty line centered to a fixed column width
 before aligning headings, code blocks, or quoted observations.
 **multi-bot-agentic** includes `text_center_lines` as a deterministic,
-allowlisted helper that is safe for GPT-6 Astra / Claude Opus 5.5 / Gemini 4 Argon /
+allowlisted helper that is safe for GPT-6.2 Astra / Claude Opus 5.5 / Gemini 4 Carbon /
 Kimi K3.1 Pro workers.
 
 This differs from `text_wrap`, which reflows long lines, and from
