@@ -1,10 +1,9 @@
 # Configuration
 
-Configuration is read from CLI flags first, then environment variables. Copy `.env.example` when running real providers.
-
-```bash
-cp .env.example .env
-```
+Where both exist, explicit CLI flags take precedence over exported environment variables. The CLI does
+**not** load `.env` files. [`.env.example`](../.env.example) is a reference, not required setup. Use
+your shell or secret manager to export live-provider credentials; keep them out of the checkout.
+The [rollback rehearsal](use-cases/USE-CASE-gated-rollback.md) needs no environment file or credentials.
 
 ## Providers
 
@@ -211,8 +210,10 @@ the inherited steps. Bots and their tool scopes come from a `--bots` registry fi
 
 `allowed_tools` is required and non-empty, `name` defaults to the bot id, and unknown keys are rejected. Each
 bot's tools must be in the safety policy allowlist (the built-in tools, plus the MCP tools of `--mcp-config`).
-[`examples/bots/release-crew.json`](../examples/bots/release-crew.json) defines a `planner` and a `writer`. See the
-[Run Fork Guide](guides/RUN_FORK_GUIDE.md#cli-reference) for every flag.
+[`examples/bots/release-crew.json`](../examples/bots/release-crew.json) defines a `planner` and a `writer`.
+To continue a bot-scoped checkpoint, use `resume --bots PATH` with a trusted registry defining that bot;
+the file path is not saved or loaded from the event log. A finished run's recorded outcome needs no registry.
+See the [Run Fork Guide](guides/RUN_FORK_GUIDE.md#cli-reference) for the fork flags.
 
 ## Safety Settings
 
@@ -289,4 +290,5 @@ See the [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md).
 
 ## Notes
 
-The fake provider is the only provider exercised in CI. Live provider calls require credentials and are intentionally operator-triggered.
+CI uses the fake provider for run-throughs and tests the live adapters with stubs, not vendor accounts.
+Live calls require separately configured credentials or CLI authorization and are intentionally operator-triggered.

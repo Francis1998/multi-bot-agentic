@@ -2,6 +2,8 @@
 
 Real problems **multi-bot-agentic** solves.
 
+- **Start here for a portfolio review:** [Approve a billing portal rollback checklist](USE-CASE-gated-rollback.md).
+  Run it locally without installing anything; inspect the edited plan, the planner's single tool call, and its replay.
 - **End-to-end walkthrough:** [An auditable release-readiness bot that uses MCP tools](USE-CASE-mcp-release-readiness.md).
   Every command was actually run.
 - **Problems this solves:** [twelve everyday agent-engineering problems](PROBLEMS_THIS_SOLVES.md) and how the

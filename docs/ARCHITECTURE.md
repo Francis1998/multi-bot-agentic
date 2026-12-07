@@ -4,11 +4,15 @@ The runtime is a deterministic control plane around LLM and tool adapters. The L
 
 ## Runtime Loop
 
-The core loop lives in `AgentRunner.run()`:
+[`AgentRunner`](../src/multi_bot_agentic/runner.py) uses the same `_run_loop` to drive a new run, a
+fork, or a resumed checkpoint:
 
 ```text
 Observe -> Decide -> Act -> Observe -> ...
 ```
+
+For a recorded example, [follow the rollback rehearsal](use-cases/USE-CASE-gated-rollback.md#inspect-the-evidence)
+from a model proposal through a state transition, a local approval, a real tool result, and schema validation.
 
 ## Observe
 
@@ -44,7 +48,8 @@ Current deterministic rules:
 
 ## Act
 
-Actions are limited to provider calls, allowlisted tools, finish, fail, or cancel. The LLM never directly invokes tools.
+The decision can call the provider, request an allowlisted tool, hand off to a registered bot, finish,
+fail, or cancel. A tool request may first pause for approval. The LLM never invokes a runner tool directly.
 
 ## Durable Event Log
 
@@ -141,7 +146,10 @@ The CLI entry point is `trace`. See [OpenTelemetry Trace Export Guide](guides/OT
 
 ## Bot Handoff
 
-Optional `BotSpec` registries let the decision engine accept `HANDOFF:bot_id:summary`. The runner swaps `active_bot_id` and `SafetyPolicy.allowed_tools` for the rest of that run without changing the ODA loop shape. Every `run()` starts again from the constructor's `active_bot_id`, and `resume()` restores the bot recorded in the checkpoint.
+Optional `BotSpec` registries let the decision engine accept `HANDOFF:bot_id:summary`. The runner swaps
+`active_bot_id` and `SafetyPolicy.allowed_tools` without changing the loop. Every `run()` starts again from
+the constructor's bot. `resume()` restores the checkpoint's bot by ID from the operator's current registry,
+not from a saved allowlist. On the CLI, supply it with `resume --bots PATH`.
 
 ## MCP Tool Bridge
 

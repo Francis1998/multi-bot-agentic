@@ -1,5 +1,13 @@
 # Quickstart
 
+## Run The Scripted Demo
+
+From the checkout, run `bash scripts/run_demo.sh` with Bash and Python 3.10+ (`python`). No install,
+`.env`, or model key is required. The script creates a fresh packet under `demo-output/`: a rollback
+plan, its SQLite log, a report, and a Mermaid trace. It simulates local sign-off; it never deploys
+anything. [Follow the same run manually](use-cases/USE-CASE-gated-rollback.md) to stop at the gate
+and inspect the planner's proposed input before approving it.
+
 ## Install
 
 ```bash
@@ -132,14 +140,6 @@ multi-bot-agentic report --event-log data/runs.sqlite --run-id priced
 ```
 
 See the [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md).
-
-## Run The Scripted Demo
-
-```bash
-scripts/run_demo.sh
-```
-
-The demo uses the fake provider and writes a replayable sqlite event log under `demo-output/`.
 
 ## Regenerate The README GIF
 

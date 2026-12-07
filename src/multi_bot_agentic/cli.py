@@ -7,6 +7,7 @@ import getpass
 import json
 import math
 import os
+import shlex
 import sqlite3
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -90,7 +91,7 @@ OUTPUT_RETRIES_HELP = (
     f"correction rounds after an invalid final answer (0-{MAX_OUTPUT_RETRIES}, default {DEFAULT_OUTPUT_RETRIES})"
 )
 OUTPUT_FILE_HELP = "write the validated output to this file (atomically, as indented JSON) when the run succeeds"
-# The event log and the files SQLite keeps next to it; --output-file may name none of them.
+# Neither a structured output nor a trace may be written over SQLite's files.
 SQLITE_FILE_SUFFIXES = ("", "-wal", "-shm", "-journal")
 # Exit code of run, fork, and resume when a usage limit stopped the run (resume it with a higher limit).
 EXIT_USAGE_LIMIT = 5
@@ -188,6 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
     resume_parser.add_argument("--provider", default=None, help="fake, openai, claude_code, gemini, kimi")
     resume_parser.add_argument("--max-steps", type=int, default=None, help="maximum loop steps")
     resume_parser.add_argument("--mcp-config", type=Path, default=None, help=MCP_CONFIG_HELP)
+    resume_parser.add_argument("--bots", type=Path, help="registry defining the checkpoint bot's tool scope")
     resume_parser.add_argument(
         "--require-approval",
         action="append",
@@ -419,8 +421,8 @@ def _retries(value: str) -> int:
     return number
 
 
-def check_output_file(path: Path | None, event_log: Path) -> None:
-    """Refuse an ``--output-file`` that names a directory or the event log before anything runs.
+def check_output_file(path: Path | None, event_log: Path, *, flag: str = "--output-file") -> None:
+    """Refuse an output path that names a directory or the event log before anything runs.
 
     Writing the output over the SQLite database, or over one of the files SQLite keeps next to it
     (``-wal``, ``-shm``, ``-journal``), would destroy the run history that recorded it.
@@ -432,14 +434,17 @@ def check_output_file(path: Path | None, event_log: Path) -> None:
     if path is None:
         return
     if path.is_dir():
-        raise ValueError(f"--output-file {path} is a directory; name a file")
+        raise ValueError(f"{flag} {path} is a directory; name a file")
     target = path.resolve()
-    for suffix in SQLITE_FILE_SUFFIXES:
-        database_file = Path(f"{event_log}{suffix}")
+    # SQLite places sidecars beside the real database even when the operator passed a symlink.
+    protected = {
+        Path(f"{base}{suffix}") for base in (event_log, event_log.resolve()) for suffix in SQLITE_FILE_SUFFIXES
+    }
+    for database_file in protected:
         if target == database_file.resolve() or (
             path.exists() and database_file.exists() and os.path.samefile(path, database_file)
         ):
-            raise ValueError(f"--output-file {path} is the event log or one of its SQLite files; choose another path")
+            raise ValueError(f"{flag} {path} is the event log or one of its SQLite files; choose another path")
 
 
 def output_contract_from_args(args: argparse.Namespace) -> OutputContract | None:
@@ -660,6 +665,13 @@ def _price_table(config: AppConfig) -> PriceTable | None:
         return None
 
 
+def _resume_hint(record: InterruptRecord, path: Path) -> str:
+    args = ["resume", "--run-id", record.run_id, "--event-log", str(path)]
+    if record.bot is not None:
+        args.extend(("--bots", "PATH"))
+    return shlex.join(args)
+
+
 def print_decision_hint(record: InterruptRecord, event_log_path: Path) -> None:
     """Print where a run paused and the commands that decide and resume it (stderr)."""
 
@@ -670,8 +682,7 @@ def print_decision_hint(record: InterruptRecord, event_log_path: Path) -> None:
         file=sys.stderr,
     )
     print(
-        f"note: decide: approve|reject {record.interrupt_id} --event-log {log}; "
-        f"then: resume --run-id {record.run_id} --event-log {log}",
+        f"note: decide: approve|reject {record.interrupt_id} --event-log {log}; then: {_resume_hint(record, log)}",
         file=sys.stderr,
     )
 
@@ -815,8 +826,9 @@ def resume_command(args: argparse.Namespace) -> int:
     if prices is None:
         return 2
     try:
+        bots = load_bot_registry(args.bots) if args.bots is not None else {}
         toolset = start_mcp_toolset(args.mcp_config)
-    except (McpConfigError, McpStartupError) as error:
+    except (BotRegistryError, McpConfigError, McpStartupError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     with ExitStack() as cleanup:
@@ -825,6 +837,12 @@ def resume_command(args: argparse.Namespace) -> int:
         tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset)
         try:
             check_approval_policy(safety_policy, tools)
+            for bot in bots.values():
+                outside = sorted(bot.allowed_tools - safety_policy.allowed_tools)
+                if outside:
+                    raise ValueError(
+                        f"bot {bot.bot_id} allows tools outside the safety policy allowlist: {', '.join(outside)}"
+                    )
         except ValueError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
@@ -835,6 +853,7 @@ def resume_command(args: argparse.Namespace) -> int:
             event_log=event_log,
             tools=tools,
             safety_policy=safety_policy,
+            bots=bots,
             tool_specs=tool_specs,
             price_table=prices,
         )
@@ -1596,8 +1615,7 @@ def decide_command(args: argparse.Namespace, decision: ApprovalDecision) -> int:
         return 2
     print(json.dumps(record.to_dict(), indent=2))
     print(
-        f"note: {decision.value} interrupt {record.interrupt_id}; "
-        f"continue the run with 'resume --run-id {record.run_id} --event-log {path}'",
+        f"note: {decision.value} interrupt {record.interrupt_id}; continue the run with '{_resume_hint(record, path)}'",
         file=sys.stderr,
     )
     return 0
@@ -1704,6 +1722,7 @@ def trace_command(args: argparse.Namespace) -> int:
     )
 
     try:
+        check_output_file(args.output, args.event_log, flag="--output")
         headers = parse_header_options(args.otlp_header)
         if args.otlp_endpoint is not None:
             validate_endpoint(args.otlp_endpoint)

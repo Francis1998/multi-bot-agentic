@@ -172,6 +172,41 @@ def test_fork_honours_and_extends_the_policy(capsys: pytest.CaptureFixture[str],
     assert "paused in step 2, awaiting human approval" in out
 
 
+def test_resume_approved_fork_uses_the_current_bot_registry(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    log = tmp_path / "review.sqlite"
+    crew = Path(__file__).resolve().parents[1] / "examples/bots/release-crew.json"
+    base = ("--event-log", str(log), "--run-id", "launch")
+    fork = ("--event-log", str(log), "--run-id", "rollback")
+    assert _cli(capsys, "run", *base, "--goal", GOAL, "--provider", "fake")[0] == 0
+    code, out, err = _cli(
+        capsys, "fork", *base, "--at-step", "1", "--new-run-id", "rollback", "--bot", "planner",
+        "--bots", str(crew), "--require-approval", "checklist", "--provider", "fake",
+    )  # fmt: skip
+    assert code == 3, err
+    assert json.loads(out)["interrupt"]["bot"] == "planner"
+    assert "--bots PATH" in err
+    code, _, err = _cli(capsys, "approve", *fork, "--by", "local-reviewer")
+    assert code == 0 and "--bots PATH" in err
+
+    resume = ("resume", *fork, "--provider", "fake")
+    code, _, err = _cli(capsys, *resume)
+    assert code == 2 and "checkpoint active bot is not registered: planner" in err
+    registry = tmp_path / "crew.json"
+    registry.write_text('{"bots":{"planner":{"allowed_tools":["echo"]}}}', encoding="utf-8")
+    code, _, err = _cli(capsys, *resume, "--bots", str(registry))
+    assert code == 2 and "tool is not allowed: checklist" in err
+    registry.write_text('{"bots":{"planner":{"allowed_tools":["checklist","unavailable_tool"]}}}', encoding="utf-8")
+    code, _, err = _cli(capsys, *resume, "--bots", str(registry))
+    assert code == 2 and "outside the safety policy allowlist" in err
+    assert _tool_results(log, "rollback") == 0
+
+    code, out, err = _cli(capsys, *resume, "--bots", str(crew))
+    assert code == 0, err
+    assert json.loads(out)["state"] == "succeeded" and _tool_results(log, "rollback") == 1
+    code, out, err = _cli(capsys, *resume, "--bots", str(tmp_path / "removed.json"))
+    assert code == 0 and json.loads(out)["resumed"] is False
+
+
 @pytest.mark.parametrize(
     ("argv", "message"),
     [
