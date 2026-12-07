@@ -1459,20 +1459,26 @@ class AgentRunner:
             ok=result.ok,
             metadata=result.metadata,
         )
-        entries = [(state, outcome.event_type, outcome.event), (state, EventType.ACTION_RESULT, payload)]
+        memory_event = outcome.event
+        trip = GuardrailTrip.from_evaluation(evaluation) if evaluation is not None else None
+        if trip is not None:
+            payload["content"] = withheld_content(trip)
+            payload["metadata"] = {}
+            payload["withheld"] = {
+                "guardrail": trip.guardrail,
+                "content_sha256": content_digest(result.content),
+                "content_chars": len(result.content),
+            }
+            # The memory event holds the same content (hits, or the stored text): withhold it there too.
+            memory_event = {
+                name: value for name, value in memory_event.items() if name not in {"hits", "text", "metadata"}
+            }
+            memory_event["withheld"] = dict(payload["withheld"])
+        entries = [(state, outcome.event_type, memory_event), (state, EventType.ACTION_RESULT, payload)]
         if evaluation is not None:
-            trip = GuardrailTrip.from_evaluation(evaluation)
-            if trip is not None:
-                payload["content"] = withheld_content(trip)
-                payload["metadata"] = {}
-                payload["withheld"] = {
-                    "guardrail": trip.guardrail,
-                    "content_sha256": content_digest(result.content),
-                    "content_chars": len(result.content),
-                }
             entries.append((state, EventType.GUARDRAIL_RESULT, evaluation.to_payload()))
-            if trip is not None:
-                raise _TripwireError(evaluation, entries)
+        if trip is not None and evaluation is not None:
+            raise _TripwireError(evaluation, entries)
         self.event_log.append_guarded(run_id, entries)
         return result.to_observation()
 
