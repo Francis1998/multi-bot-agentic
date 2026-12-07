@@ -23,6 +23,8 @@ from multi_bot_agentic.tracing.privacy import MAX_ERROR_CHARS, redact_text, reda
 from multi_bot_agentic.tracing.spans import (
     classify_failure,
     mcp_identity,
+    memory_label,
+    memory_operation,
     model_directive,
     run_error_type,
     tool_arguments,
@@ -250,8 +252,9 @@ class _MermaidRenderer:
             request += f": {self._snippet(_compact(tool_arguments(call)))}"
         lines = [self._arrow("O", "->>", participant, request)]
         error_type = tool_error_type(call)
+        memory = memory_operation(call)
         if call.ok:
-            reply = "ok"
+            reply = "ok" if memory is None else f"ok ({memory_label(memory)})"
             if self.include_content and call.content is not None:
                 reply += f": {self._snippet(call.content)}"
             lines.append(self._arrow(participant, "-->>", "O", reply))
