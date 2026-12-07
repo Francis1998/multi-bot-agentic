@@ -3,7 +3,8 @@
 Participants are the orchestrator, the model-backed agents (each registered bot, or the
 provider when no bot is active), every built-in tool, every MCP server, and a human approver.
 Messages are provider calls, tool calls and results, handoffs, and approvals, each labelled
-with the decision's rule id; a forked run gets a note where its copied steps end. Content
+with the decision's rule id; a forked run gets a note where its copied steps end, and every
+guardrail check that did not pass gets a note. Content
 (model output, tool arguments and results, handoff summaries) is shown only with
 ``include_content`` and is always redacted. The target of a model's ``TOOL:``/``HANDOFF:``
 directive is model output too, so by default it is shown only when it names a tool the run
@@ -32,6 +33,7 @@ from multi_bot_agentic.tracing.timeline import (
     Approval,
     FinalDecision,
     Fork,
+    GuardrailVerdict,
     Handoff,
     ModelCall,
     OutputValidation,
@@ -170,6 +172,8 @@ class _MermaidRenderer:
                 lines.append(self._note(_fork_label(step)))
             elif isinstance(step, UsageLimitStop):
                 lines.append(self._note(f"usage limit: {step.message}"))
+            elif isinstance(step, GuardrailVerdict) and step.outcome != "passed":
+                lines.append(self._note(self._guardrail_label(step)))
         lines.append(self._outcome())
         return "\n".join(lines)
 
@@ -250,7 +254,9 @@ class _MermaidRenderer:
             request += f": {self._snippet(_compact(tool_arguments(call)))}"
         lines = [self._arrow("O", "->>", participant, request)]
         error_type = tool_error_type(call)
-        if call.ok:
+        if call.ok and call.withheld:
+            lines.append(self._arrow(participant, "-->>", "O", "ok (withheld by a guardrail)"))
+        elif call.ok:
             reply = "ok"
             if self.include_content and call.content is not None:
                 reply += f": {self._snippet(call.content)}"
@@ -304,6 +310,9 @@ class _MermaidRenderer:
             return self._note("stopped: usage limit exceeded (resume with a higher limit)")
         if outcome is None:
             return self._note("unfinished (no terminal event)")
+        if outcome.state == "guardrail_tripped":
+            steps = "" if outcome.steps is None else f" after {outcome.steps} step{'' if outcome.steps == 1 else 's'}"
+            return self._note(f"stopped: guardrail tripwire{steps} (fork an earlier step to continue)")
         if outcome.state == "failed":
             error_type = run_error_type(self.timeline) or "_OTHER"
             return self._note(self._error_label(error_type, outcome.reason, prefix="failed"))
@@ -313,6 +322,15 @@ class _MermaidRenderer:
         if outcome.state == "cancelled" and outcome.reason:
             text += f": {redact_text(outcome.reason, SNIPPET_CHARS)}"
         return self._note(text)
+
+    def _guardrail_label(self, verdict: GuardrailVerdict) -> str:
+        """Return the note for guardrails that warned, rejected a tool call, or tripped."""
+
+        where = verdict.stage if verdict.target is None else f"{verdict.stage} {verdict.target}"
+        label = f"guardrail {verdict.guardrail or 'unknown'}: {verdict.outcome} ({where})"
+        if self.include_content and verdict.reason:
+            label += f": {self._snippet(verdict.reason)}"
+        return label
 
     def _output_label(self, check: OutputValidation) -> str:
         """Return the note for one final answer checked against the output schema."""

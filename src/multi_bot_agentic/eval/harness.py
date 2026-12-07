@@ -2,8 +2,9 @@
 
 Compares tool sequences, DONE answers, and structured outputs (``output_schema`` /
 ``expected_output``) against fixtures using Fake / scripted LLM adapters, and can assert a token and
-cost budget per scenario (``max_total_tokens`` / ``max_cost_usd``). Intentionally local and
-deterministic — not a hosted LangSmith / CrewAI evaluation cloud.
+cost budget per scenario (``max_total_tokens`` / ``max_cost_usd``) and the guardrail checks that should
+fail (``guardrails`` / ``expected_guardrails``). Intentionally local and deterministic — not a hosted
+LangSmith / CrewAI evaluation cloud.
 """
 
 from __future__ import annotations
@@ -16,6 +17,15 @@ from typing import Any
 from uuid import uuid4
 
 from multi_bot_agentic.event_log import SQLiteEventLog
+from multi_bot_agentic.guardrails import (
+    BLOCK,
+    REJECT_CALL,
+    STAGES,
+    WARN,
+    GuardrailConfigError,
+    GuardrailSet,
+    evaluations,
+)
 from multi_bot_agentic.llm.fake import FAKE_MODEL, FakeLLMAdapter
 from multi_bot_agentic.models import EventType, ModelOutput, ModelRequest
 from multi_bot_agentic.runner import AgentRunner, build_default_tools
@@ -32,6 +42,28 @@ from multi_bot_agentic.structured_output import (
 from multi_bot_agentic.usage import UsageTotals, estimate_usage
 
 OUTPUT_MATCHES = ("exact", "subset")
+# Outcome of a failed guardrail check, by its action.
+GUARDRAIL_OUTCOMES = {BLOCK: "tripped", REJECT_CALL: "rejected", WARN: "warned"}
+
+
+@dataclass(frozen=True)
+class ExpectedGuardrail:
+    """A guardrail check a scenario expects to fail.
+
+    Attributes:
+        guardrail: Guardrail name.
+        stage: Stage it fails at.
+        outcome: ``warned``, ``rejected``, or ``tripped`` (the outcome of its action).
+    """
+
+    guardrail: str
+    stage: str
+    outcome: str
+
+    def to_dict(self) -> dict[str, str]:
+        """Return a JSON-serializable representation."""
+
+        return {"guardrail": self.guardrail, "stage": self.stage, "outcome": self.outcome}
 
 
 @dataclass(frozen=True)
@@ -67,6 +99,10 @@ class EvalScenario:
         max_total_tokens: Optional budget: the run's total tokens must not exceed it.
         max_cost_usd: Optional budget: the run's cost must be known and not exceed it.
         model: Model id the offline usage is priced as (default ``fake``, which costs nothing).
+        guardrails: Guardrails the run checks (inline ``{"guardrails": [...]}`` or a file path).
+        expected_guardrails: Every guardrail check expected to fail, in order; ``None`` asserts nothing
+            (then a run a guardrail stopped still fails the scenario). A ``tripped`` entry means the run
+            must end in ``guardrail_tripped`` instead of ``succeeded``.
     """
 
     scenario_id: str
@@ -82,6 +118,8 @@ class EvalScenario:
     max_total_tokens: int | None = None
     max_cost_usd: float | None = None
     model: str = FAKE_MODEL
+    guardrails: GuardrailSet = field(default_factory=GuardrailSet)
+    expected_guardrails: tuple[ExpectedGuardrail, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -89,8 +127,9 @@ class ScenarioScore:
     """Scores for one scenario.
 
     ``details`` holds the run's final ``state``, its ``steps``, the ``run_id`` that was scored
-    in ``<event_log_dir>/<scenario_id>.sqlite``, its ``usage``, and ``budget_checks`` when the
-    scenario sets ``max_total_tokens`` or ``max_cost_usd``.
+    in ``<event_log_dir>/<scenario_id>.sqlite``, its ``usage``, ``budget_checks`` when the
+    scenario sets ``max_total_tokens`` or ``max_cost_usd``, and ``guardrail_failures`` (every failed
+    guardrail check) when the scenario has guardrails.
     """
 
     scenario_id: str
@@ -103,6 +142,7 @@ class ScenarioScore:
     output_score: float = 1.0
     actual_output: Any = None
     usage: UsageTotals = field(default_factory=UsageTotals)
+    guardrail_score: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -115,6 +155,7 @@ class HarnessReport:
     mean_answer_score: float
     mean_output_score: float = 1.0
     usage_totals: UsageTotals = field(default_factory=UsageTotals)
+    mean_guardrail_score: float = 1.0
 
 
 class ScriptedLLMAdapter:
@@ -304,7 +345,58 @@ def load_scenario(path: Path) -> EvalScenario:
         max_total_tokens=_budget(path, payload, "max_total_tokens", integer=True),
         max_cost_usd=_budget(path, payload, "max_cost_usd", integer=False),
         model=str(payload.get("model") or FAKE_MODEL),
+        guardrails=_guardrails(path, payload),
+        expected_guardrails=_expected_guardrails(path, payload),
     )
+
+
+def _guardrails(path: Path, payload: dict[str, Any]) -> GuardrailSet:
+    """Return a fixture's guardrails: an inline configuration, or a file path relative to the fixture.
+
+    Raises:
+        ValueError: If the configuration is invalid.
+    """
+
+    raw = payload.get("guardrails")
+    if raw is None:
+        return GuardrailSet()
+    try:
+        if isinstance(raw, str):
+            return GuardrailSet.load(path.parent / raw)
+        return GuardrailSet.from_config(raw, base_dir=path.parent)
+    except GuardrailConfigError as error:
+        raise ValueError(f"{path.name}: {error}") from None
+
+
+def _expected_guardrails(path: Path, payload: dict[str, Any]) -> tuple[ExpectedGuardrail, ...] | None:
+    """Return a fixture's ``expected_guardrails``: a list of ``{guardrail, stage, outcome}`` objects.
+
+    Raises:
+        ValueError: If the list or an entry is malformed.
+    """
+
+    raw = payload.get("expected_guardrails")
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ValueError(f"{path.name}: expected_guardrails must be a list of {{guardrail, stage, outcome}} objects")
+    expected: list[ExpectedGuardrail] = []
+    outcomes = sorted(GUARDRAIL_OUTCOMES.values())
+    for number, item in enumerate(raw, 1):
+        valid = (
+            isinstance(item, dict)
+            and set(item) == {"guardrail", "stage", "outcome"}
+            and isinstance(item["guardrail"], str)
+            and item["stage"] in STAGES
+            and item["outcome"] in outcomes
+        )
+        if not valid:
+            raise ValueError(
+                f"{path.name}: expected_guardrails entry {number} must be {{guardrail, stage, outcome}} with a stage "
+                f"in {', '.join(STAGES)} and an outcome in {', '.join(outcomes)}"
+            )
+        expected.append(ExpectedGuardrail(item["guardrail"], item["stage"], item["outcome"]))
+    return tuple(expected)
 
 
 def _budget(path: Path, payload: dict[str, Any], key: str, *, integer: bool) -> Any:
@@ -381,6 +473,7 @@ class EvaluationHarness:
         mean_tools = sum(item.tool_sequence_score for item in scores) / len(scores)
         mean_answer = sum(item.answer_score for item in scores) / len(scores)
         mean_output = sum(item.output_score for item in scores) / len(scores)
+        mean_guardrails = sum(item.guardrail_score for item in scores) / len(scores)
         usage = UsageTotals()
         for item in scores:
             usage = usage.merge(item.usage)
@@ -391,6 +484,7 @@ class EvaluationHarness:
             mean_answer_score=mean_answer,
             mean_output_score=mean_output,
             usage_totals=usage,
+            mean_guardrail_score=mean_guardrails,
         )
 
     def _run_one(self, scenario: EvalScenario, *, root: Path, event_log_dir: Path) -> ScenarioScore:
@@ -413,7 +507,9 @@ class EvaluationHarness:
                 provider=provider,
                 event_log=event_log,
                 tools=tools,
-                safety_policy=SafetyPolicy(max_steps=scenario.max_steps, allowed_tools=allowed),
+                safety_policy=SafetyPolicy(
+                    max_steps=scenario.max_steps, allowed_tools=allowed, guardrails=scenario.guardrails
+                ),
             )
             contract = None
             if scenario.output_schema is not None:
@@ -445,8 +541,13 @@ class EvaluationHarness:
         )
         usage = UsageTotals.from_events(events)
         checks = _budget_checks(scenario, usage)
-        passed = tool_score >= 1.0 and answer_score >= 1.0 and output_score >= 1.0 and result.state.value == "succeeded"
-        passed = passed and all(check["passed"] for check in checks)
+        failures = guardrail_failures(events)
+        expected = scenario.expected_guardrails
+        guardrail_score = 1.0 if expected is None or failures == [item.to_dict() for item in expected] else 0.0
+        tripwire_expected = expected is not None and any(item.outcome == "tripped" for item in expected)
+        expected_state = "guardrail_tripped" if tripwire_expected else "succeeded"
+        passed = tool_score >= 1.0 and answer_score >= 1.0 and output_score >= 1.0 and guardrail_score >= 1.0
+        passed = passed and result.state.value == expected_state and all(check["passed"] for check in checks)
         details: dict[str, Any] = {
             "state": result.state.value,
             "steps": result.steps,
@@ -459,6 +560,8 @@ class EvaluationHarness:
             details["output_errors"] = list(result.output_errors)
         if checks:
             details["budget_checks"] = checks
+        if scenario.guardrails or failures:
+            details["guardrail_failures"] = failures
         return ScenarioScore(
             scenario_id=scenario.scenario_id,
             tool_sequence_score=tool_score,
@@ -470,7 +573,20 @@ class EvaluationHarness:
             output_score=output_score,
             actual_output=output,
             usage=usage,
+            guardrail_score=guardrail_score,
         )
+
+
+def guardrail_failures(events: list[Any]) -> list[dict[str, str]]:
+    """Return every failed guardrail check of a run, in order, as ``{guardrail, stage, outcome}``."""
+
+    failures: list[dict[str, str]] = []
+    for evaluation in evaluations(events):
+        for check in evaluation.checks:
+            if not check.passed:
+                outcome = GUARDRAIL_OUTCOMES.get(check.action, "tripped")
+                failures.append({"guardrail": check.guardrail, "stage": evaluation.stage, "outcome": outcome})
+    return failures
 
 
 def _actual_output(scenario: EvalScenario, validated: Any, answer: str) -> tuple[Any, bool]:
