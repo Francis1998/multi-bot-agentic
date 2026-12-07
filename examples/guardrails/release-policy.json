@@ -1,0 +1,19 @@
+{
+  "guardrails": [
+    {
+      "name": "no-internal-codenames",
+      "type": "deny_patterns",
+      "stages": ["input", "output"],
+      "patterns": [{"pattern": "(?i)\\bproject[- ]falcon\\b", "label": "the unreleased product codename"}],
+      "action": "block"
+    },
+    {
+      "name": "needs-rollback",
+      "type": "custom",
+      "stages": ["output"],
+      "check": "policies.py:require_rollback",
+      "options": {"keywords": ["rollback", "roll back", "revert"]},
+      "action": "block"
+    }
+  ]
+}

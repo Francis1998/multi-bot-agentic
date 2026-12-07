@@ -22,6 +22,7 @@ class RunState(str, Enum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     OUTPUT_INVALID = "output_invalid"
+    GUARDRAIL_TRIPPED = "guardrail_tripped"
 
 
 class EventType(str, Enum):
@@ -44,6 +45,7 @@ class EventType(str, Enum):
     FINAL_OUTPUT = "final_output"
     LLM_USAGE = "llm_usage"
     USAGE_LIMIT_EXCEEDED = "usage_limit_exceeded"
+    GUARDRAIL_RESULT = "guardrail_result"
 
 
 DecisionAction = Literal["call_llm", "call_tool", "handoff", "finish", "fail", "cancel"]

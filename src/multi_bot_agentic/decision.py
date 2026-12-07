@@ -100,6 +100,22 @@ class DeterministicDecisionEngine:
                 ),
             )
 
+        if latest_observation.source.startswith("guardrail:"):
+            return Decision(
+                action="call_llm",
+                target=self.provider_name,
+                payload={"reason": "a guardrail rejected the requested tool call"},
+                rationale=RationaleTrace(
+                    rule_id="guardrail.rejected-needs-replan",
+                    observations_used=(latest_observation.observation_id,),
+                    rejected_actions=("call_tool", "finish", "handoff"),
+                    explanation=(
+                        "A guardrail rejected the requested tool call, so the provider must re-plan "
+                        "with the guardrail's reason instead of running it."
+                    ),
+                ),
+            )
+
         if latest_observation.source.startswith("output:"):
             return Decision(
                 action="call_llm",

@@ -18,6 +18,11 @@
   `MULTIBOT_REQUIRE_APPROVAL` pause the run in `awaiting_approval` before any matching call (exit code 3); the tool
   runs only after an `approve` decision and a `resume`, exactly once. Rejections are fed back to the model instead of
   running. See [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts).
+- **Guardrails on content (fail closed)**: `--guardrails FILE` checks the goal, every tool call (before an approval
+  interrupt and before it runs, and again when an approver edited its arguments), every tool result (before the model
+  sees it), and the final answer. A `block` failure stops the run in the terminal `guardrail_tripped` state (exit
+  code 6) and withholds a blocked tool result from the model and the event log; `reject_call` skips the call and makes
+  the model re-plan; a guardrail that crashes or returns no valid verdict blocks. See [Guardrails](#guardrails).
 - **Rationale traces**: every decision records matched rule IDs, inputs used, and rejected actions.
 - **One run per run id**: `run` refuses a `--run-id` the event log already holds (exit code 2, nothing written), so
   a repeated command never mixes a second run into a recorded one that `history`, `report`, `fork`, or `resume`
@@ -242,6 +247,27 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
   bound.
 - `llm_usage` events hold token counts, model ids, and prices only: no prompts, outputs, or credentials. See the
   [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md#safety-and-limitations).
+
+## Guardrails
+
+- Checks happen before the step they guard: the goal never reaches a provider, a rejected or blocked call never runs,
+  a blocked tool result never reaches the model (its `action_result` keeps only a placeholder, its SHA-256 digest,
+  and its size), and a blocked final answer is never accepted (no `final_output`, no `--output-file`).
+- Every check is recorded (`guardrail_result`) in the same transaction as its consequence, and the guardrails are
+  recorded with their SHA-256 digest in the run's first event: `resume` refuses different guardrails and never
+  imports custom checks from an event log; `fork` inherits them or records the replacement as an override.
+- Reasons and metadata of the built-in checks never quote the checked content (`json_schema` records an error count,
+  not locations), deny patterns are named by label or number, never quoted, since a pattern can itself be a secret,
+  and a crashing check is recorded by its exception type only. A withheld tool result's metadata is dropped too. The
+  run's failure reason names the guardrail but not its check's reason, so traces export reasons only with
+  `--include-content`, redacted.
+- `tool_args` checks arguments exactly as tools receive them (no trimming; backslashes and control characters are
+  refused; every string in nested arrays and objects is checked), refuses URLs with backslashes or whitespace, and
+  with `path_root` follows symlinks the way `readonly_file` does. Deny patterns may hold at most one unbounded
+  repetition and search at most 65,536 characters (a longer text fails closed), since Python's `re` has no timeout.
+- Pattern, PII, and credential checks are heuristics, not a security boundary: they miss obfuscated or paraphrased
+  content. Custom checks (`module:function`, `file.py:function`) run in-process with the CLI's privileges; reference
+  only code you trust. See the [Guardrails Guide](guides/GUARDRAILS_GUIDE.md#safety-and-limitations).
 
 ## Provider Credentials
 

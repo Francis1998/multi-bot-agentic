@@ -238,7 +238,8 @@ inherits it. Decide with `approve [ID] [--args JSON] [--by NAME] [--reason TEXT]
 (`--run-id RUN` instead of an id decides the interrupt that run is paused at), inspect with `approvals list` /
 `approvals show`, and continue with `resume`. Exit codes of `run`, `fork`, and `resume`: 0 succeeded, 2 failed,
 cancelled, or refused, 3 paused awaiting approval, 4 final answer invalid (see below), 5 stopped at a usage limit
-(see below), 75 another process is continuing the run (nothing was written; retry once it has finished). See the
+(see below), 6 stopped by a guardrail tripwire (see below), 75 another process is continuing the run (nothing was
+written; retry once it has finished). See the
 [Human-in-the-Loop Interrupts Guide](guides/HITL_INTERRUPTS_GUIDE.md).
 
 ## Structured Output
@@ -254,8 +255,8 @@ Structured output is configured per run with flags (no environment variables):
 The schema and its SHA-256 are recorded in the run, so `resume` always enforces the same contract. A correction
 round uses two steps of `--max-steps` (the model's corrected answer and the check), and runs with a schema let the
 provider answer with up to 16,000 characters (2,000 otherwise). Exit codes of `run`, `fork`, and `resume`: 0
-succeeded, 2 failed, cancelled, or refused, 3 awaiting approval, 4 `output_invalid`, 5 `usage_limit_exceeded`, 75
-another process is continuing the run. Supported keywords and limits: [Structured Output Guide](guides/STRUCTURED_OUTPUT_GUIDE.md).
+succeeded, 2 failed, cancelled, or refused, 3 awaiting approval, 4 `output_invalid`, 5 `usage_limit_exceeded`, 6
+`guardrail_tripped`, 75 another process is continuing the run. Supported keywords and limits: [Structured Output Guide](guides/STRUCTURED_OUTPUT_GUIDE.md).
 
 ## Usage Limits
 
@@ -287,6 +288,31 @@ the Gemini default `gemini-3.8-flash`, are unpriced until `MULTIBOT_PRICES_FILE`
 ```
 
 See the [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md).
+
+## Guardrails
+
+Guardrails are configured per run with a JSON file (no environment variable):
+
+| Flag | Commands | Default | Meaning |
+| --- | --- | --- | --- |
+| `--guardrails FILE` | `run` | none | Check the goal, tool calls, tool results, and the final answer; recorded in the run |
+| `--guardrails FILE` | `resume` | the run's recorded guardrails | Must match the recorded guardrails (needed when they include a `custom` check) |
+| `--guardrails FILE` | `fork` | the source run's recorded guardrails | Replaces them for the fork (recorded as an override) |
+
+```json
+{"guardrails": [
+  {"name": "no-secrets", "type": "secrets", "stages": ["input", "tool_call", "tool_result", "output"], "action": "block"},
+  {"name": "docs-only", "type": "tool_args", "tools": ["readonly_file"], "path_prefixes": ["docs/"], "action": "reject_call"}
+]}
+```
+
+Each guardrail has a unique `name`, a `type` (`deny_patterns`, `max_chars`, `pii`, `secrets`, `tool_args`,
+`json_schema`, `custom`), its `stages` (`input`, `tool_call`, `tool_result`, `output`), an `action` (`block`, the
+default; `reject_call` for `tool_call` only; `warn`), optional `tools` patterns for the tool stages, and its type's
+fields; unknown fields are errors, and a `tools` pattern must match a registered tool. A `block` failure stops the run
+in `guardrail_tripped` (exit code 6). Relative `schema_file` and `file.py:function` paths resolve against the
+guardrails file's directory. Field reference, limits, and examples: [Guardrails Guide](guides/GUARDRAILS_GUIDE.md#configuration-reference)
+and [`examples/guardrails/`](../examples/guardrails/).
 
 ## Notes
 
