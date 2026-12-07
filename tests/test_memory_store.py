@@ -132,7 +132,18 @@ def test_update_without_ttl_keeps_the_expiry_and_expired_keys_are_recreated(stor
     assert second.item.expires_at == first.item.expires_at
     clock.advance(101)
     recreated = store.put("session", "note", "draft three")
-    assert (recreated.status, recreated.item.version, recreated.item.expires_at) == ("created", 3, None)
+    assert (recreated.status, recreated.item.version, recreated.item.expires_at) == ("created", 1, None)
+    # The expired versions are erased as prune would erase them; prune never sees a key that is live again.
+    assert [(entry.version, entry.text) for entry in store.history("session", "note")] == [(1, "draft three")]
+
+
+def test_deleting_an_expired_key_erases_it_like_prune(store: MemoryStore, clock: Clock) -> None:
+    store.put("session", "note", "secret draft", ttl_seconds=10)
+    clock.advance(11)
+    result = store.delete("session", "note")
+    assert (result.deleted, result.version) == (False, None)
+    assert store.history("session", "note") == []
+    assert store.get("session", "note", include_expired=True) is None
 
 
 def test_search_is_scoped_ranked_and_deterministic(store: MemoryStore, clock: Clock) -> None:

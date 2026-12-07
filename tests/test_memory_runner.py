@@ -13,6 +13,7 @@ from multi_bot_agentic.bots import BotSpec
 from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
 from multi_bot_agentic.llm.fake import FakeLLMAdapter
 from multi_bot_agentic.memory import MemoryScope, MemoryStore, MemoryToolkit, Provenance
+from multi_bot_agentic.memory.tools import memory_summary
 from multi_bot_agentic.models import EventType, RunState
 from multi_bot_agentic.runner import AgentRunner, build_default_tools
 from multi_bot_agentic.safety import SafetyPolicy
@@ -270,3 +271,24 @@ def test_memory_calls_appear_in_traces(event_log: SQLiteEventLog, store: MemoryS
     )
     assert failed.attributes["error.type"] == "memory_refused"
     assert EventType.MEMORY_WRITE.value == "memory_write"
+
+
+def test_a_forks_memory_summary_shows_its_own_configuration(event_log: SQLiteEventLog, store: MemoryStore) -> None:
+    _runner(event_log, store, "memory_put").run(FACT, run_id="run-1")
+    scope = MemoryScope(namespace="forks/{run}", write=("forks/{run}",))
+    _runner(event_log, store, "memory_put", scope=scope).fork("run-1", 0, "fork-scoped")
+
+    events = event_log.list_events("fork-scoped")
+    summary = memory_summary(events, inherited_through_seq=1 + events[0].payload["inherited_events"])
+    assert summary is not None
+    assert (summary["config"]["namespace"], summary["config"]["write"]) == ("forks/{run}", ["forks/{run}"])
+    assert summary["namespaces"] == ["forks/fork-scoped"]
+    plain = AgentRunner(
+        provider=FakeLLMAdapter(),
+        event_log=event_log,
+        tools=build_default_tools(root=Path.cwd()),
+        safety_policy=SafetyPolicy(max_steps=5),
+    ).fork("run-1", 0, "fork-without-memory")
+    assert plain.state is RunState.SUCCEEDED
+    unscoped = event_log.list_events("fork-without-memory")
+    assert memory_summary(unscoped, inherited_through_seq=1 + unscoped[0].payload["inherited_events"]) is None

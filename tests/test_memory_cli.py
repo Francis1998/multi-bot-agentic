@@ -275,3 +275,14 @@ def test_fork_dry_run_never_creates_the_memory_store(
     assert code == 0
     assert json.loads(capsys.readouterr().out)["dry_run"] is True
     assert not unused.exists()
+
+
+def test_export_refuses_to_overwrite_the_store(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    _memory(capsys, tmp_path, "put", "--key", "k", "--text", "keep me")
+    store_path = tmp_path / "memory.sqlite"
+    for target in (store_path, Path(f"{store_path}-wal")):
+        code, _, err = _memory(capsys, tmp_path, "export", "--output", str(target))
+        assert code == 2
+        assert "is the memory store or one of its SQLite files" in err
+    code, out, _ = _memory(capsys, tmp_path, "list")
+    assert code == 0 and "keep me" in out
