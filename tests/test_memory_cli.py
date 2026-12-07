@@ -193,7 +193,7 @@ def test_memory_commands_round_trip(capsys: pytest.CaptureFixture[str], tmp_path
 
     code, out, _ = _memory(capsys, tmp_path, "search", "lists", "--namespace", "users")
     assert out.splitlines()[0].startswith("1. users/alice#format v2 score=")
-    assert "   written by cli by " in out
+    assert " via cli at " in out
     code, out, _ = _memory(capsys, tmp_path, "search", "lists", "--format", "json")
     assert json.loads(out)["hits"][0]["rank"] == 1
 
@@ -245,3 +245,33 @@ def test_memory_commands_report_errors(capsys: pytest.CaptureFixture[str], tmp_p
     not_db.write_text("plain text", encoding="utf-8")
     assert main(["memory", "list", "--memory-db", str(not_db)]) == 2
     assert "cannot open memory store" in capsys.readouterr().err
+
+
+def test_fork_dry_run_never_creates_the_memory_store(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _run(capsys, monkeypatch, tmp_path, "memory_put", FACT, "run-1")
+    unused = tmp_path / "unused-memory.sqlite"
+    code = main(
+        [
+            "fork",
+            "--event-log",
+            str(tmp_path / "runs.sqlite"),
+            "--run-id",
+            "run-1",
+            "--at-step",
+            "0",
+            "--new-run-id",
+            "would-be",
+            "--provider",
+            "fake",
+            "--memory-db",
+            str(unused),
+            "--memory-write",
+            "agents/{bot}",
+            "--dry-run",
+        ]
+    )
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["dry_run"] is True
+    assert not unused.exists()
