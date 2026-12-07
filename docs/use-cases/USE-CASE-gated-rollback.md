@@ -91,10 +91,13 @@ the derived artifacts as local working data, not sanitized records for publicati
 2. **Lifecycle:** follow the [runner](../../src/multi_bot_agentic/runner.py) and its
    [transition table](../../src/multi_bot_agentic/lifecycle.py). This run uses `created`, `observing`,
    `deciding`, `acting`, `awaiting_approval`, `validating`, and `succeeded`. The other supported states
-   are resumable `usage_limit_exceeded` and terminal `failed`, `cancelled`, and `output_invalid`.
+   are resumable `usage_limit_exceeded` and terminal `failed`, `cancelled`, `output_invalid`, and
+   [`guardrail_tripped`](../guides/GUARDRAILS_GUIDE.md#how-it-works).
 3. **Storage:** [SQLiteEventLog](../../src/multi_bot_agentic/event_log.py) stores ordered rows keyed
    by `(run_id, seq)` in `events`; checkpoints and approval decisions are events, not separate services.
-   `run_leases` handles continuation ownership. The log is not encrypted or tamper-proof.
+   `run_leases` handles continuation ownership. The log is not encrypted or tamper-proof. This rehearsal
+   does not use a [long-term memory store](../guides/LONG_TERM_MEMORY_GUIDE.md#how-it-works);
+   its evidence comes entirely from the run log.
 4. **Model boundary:** compare the [fake adapter](../../src/multi_bot_agentic/llm/fake.py) with the
    [adapter constructors](../../src/multi_bot_agentic/config.py). The live choices are `openai`,
    `claude_code`, `gemini`, and `kimi`. This rehearses orchestration, not a vendor connection or model

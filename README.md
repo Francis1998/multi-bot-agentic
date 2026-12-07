@@ -52,11 +52,14 @@ The [reviewer walkthrough](docs/use-cases/USE-CASE-gated-rollback.md#inspect-the
 shows the replay commands and maps the output to the code. The decisions are repeatable;
 IDs and timestamps aren't. Treat logs from non-demo runs as private working data.
 
-## Try another demo
+## More offline demos
 
-[Search release notes with a local MCP tool](docs/use-cases/USE-CASE-mcp-release-readiness.md).
-Instead of generating a checklist, the fake provider requests a lookup from a bundled stdio
-server. Compare the recorded result with a request the allowlist refuses.
+- [Remember a preference across runs](docs/guides/LONG_TERM_MEMORY_GUIDE.md#quickstart).
+  Store it, recall it, then edit it: a fork can still show what the earlier run actually read.
+- [Reject a tool request before it runs](docs/guides/GUARDRAILS_GUIDE.md#quickstart).
+  A guardrail refuses an out-of-scope file read; a separate output check stops a plan containing personal data.
+- [Search release notes with a local MCP tool](docs/use-cases/USE-CASE-mcp-release-readiness.md).
+  Compare a lookup from the bundled stdio server with a request the allowlist refuses.
 
 ## Learn more
 

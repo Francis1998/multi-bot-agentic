@@ -506,8 +506,11 @@ Each check is written in one transaction with what follows from it: `output_vali
   at most 300 characters per answer.
 - `pattern` runs on Python's backtracking `re` engine, which has no timeout. Backreferences and repeated groups
   whose content varies in length are refused, patterns are at most 256 characters, and strings over 4,096
-  characters are not matched. Several adjacent overlapping quantifiers can still be slow on long strings, so treat
-  schemas as trusted operator input: never load one from an untrusted source.
+  characters are not matched. The check reads a pattern the way `re` does: comments (`(?#...)`, and `#` to the end
+  of the line in verbose mode), verbose-mode whitespace, and global flags such as `(?i)` cannot hide a group or
+  separate it from its quantifier (`(?#[)(a+)+]` and `(?x)(a+) +` are refused), and `{,n}` counts as a quantifier.
+  Several adjacent overlapping quantifiers can still be slow on long strings, so treat schemas as trusted operator
+  input: never load one from an untrusted source.
 - Validation errors can quote short previews of the answer, so they are content. They stay in the event log;
   `trace` exports them only with `--include-content`, redacted, and the `run_failed` reason never quotes the answer.
 - Bounded work: one value is checked against at most 10,000 subschemas through shared references (refused when

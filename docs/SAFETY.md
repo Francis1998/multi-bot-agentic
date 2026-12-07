@@ -14,10 +14,18 @@
 - **Timeouts**: each provider call has a timeout.
 - **Cancellation**: a cancellation file can stop a run before the next action.
 - **Tool allowlist**: tools must be registered and allowed by policy.
+- **Scoped, redacted long-term memory (opt-in)**: `--memory-db` adds memory tools that obey the allowlist, bot scopes,
+  and approval gates, plus namespace read/write scopes (`--memory-read`/`--memory-write`, with `{bot}`/`{run}`).
+  Writes are redacted before storage. See [Long-Term Memory](#long-term-memory).
 - **Human approval for sensitive tools (fail closed)**: `--require-approval TOOL[,TOOL]` /
   `MULTIBOT_REQUIRE_APPROVAL` pause the run in `awaiting_approval` before any matching call (exit code 3); the tool
   runs only after an `approve` decision and a `resume`, exactly once. Rejections are fed back to the model instead of
   running. See [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts).
+- **Guardrails on content (fail closed)**: `--guardrails FILE` checks the goal, every tool call (before an approval
+  interrupt and before it runs, and again when an approver edited its arguments), every tool result (before the model
+  sees it), and the final answer. A `block` failure stops the run in the terminal `guardrail_tripped` state (exit
+  code 6) and withholds a blocked tool result from the model and the event log; `reject_call` skips the call and makes
+  the model re-plan; a guardrail that crashes or returns no valid verdict blocks. See [Guardrails](#guardrails).
 - **Rationale traces**: every decision records matched rule IDs, inputs used, and rejected actions.
 - **One run per run id**: `run` refuses a `--run-id` the event log already holds (exit code 2, nothing written), so
   a repeated command never mixes a second run into a recorded one that `history`, `report`, `fork`, or `resume`
@@ -211,9 +219,10 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
   reaches a property or item. One answer gets at most 500,000 validation steps.
 - `pattern` uses Python's `re`, which backtracks and has no timeout. Patterns are capped at 256 characters,
   backreferences and repeated groups whose content can vary in length (`(a+)+`, `(a|ab)*`) are refused, and strings
-  longer than 4,096 characters are not matched (they are reported as invalid). Several adjacent overlapping
-  quantifiers (`a*a*a*b`) can still be slow on long strings: treat schemas as trusted operator input and never load
-  one from an untrusted source.
+  longer than 4,096 characters are not matched (they are reported as invalid). The check reads a pattern as `re`
+  does, so a comment (`(?#...)`, or `#` in verbose mode), verbose-mode whitespace, or global flags cannot hide such
+  a group or separate it from its quantifier. Several adjacent overlapping quantifiers (`a*a*a*b`) can still be slow
+  on long strings: treat schemas as trusted operator input and never load one from an untrusted source.
 - Model answers are parsed as strict JSON (no `NaN`, no duplicate keys), bounded to 64 KiB of compact JSON and 64
   levels of nesting before they are validated or recorded. Correction rounds send only the (bounded) validation
   errors back to the model, at most 20 per answer.
@@ -241,6 +250,61 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
   bound.
 - `llm_usage` events hold token counts, model ids, and prices only: no prompts, outputs, or credentials. See the
   [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md#safety-and-limitations).
+
+## Long-Term Memory
+
+- **Off by default.** Without `--memory-db` (or `MULTIBOT_MEMORY_DB`) no memory tools exist and nothing is stored.
+- **What is stored.** The text and JSON metadata a bot or human writes (after redaction), with created/updated times,
+  an optional expiry, a version, and provenance: the run id, step, bot, and `action_requested` event sequence number
+  of a bot's write, or the `--by` name of a CLI write or import. Every version stays in the key's history.
+- **Redaction.** Every write passes through the observation redactor (emails, phone numbers, SSN-like numbers,
+  `Bearer`/`sk-` tokens become placeholders), in the text and in metadata string values; keys and namespaces that
+  contain such values, and metadata field names that do, are refused. Detection is pattern-based: names, addresses,
+  and free-text secrets are not caught.
+- **Scopes.** Memory tools obey `allowed_tools`, bot scopes, and `require_approval` like every tool, and each call is
+  also checked against the run's namespace scopes. Out-of-scope reads and writes are refused, recorded, and change
+  nothing. Memories become model input in later runs, so a bot that can write a shared namespace can plant
+  instructions for every bot that reads it: keep write scopes narrow (`agents/{bot}`) and gate writes with
+  `--require-approval memory_put` where it matters.
+- **Retention.** `--memory-ttl-seconds` (or a call's `ttl_seconds`) makes items expire; expired items are hidden at
+  once, and `memory prune` erases them with their history, plus every history entry whose own expiry passed.
+  Deleted text is overwritten on disk (`secure_delete`) and purges and prunes compact the FTS5 index.
+- **Deletion.** `memory delete` removes an item and records the delete in its history; `--purge` erases the history
+  too. Event logs are not touched: runs that read or wrote a memory keep their recorded copies (`memory_read` hits,
+  `memory_write` text, and the model's raw tool request), which is what makes replay and forks deterministic. To erase
+  a memory completely, purge it and delete the runs that recorded it.
+- **Isolation limits.** Scopes govern the store, not a run's context: within one run every bot sees the run's
+  observations, including memories an earlier bot recalled, and forks inherit them. Run bots whose memories must stay
+  private in separate runs. Namespace prefixes match case-sensitively, like the scope checks, and `{bot}`/`{run}`
+  expand to the id verbatim (an id that is not a safe namespace segment is encoded from its SHA-256), so distinct ids
+  never share a namespace.
+- **Integrity.** Each memory call's event and its `action_result` are one transaction, every write runs under
+  SQLite's write lock, and an `unchanged` write adds no version. The store is a separate database from the event log:
+  a crash after a write commits but before it is recorded makes `resume` re-run the step (at least once, like every
+  side-effecting tool), and an approved call is never re-executed. `--memory-db` and `--output-file` may not name the
+  event log, the memory store, or their SQLite files. See the
+  [Long-Term Memory Guide](guides/LONG_TERM_MEMORY_GUIDE.md#safety-and-limitations).
+
+## Guardrails
+
+- Checks happen before the step they guard: the goal never reaches a provider, a rejected or blocked call never runs,
+  a blocked tool result never reaches the model (its `action_result` keeps only a placeholder, its SHA-256 digest,
+  and its size), and a blocked final answer is never accepted (no `final_output`, no `--output-file`).
+- Every check is recorded (`guardrail_result`) in the same transaction as its consequence, and the guardrails are
+  recorded with their SHA-256 digest in the run's first event: `resume` refuses different guardrails and never
+  imports custom checks from an event log; `fork` inherits them or records the replacement as an override.
+- Reasons and metadata of the built-in checks never quote the checked content (`json_schema` records an error count,
+  not locations), deny patterns are named by label or number, never quoted, since a pattern can itself be a secret,
+  and a crashing check is recorded by its exception type only. A withheld tool result's metadata is dropped too. The
+  run's failure reason names the guardrail but not its check's reason, so traces export reasons only with
+  `--include-content`, redacted.
+- `tool_args` checks arguments exactly as tools receive them (no trimming; backslashes and control characters are
+  refused; every string in nested arrays and objects is checked), refuses URLs with backslashes or whitespace, and
+  with `path_root` follows symlinks the way `readonly_file` does. Deny patterns may hold at most one unbounded
+  repetition and search at most 65,536 characters (a longer text fails closed), since Python's `re` has no timeout.
+- Pattern, PII, and credential checks are heuristics, not a security boundary: they miss obfuscated or paraphrased
+  content. Custom checks (`module:function`, `file.py:function`) run in-process with the CLI's privileges; reference
+  only code you trust. See the [Guardrails Guide](guides/GUARDRAILS_GUIDE.md#safety-and-limitations).
 
 ## Provider Credentials
 

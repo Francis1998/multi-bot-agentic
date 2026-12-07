@@ -4,6 +4,39 @@
 
 ### Added
 
+- Long-term memory across runs (`docs/guides/LONG_TERM_MEMORY_GUIDE.md`, demo `assets/demo/long-term-memory.gif`).
+  `run`, `resume`, and `fork --memory-db PATH` (or `MULTIBOT_MEMORY_DB`) open a SQLite memory store, separate from
+  the event log, and register, allowlist, and advertise four tools: `memory_search`, `memory_get`, `memory_put`, and
+  `memory_delete`. `memory/store.py` keeps namespaced items (namespace paths, keys, text, JSON metadata, created and
+  updated times, version, `expires_at`, provenance: run, step, bot, and the `action_requested` event of the call, or
+  the `--by` name of a human write) with a Mem0-style history of every version, FTS5/BM25 keyword search with Porter
+  stemming and deterministic tie-breaks (newest update, namespace, key), a whole-word `LIKE` fallback for SQLite
+  builds without FTS5, TTLs, size limits (2,000 characters, 2,048 metadata bytes, 1,000 live items per namespace, 20
+  results), redaction of every write with the observation redactor (keys and namespaces that look like personal data
+  are refused), and idempotent `unchanged` writes. Namespace scopes (`--memory-namespace`, `--memory-read`,
+  `--memory-write`, `--memory-ttl-seconds`, with `{bot}`/`{run}` placeholders) refuse out-of-scope calls on top of
+  the allowlist, bot scopes, and `--require-approval`. Every call appends a `memory_read` (request, `request_key`, full
+  hits) or `memory_write` (stored item, version, redactions) event with its `action_result` in one transaction; a
+  `fork` reuses its source's recorded reads after the fork point (`source: recorded`, `recorded_from`) instead of
+  querying the live store, except for reads of namespaces the fork changed, and `resume` reads the live store. The new
+  `memory list|search|show|put|delete|export|import|prune` commands (`--format json` for list, search, and show) let
+  humans manage the store; `--purge` erases a key's history and `prune` erases expired items with theirs. `replay
+  --format text` summarizes memory events, `report` adds a per-run `memory` summary, `trace` adds
+  `multi_bot_agentic.memory.*` span attributes (namespace and key only with `--include-content`), `error.type`
+  `memory_<status>`, and Mermaid replies such as `ok (search: 1 hit, live)`, and the fake provider answers from a
+  memory result after a memory tool call. `fork --dry-run` checks the memory settings without creating or opening the
+  store. Review hardening: SQLite files that are not memory stores are refused untouched, `--memory-db` and
+  `--output-file` may not name the event log, the store, or their SQLite files, blank scope variables fail closed,
+  namespace prefixes match case-sensitively, `{bot}`/`{run}` ids that are not safe segments are encoded collision-free
+  instead of rewritten, forks replay reads that failed in their source, memory events record the store and scope
+  they ran with (`report` lists differing ones under `configs_used`), metadata keys that look like personal data are refused, prune erases history entries whose own expiry
+  passed, imports respect the TTL limit and can clear an expiry, deletes use `secure_delete` and purges compact the
+  FTS5 index (kept current even when search uses `LIKE`, and rebuilt after writes without FTS5), derived keys stay
+  readable, TTL refreshes and deletes invalidate a fork's recorded reads, and `trace --include-content` redacts memory
+  namespaces and keys. A memory result a guardrail tripwire blocks is withheld from its memory event as well as its
+  `action_result`. `examples/memory/team-notes.jsonl` seeds a store, `scripts/check.sh` smoke-tests recall across runs, the
+  recorded read, and a fork that reuses it, and `.env.example`, `QUICKSTART`, `CONFIGURATION`, `SAFETY`,
+  `ARCHITECTURE`, and `TOOLS` describe it.
 - Offline [rollback review demo](docs/use-cases/USE-CASE-gated-rollback.md): `scripts/run_demo.sh`
   leaves a fresh SQLite log, schema-validated plan, report, and Mermaid trace. `resume --bots PATH`
   can now continue an approved bot-scoped fork under the supplied registry. Trace file exports
@@ -84,6 +117,38 @@
   events, Mermaid arrows to a human approver, `awaiting_approval` run state) show interrupts and decisions.
   `scripts/check.sh` smoke-tests interrupt, approve, and resume. The file-backed `HitlApprovalGate` API is
   unchanged.
+- Guardrails with tripwires (`docs/guides/GUARDRAILS_GUIDE.md`, demo `assets/demo/guardrails.gif`, examples in
+  `examples/guardrails/`). `run`, `resume`, and `fork` accept `--guardrails FILE` (Python: `SafetyPolicy.guardrails`,
+  a `GuardrailSet`): JSON-configured checks on the goal (`input`, before the first model call), every tool call
+  (`tool_call`, before an approval interrupt and before it runs, and again when an approver edited its arguments),
+  every tool result (`tool_result`, before it is recorded or shown to the model), and the final answer (`output`,
+  after output-schema validation). Built-in types are `deny_patterns` (labelled, never quoted), `max_chars`, `pii`,
+  `secrets`, `tool_args` (path-prefix and URL-host allowlists for named tools, reading MCP-style JSON arguments),
+  `json_schema` (the output-schema validator), and `custom` (`module:function` or `file.py:function`, with
+  `options`); unknown fields are errors and `tools` patterns must match registered tools. Every applicable guardrail
+  runs in configuration order and the most severe failure decides: `block` ends the run in the new terminal state
+  `guardrail_tripped` (exit code 6, a `run_failed` event in that state with the tripwire, written in one transaction
+  with the check; a blocked tool result is withheld and recorded only by its SHA-256 digest and size),
+  `reject_call` skips the call and feeds a `guardrail:<tool>` refusal to the model (new rule
+  `guardrail.rejected-needs-replan`; the fake provider re-plans), and `warn` records. A guardrail that raises or
+  returns no valid verdict fails closed as `block`. Every stage evaluation is a new `guardrail_result` event (passes
+  compact, failures with reason and metadata). The guardrails and their SHA-256 digest are recorded in `run_created`
+  and `run_forked`: `resume` keeps them (a different set is refused, and custom checks are never imported from an
+  event log), and `fork` inherits or replaces them (lineage `overrides.guardrails`) and checks its goal. `replay`
+  (text summaries), `report` (per-run `guardrails`), `history` (the tripping guardrail, `rejected by guardrail`
+  outcomes), `trace` (`multi_bot_agentic.guardrail` span events, root attributes, `error.type`
+  `guardrail_tripped`, withheld tool results, Mermaid notes), and `eval` (`guardrails`, `expected_guardrails`,
+  `guardrail_score`, the packaged `guardrail_reject_then_replan` scenario) show them. `scripts/check.sh`
+  smoke-tests a rejected call that recovers and an output tripwire (exit 6). Review hardening: deny patterns may hold
+  one unbounded repetition and search at most 65,536 characters (longer text fails closed); `tool_args` checks
+  arguments exactly as the tool receives them (no trimming, backslashes and control characters refused, nested
+  arrays and objects walked, a plain-text MCP payload checked as the named argument) and `path_root` follows
+  symlinks; URLs with backslashes or whitespace are refused; `json_schema` records error counts only; a crashing
+  check is recorded by exception type (`GuardrailUnavailableError` carries a content-free message) and NaN or cyclic
+  metadata fails closed; a withheld tool result drops its metadata; the run's failure reason (and trace status) no
+  longer carries the check's reason; normalized duplicate prefixes and hosts survive the run record;
+  `custom_guardrail` accepts any callable; a fork's input check is written with its starting checkpoint and resume
+  checks a fork that died before it; eval scenarios with an output schema can expect a tripwire.
 
 ### Changed
 
@@ -149,6 +214,7 @@
 
 ### Fixed
 
+- An output schema's `pattern` can no longer hide a catastrophic-backtracking shape from the check that refuses such patterns when the schema is loaded. The check scanned the pattern without reading comments, so for `(?#[)(a+)+]` it took the `[` inside the `(?#...)` comment for a character class and skipped `)(a+)+` up to the final `]`, while Python's `re` compiles a comment, the nested quantifier `(a+)+`, and a literal `]`: `run --output-schema` accepted the schema, and checking an answer of 28 `a`s against it took about 10 seconds, each further `a` roughly doubling that (`re` has no timeout), so one short answer could stall a run for hours. `#` comments and whitespace in verbose mode (`(?x)`, `(?x:...)`), a comment or global flags such as `(?i)` between a group and its quantifier, verbose mode switched on mid-pattern (Python 3.10 still accepts that), and the `{,n}` and `{,}` quantifiers got past the check the same way, and a comment could hide a backreference. The check now reads a pattern as `re` does (comments, verbose-mode whitespace, and global flags add nothing, and scoped flags such as `(?x:...)` and `(?-x:...)` switch verbose mode per group), so these patterns are refused with `the pattern repeats a group whose content varies in length ...` before anything runs, and a safe pattern whose comment mentions `(a+)+` is no longer refused. See `docs/guides/STRUCTURED_OUTPUT_GUIDE.md#safety`.
 - A run on the deprecated `gemini-4-argon` can be cost-limited again. The price table had no entry for it, so with
   `GEMINI_MODEL=gemini-4-argon` (or `MULTIBOT_FAKE_MODEL=gemini-4-argon`) and `--max-cost-usd` every run stopped after
   its first model call with `max_cost_usd=1 cannot be enforced: 1 model call(s) reported no cost (unpriced model)`

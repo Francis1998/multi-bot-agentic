@@ -35,6 +35,13 @@ from multi_bot_agentic.bots import BotSpec
 from multi_bot_agentic.checkpoint import observation_from_dict, snapshot_from_event
 from multi_bot_agentic.decision import DeterministicDecisionEngine
 from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
+from multi_bot_agentic.guardrails import (
+    GUARDRAILS_KEY,
+    REJECTED,
+    GuardrailConfigError,
+    GuardrailSet,
+    recorded_guardrails,
+)
 from multi_bot_agentic.models import Decision, EventType, Observation, RunState
 from multi_bot_agentic.safety import SafetyError, SafetyPolicy
 from multi_bot_agentic.structured_output import (
@@ -56,8 +63,12 @@ _TERMINAL_STATES: Final[Mapping[str, str]] = {
     EventType.RUN_FAILED.value: RunState.FAILED.value,
     EventType.RUN_CANCELLED.value: RunState.CANCELLED.value,
 }
-# Outcomes of a step that ended its run (a run_failed event in state output_invalid included).
-_TERMINAL_OUTCOMES: Final[frozenset[str]] = frozenset({*_TERMINAL_STATES.values(), RunState.OUTPUT_INVALID.value})
+# Outcomes of a step that ended its run (run_failed events in state output_invalid or guardrail_tripped included).
+_TERMINAL_OUTCOMES: Final[frozenset[str]] = frozenset(
+    {*_TERMINAL_STATES.values(), RunState.OUTPUT_INVALID.value, RunState.GUARDRAIL_TRIPPED.value}
+)
+# States a run_failed event can record instead of ``failed``.
+_FAILED_STATES: Final[frozenset[str]] = frozenset({RunState.OUTPUT_INVALID.value, RunState.GUARDRAIL_TRIPPED.value})
 _EVENT_TYPES: Final[frozenset[str]] = frozenset(item.value for item in EventType)
 _RUN_STATES: Final[frozenset[str]] = frozenset(item.value for item in RunState)
 _DIRECTIVES: Final[tuple[str, ...]] = ("TOOL", "HANDOFF", "DONE")
@@ -86,7 +97,7 @@ class ForkLineage:
         bot: Bot whose tool scope the fork continued with, if any.
         max_steps: Step budget of the fork, inherited steps included.
         overrides: Settings that differ from the parent at the fork point (``goal``, ``bot``, ``provider``,
-            ``output_schema``, ``output_retries``).
+            ``output_schema``, ``output_retries``, ``guardrails``).
     """
 
     run_id: str
@@ -260,6 +271,7 @@ class ForkPlan:
         require_approval: Approval policy of the fork: the source's at the fork point plus
             ``policy.require_approval`` (a fork never drops an approval requirement).
         output_contract: Output contract of the fork: the source's, or the overridden schema/retries.
+        guardrails: Guardrails of the fork: the given ones, or the source's recorded ones.
     """
 
     source_run_id: str
@@ -277,6 +289,7 @@ class ForkPlan:
     next_decision: Decision
     require_approval: tuple[str, ...] = ()
     output_contract: OutputContract | None = None
+    guardrails: GuardrailSet = field(default_factory=GuardrailSet)
 
     @property
     def at_step(self) -> int:
@@ -321,6 +334,8 @@ class ForkPlan:
         }
         if self.output_contract is not None:
             payload["output_contract"] = self.output_contract.summary()
+        if self.guardrails:
+            payload["guardrails"] = self.guardrails.summary()
         if self.require_approval:
             payload["require_approval"] = list(self.require_approval)
             next_decision["needs_approval"] = (
@@ -509,6 +524,7 @@ def plan_fork(
     bot_id: str | None = None,
     output_schema: OutputSchema | None = None,
     output_retries: int | None = None,
+    guardrails: GuardrailSet | None = None,
 ) -> ForkPlan:
     """Validate a fork and compute what it will write and run, without writing anything.
 
@@ -530,6 +546,8 @@ def plan_fork(
     * The output contract recorded by the source stays in force unless ``output_schema`` or
       ``output_retries`` replace it; failed answers inherited from the source count against the
       fork's correction rounds when the schema is unchanged.
+    * The guardrails recorded by the source stay in force unless ``guardrails`` replace them. Recorded
+      custom guardrails are never imported from the event log, so a source with one needs ``guardrails``.
 
     Args:
         event_log: Event log holding the source run; the fork is written to the same log.
@@ -543,6 +561,7 @@ def plan_fork(
         bot_id: Bot to continue as, or ``None`` to keep the bot active at the fork point.
         output_schema: New output schema, or ``None`` to keep the source's.
         output_retries: New correction-round budget, or ``None`` to keep the source's.
+        guardrails: Guardrails of the fork; ``None`` or an empty set keeps the source's.
 
     Returns:
         The fork plan.
@@ -593,6 +612,7 @@ def plan_fork(
         raise ForkError(f"goal rejected: {error}") from error
     goal_changed = effective_goal != point.goal
     source_contract, contract = _fork_contract(events, source_run_id, output_schema, output_retries)
+    source_guardrails, fork_guardrails = _fork_guardrails(events, source_run_id, guardrails)
 
     observations = point.observations
     if goal_changed and at_step == 0:
@@ -638,6 +658,8 @@ def plan_fork(
         overrides["output_schema"] = {"schema_sha256": contract.schema.sha256, "source": contract.schema.source}
     if contract is not None and source_contract is not None and contract.retries != source_contract.retries:
         overrides["output_retries"] = contract.retries
+    if fork_guardrails and fork_guardrails.sha256 != source_guardrails:
+        overrides["guardrails"] = {"sha256": fork_guardrails.sha256}
     lineage: dict[str, Any] = {
         "parent_run_id": source_run_id,
         "fork_step": at_step,
@@ -656,6 +678,8 @@ def plan_fork(
     }
     if contract is not None:
         lineage[CONTRACT_KEY] = contract.to_payload()
+    if fork_guardrails:
+        lineage[GUARDRAILS_KEY] = fork_guardrails.to_record()
     engine = DeterministicDecisionEngine(provider_name=provider, bots=registry or None)
     next_decision = engine.decide(observations, at_step, replace(policy, allowed_tools=allowed_tools))
     return ForkPlan(
@@ -674,7 +698,25 @@ def plan_fork(
         next_decision=next_decision,
         require_approval=tuple(sorted(set(point.require_approval) | policy.require_approval)),
         output_contract=contract,
+        guardrails=fork_guardrails,
     )
+
+
+def _fork_guardrails(
+    events: Sequence[EventRecord], source_run_id: str, configured: GuardrailSet | None
+) -> tuple[str | None, GuardrailSet]:
+    """Return the digest of the source's recorded guardrails and the fork's guardrails."""
+
+    record = recorded_guardrails(events)
+    source_sha = record.get("sha256") if isinstance(record, Mapping) else None
+    if configured:
+        return (str(source_sha) if source_sha is not None else None), configured
+    if record is None:
+        return None, GuardrailSet()
+    try:
+        return str(source_sha), GuardrailSet.from_record(record)
+    except GuardrailConfigError as error:
+        raise ForkError(f"cannot continue the guardrails of run {source_run_id}: {error}") from error
 
 
 def _fork_contract(
@@ -878,6 +920,9 @@ def _scan(events: Sequence[EventRecord]) -> _Scan:
         elif kind == OUTPUT_VALIDATION_FAILED:
             if pending is not None:
                 pending.outcome = "output invalid"
+        elif kind == EventType.GUARDRAIL_RESULT.value:
+            if pending is not None and payload.get("outcome") == REJECTED:
+                pending.outcome = f"rejected by guardrail {payload.get('guardrail')}"
         elif kind == EventType.CHECKPOINT.value:
             step = _count(payload.get("step"))
             if step is None:
@@ -895,11 +940,7 @@ def _scan(events: Sequence[EventRecord]) -> _Scan:
             last_closed = step
             pending = None
         elif kind in _TERMINAL_STATES:
-            final_state = (
-                RunState.OUTPUT_INVALID.value
-                if event.state == RunState.OUTPUT_INVALID.value
-                else _TERMINAL_STATES[kind]
-            )
+            final_state = event.state if event.state in _FAILED_STATES else _TERMINAL_STATES[kind]
             if pending is not None:
                 pending.outcome = final_state
                 steps[last_closed + 1] = _history_step(

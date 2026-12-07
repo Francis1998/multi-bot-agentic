@@ -3,7 +3,9 @@
 Every built-in tool implements `ToolAdapter`, is registered in `build_default_tools()`, and is allowlisted
 by `SafetyPolicy`. A model requests one with `TOOL:<name>:<payload>`. Tools run offline and in-process, reject
 oversized input, and never make network requests. Most are deterministic; generators such as `uuid4` and `ulid`
-are not. For tools from external servers, see the [MCP Tool Bridge Guide](guides/MCP_TOOLS_GUIDE.md).
+are not. For tools from external servers, see the [MCP Tool Bridge Guide](guides/MCP_TOOLS_GUIDE.md). The long-term
+memory tools (`memory_search`, `memory_get`, `memory_put`, `memory_delete`) are registered only when a run has a memory
+store (`--memory-db`); see the [Long-Term Memory Guide](guides/LONG_TERM_MEMORY_GUIDE.md).
 
 > Entries below were moved **verbatim** from the former README. The model names in them were refreshed on
 > 2026-12-06 to the provider flagships (GPT-6.2 Astra, Claude Opus 5.5, Gemini 4 Carbon, Kimi K3.1 Pro). See

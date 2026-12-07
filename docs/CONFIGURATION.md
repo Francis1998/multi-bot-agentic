@@ -238,7 +238,8 @@ inherits it. Decide with `approve [ID] [--args JSON] [--by NAME] [--reason TEXT]
 (`--run-id RUN` instead of an id decides the interrupt that run is paused at), inspect with `approvals list` /
 `approvals show`, and continue with `resume`. Exit codes of `run`, `fork`, and `resume`: 0 succeeded, 2 failed,
 cancelled, or refused, 3 paused awaiting approval, 4 final answer invalid (see below), 5 stopped at a usage limit
-(see below), 75 another process is continuing the run (nothing was written; retry once it has finished). See the
+(see below), 6 stopped by a guardrail tripwire (see below), 75 another process is continuing the run (nothing was
+written; retry once it has finished). See the
 [Human-in-the-Loop Interrupts Guide](guides/HITL_INTERRUPTS_GUIDE.md).
 
 ## Structured Output
@@ -254,8 +255,8 @@ Structured output is configured per run with flags (no environment variables):
 The schema and its SHA-256 are recorded in the run, so `resume` always enforces the same contract. A correction
 round uses two steps of `--max-steps` (the model's corrected answer and the check), and runs with a schema let the
 provider answer with up to 16,000 characters (2,000 otherwise). Exit codes of `run`, `fork`, and `resume`: 0
-succeeded, 2 failed, cancelled, or refused, 3 awaiting approval, 4 `output_invalid`, 5 `usage_limit_exceeded`, 75
-another process is continuing the run. Supported keywords and limits: [Structured Output Guide](guides/STRUCTURED_OUTPUT_GUIDE.md).
+succeeded, 2 failed, cancelled, or refused, 3 awaiting approval, 4 `output_invalid`, 5 `usage_limit_exceeded`, 6
+`guardrail_tripped`, 75 another process is continuing the run. Supported keywords and limits: [Structured Output Guide](guides/STRUCTURED_OUTPUT_GUIDE.md).
 
 ## Usage Limits
 
@@ -287,6 +288,53 @@ the Gemini default `gemini-3.8-flash`, are unpriced until `MULTIBOT_PRICES_FILE`
 ```
 
 See the [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md).
+
+## Long-Term Memory
+
+Memory across runs is off by default. `--memory-db PATH` (or `MULTIBOT_MEMORY_DB`) on `run`, `resume`, and `fork`
+opens a SQLite memory store and registers, allowlists, and advertises the `memory_search`, `memory_get`,
+`memory_put`, and `memory_delete` tools. The store must be a different file from the event log.
+
+| Flag | Environment variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--memory-db PATH` | `MULTIBOT_MEMORY_DB` | off | Memory store file (also the default of the `memory` commands) |
+| `--memory-namespace NS` | `MULTIBOT_MEMORY_NAMESPACE` | `default` | Namespace of tool calls that name none; `{bot}` and `{run}` expand to the active bot and the run id |
+| `--memory-read NS[,NS]` | `MULTIBOT_MEMORY_READ` | `*` | Namespaces or `fnmatch` patterns bots may read (a pattern covers the namespaces below it) |
+| `--memory-write NS[,NS]` | `MULTIBOT_MEMORY_WRITE` | `*` | Namespaces or patterns bots may write and delete |
+| `--memory-ttl-seconds N` | `MULTIBOT_MEMORY_TTL_SECONDS` | never | Expiry of bot writes that set no `ttl_seconds` |
+
+Flags replace their variables (a non-blank variable that names no pattern, such as `,`, is an error), and `resume`
+and `fork` use the settings they are given (like `--mcp-config`; each memory event records the settings it used).
+`{bot}`/`{run}` expand to the id verbatim when it is 1-64 letters, digits, `_`, `.`, `-` that do not look like personal
+data, and otherwise to `x--` and 24 letters derived from it (so `--run-id 1733500000` still gets its own namespace). The run
+records the store and effective scope in `run_created` (a fork in `run_forked`). Limits: 2,000 characters of text,
+2,048 bytes of metadata, 1,000 live items per namespace, 20 search results. Without FTS5 in the Python's SQLite build,
+search falls back to `LIKE` matching. See the [Long-Term Memory Guide](guides/LONG_TERM_MEMORY_GUIDE.md).
+
+## Guardrails
+
+Guardrails are configured per run with a JSON file (no environment variable):
+
+| Flag | Commands | Default | Meaning |
+| --- | --- | --- | --- |
+| `--guardrails FILE` | `run` | none | Check the goal, tool calls, tool results, and the final answer; recorded in the run |
+| `--guardrails FILE` | `resume` | the run's recorded guardrails | Must match the recorded guardrails (needed when they include a `custom` check) |
+| `--guardrails FILE` | `fork` | the source run's recorded guardrails | Replaces them for the fork (recorded as an override) |
+
+```json
+{"guardrails": [
+  {"name": "no-secrets", "type": "secrets", "stages": ["input", "tool_call", "tool_result", "output"], "action": "block"},
+  {"name": "docs-only", "type": "tool_args", "tools": ["readonly_file"], "path_prefixes": ["docs/"], "action": "reject_call"}
+]}
+```
+
+Each guardrail has a unique `name`, a `type` (`deny_patterns`, `max_chars`, `pii`, `secrets`, `tool_args`,
+`json_schema`, `custom`), its `stages` (`input`, `tool_call`, `tool_result`, `output`), an `action` (`block`, the
+default; `reject_call` for `tool_call` only; `warn`), optional `tools` patterns for the tool stages, and its type's
+fields; unknown fields are errors, and a `tools` pattern must match a registered tool. A `block` failure stops the run
+in `guardrail_tripped` (exit code 6). Relative `schema_file` and `file.py:function` paths resolve against the
+guardrails file's directory. Field reference, limits, and examples: [Guardrails Guide](guides/GUARDRAILS_GUIDE.md#configuration-reference)
+and [`examples/guardrails/`](../examples/guardrails/).
 
 ## Notes
 

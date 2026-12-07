@@ -113,3 +113,63 @@ PYTHONPATH=src python -m multi_bot_agentic.cli replay \
 PYTHONPATH=src python -m multi_bot_agentic.cli report \
   --event-log /tmp/multi-bot-agentic-check.sqlite \
   --run-id check-usage
+# Long-term memory: run 1 stores a fact, run 2 recalls it, the read is recorded, and a fork reuses it.
+rm -f /tmp/multi-bot-agentic-check.sqlite.memory /tmp/multi-bot-agentic-check.sqlite.memory-wal \
+  /tmp/multi-bot-agentic-check.sqlite.memory-shm
+MULTIBOT_FAKE_TOOL=memory_put PYTHONPATH=src python -m multi_bot_agentic.cli run \
+  --goal "Remember: the user prefers concise answers as Markdown tables" \
+  --provider fake \
+  --run-id check-memory-1 \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --memory-db /tmp/multi-bot-agentic-check.sqlite.memory
+recalled=$(MULTIBOT_FAKE_TOOL=memory_search PYTHONPATH=src python -m multi_bot_agentic.cli run \
+  --goal "How does the user like answers formatted?" \
+  --provider fake \
+  --run-id check-memory-2 \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --memory-db /tmp/multi-bot-agentic-check.sqlite.memory)
+grep "recalled from memory" <<< "$recalled"
+PYTHONPATH=src python -m multi_bot_agentic.cli memory search "markdown tables" \
+  --memory-db /tmp/multi-bot-agentic-check.sqlite.memory
+# Prints the search mode on stderr: fts5 where this Python's SQLite has FTS5, else like.
+PYTHONPATH=src python -m multi_bot_agentic.cli memory list \
+  --memory-db /tmp/multi-bot-agentic-check.sqlite.memory
+PYTHONPATH=src python -m multi_bot_agentic.cli replay \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --run-id check-memory-2 \
+  --event-type memory_read \
+  --format text
+forked=$(MULTIBOT_FAKE_TOOL=memory_search PYTHONPATH=src python -m multi_bot_agentic.cli fork \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --run-id check-memory-2 \
+  --at-step 0 \
+  --new-run-id check-memory-2-fork \
+  --provider fake \
+  --memory-db /tmp/multi-bot-agentic-check.sqlite.memory)
+grep "recalled from memory" <<< "$forked"
+PYTHONPATH=src python -m multi_bot_agentic.cli report \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --run-id check-memory-2-fork
+
+# Guardrails: a guardrail rejects a tool call outside docs/ and the model re-plans (exit 0); an output
+# tripwire stops a run whose final answer carries an email address (exit 6).
+MULTIBOT_FAKE_TOOL=readonly_file PYTHONPATH=src python -m multi_bot_agentic.cli run \
+  --goal "../.env" \
+  --provider fake \
+  --run-id check-guardrails \
+  --guardrails examples/guardrails/guardrails.json \
+  --event-log /tmp/multi-bot-agentic-check.sqlite
+status=0
+PYTHONPATH=src python -m multi_bot_agentic.cli run \
+  --goal "Plan the launch and send the plan to ops@example.com" \
+  --provider fake \
+  --run-id check-guardrails-tripped \
+  --guardrails examples/guardrails/guardrails.json \
+  --output-schema examples/structured-output/launch-plan.schema.json \
+  --event-log /tmp/multi-bot-agentic-check.sqlite || status=$?
+test "$status" -eq 6
+PYTHONPATH=src python -m multi_bot_agentic.cli replay \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --run-id check-guardrails-tripped \
+  --event-type guardrail_result \
+  --format text

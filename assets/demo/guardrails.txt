@@ -1,0 +1,26 @@
+$ jq -c ".guardrails[] | {name, type, stages, action}" examples/guardrails/guardrails.json
+{"name":"no-secrets","type":"secrets","stages":["input","tool_call","tool_result","output"],"action":"block"}
+{"name":"docs-only","type":"tool_args","stages":["tool_call"],"action":"reject_call"}
+{"name":"no-pii-in-answers","type":"pii","stages":["output"],"action":"block"}
+{"name":"concise-answers","type":"max_chars","stages":["output"],"action":"warn"}
+$ MULTIBOT_FAKE_TOOL=readonly_file multi-bot-agentic run --goal "../.env" --provider fake --event-log demo-output/guardrails.sqlite --run-id recover --guardrails examples/guardrails/guardrails.json | jq -c "{state, answer}"
+{"state":"succeeded","answer":"re-planned without readonly_file after guardrail docs-only rejected the call"}
+$ multi-bot-agentic replay --event-log demo-output/guardrails.sqlite --run-id recover --event-type guardrail_result --format text
+002 created    guardrail_result stage=input step=0 outcome=passed checks=1 failed=0
+017 deciding   guardrail_result stage=tool_call step=2 target=readonly_file outcome=rejected checks=2 failed=1 guardrail=docs-only action=reject_call reason="argument text leaves the working directory (allowed path prefixes: docs, examples, README.md)"
+037 deciding   guardrail_result stage=output step=4 outcome=passed checks=3 failed=0
+$ multi-bot-agentic run --goal "Plan the launch and send the plan to ops@example.com" --provider fake --event-log demo-output/guardrails.sqlite --run-id leak --guardrails examples/guardrails/guardrails.json --output-schema examples/structured-output/launch-plan.schema.json --output-file demo-output/plan.json | jq -c "{state, guardrail: .guardrail.guardrail, stage: .guardrail.stage}"; echo "exit code ${PIPESTATUS[0]}"
+note: run leak stopped: guardrail no-pii-in-answers tripped at the output stage: contains personal data (email address)
+note: its checks: replay --event-log demo-output/guardrails.sqlite --run-id leak --event-type guardrail_result --format text
+{"state":"guardrail_tripped","guardrail":"no-pii-in-answers","stage":"output"}
+exit code 6
+$ multi-bot-agentic replay --event-log demo-output/guardrails.sqlite --run-id leak --format text | tail -5
+065 deciding   decision action=finish rule=model.done-or-budget
+066 validating state_transition
+067 validating guardrail_result stage=output step=6 outcome=tripped checks=3 failed=1 guardrail=no-pii-in-answers action=block reason="contains personal data (email address)"
+068 guardrail_tripped state_transition
+069 guardrail_tripped run_failed result={'guardrail': {'guardrail': 'no-pii-in-answers', 'reason': 'contains personal data (email address)', 'stage': 'output', 'step': 6, 'target': None}, 'reason': 'guardrail no-pii-in-answers tripped at the output stage', 'steps': 6}
+$ ls demo-output/plan.json 2>&1; multi-bot-agentic report --event-log demo-output/guardrails.sqlite | jq -c ".runs[] | {run_id, final_state, outcomes: .guardrails.outcomes}"
+ls: demo-output/plan.json: No such file or directory
+{"run_id":"leak","final_state":"guardrail_tripped","outcomes":{"passed":3,"warned":0,"rejected":0,"tripped":1}}
+{"run_id":"recover","final_state":"succeeded","outcomes":{"passed":2,"warned":0,"rejected":1,"tripped":0}}

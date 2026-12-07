@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+from multi_bot_agentic.guardrails import GuardrailSet
 from multi_bot_agentic.usage import UsageLimits
 
 
@@ -28,6 +29,9 @@ class SafetyPolicy:
             until a human approves or rejects them (human-in-the-loop interrupts).
         usage_limits: Caps on the run's model requests, tokens, and cost, checked before and after
             every model call; a breach stops the run in the resumable ``usage_limit_exceeded`` state.
+        guardrails: Content checks on the run's input, tool calls, tool results, and final output
+            (see :mod:`multi_bot_agentic.guardrails`); a ``block`` failure stops the run in the terminal
+            ``guardrail_tripped`` state. Recorded in the run, so ``resume`` and ``fork`` apply them too.
     """
 
     max_steps: int = 6
@@ -162,6 +166,7 @@ class SafetyPolicy:
     cancellation_file: Path | None = None
     require_approval: frozenset[str] = frozenset()
     usage_limits: UsageLimits = field(default_factory=UsageLimits)
+    guardrails: GuardrailSet = field(default_factory=GuardrailSet)
 
     def requires_approval(self, tool_name: str) -> bool:
         """Return whether a call to ``tool_name`` must pause for a human decision.
