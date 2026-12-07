@@ -144,7 +144,8 @@ def test_scope_flags_and_refused_writes(
     ("args", "message"),
     [
         (["--memory-namespace", "x"], "--memory-namespace needs --memory-db PATH (or MULTIBOT_MEMORY_DB)"),
-        (["--memory-db", "RUNS"], "is the event log; keep long-term memory in its own file"),
+        (["--memory-db", "RUNS"], "is the event log or one of its SQLite files; keep long-term memory in its own file"),
+        (["--memory-db", "RUNS-WAL"], "is the event log or one of its SQLite files"),
         (["--memory-db", "MEMORY", "--memory-read", "bad pattern"], "may only use letters"),
         (["--memory-db", "MEMORY", "--memory-namespace", "a/{user}"], "unknown placeholder(s): user"),
     ],
@@ -154,7 +155,8 @@ def test_invalid_memory_flags_are_refused_before_running(
 ) -> None:
     runs = tmp_path / "runs.sqlite"
     resolved = [
-        str(runs) if item == "RUNS" else str(tmp_path / "m.sqlite") if item == "MEMORY" else item for item in args
+        {"RUNS": str(runs), "RUNS-WAL": f"{runs}-wal", "MEMORY": str(tmp_path / "m.sqlite")}.get(item, item)
+        for item in args
     ]
     code = main(["run", "--goal", "g", "--provider", "fake", "--event-log", str(runs), "--run-id", "x", *resolved])
     assert code == 2
@@ -286,3 +288,65 @@ def test_export_refuses_to_overwrite_the_store(capsys: pytest.CaptureFixture[str
         assert "is the memory store or one of its SQLite files" in err
     code, out, _ = _memory(capsys, tmp_path, "list")
     assert code == 0 and "keep me" in out
+
+
+# Review round 1 (PR #365): files run, resume, and fork must never overwrite, and fail-closed scopes.
+
+SCHEMA = str(Path(__file__).resolve().parents[1] / "examples" / "structured-output" / "launch-plan.schema.json")
+
+
+def test_output_file_may_not_be_the_memory_store(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    memory = tmp_path / "memory.sqlite"
+    _memory(capsys, tmp_path, "put", "--key", "k", "--text", "keep me")
+    code, _, err = _run(
+        capsys,
+        monkeypatch,
+        tmp_path,
+        "checklist",
+        "Plan the launch",
+        "out",
+        "--output-schema",
+        SCHEMA,
+        "--output-file",
+        str(memory),
+    )
+    assert code == 2
+    assert "is the memory store or one of its SQLite files" in err
+    monkeypatch.setenv("MULTIBOT_FAKE_TOOL", "checklist")
+    runs = str(tmp_path / "runs.sqlite")
+    assert (
+        main(
+            [
+                "run",
+                "--goal",
+                "Plan the launch",
+                "--provider",
+                "fake",
+                "--event-log",
+                runs,
+                "--run-id",
+                "done",
+                "--output-schema",
+                SCHEMA,
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    monkeypatch.setenv("MULTIBOT_MEMORY_DB", str(memory))
+    assert main(["resume", "--run-id", "done", "--event-log", runs, "--output-file", f"{memory}-wal"]) == 2
+    assert "is the memory store or one of its SQLite files" in capsys.readouterr().err
+    assert main(["resume", "--run-id", "done", "--event-log", runs, "--output-file", str(memory)]) == 2
+    capsys.readouterr()
+    assert _memory(capsys, tmp_path, "show", "k")[0] == 0
+
+
+def test_a_blank_scope_variable_fails_closed(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MULTIBOT_MEMORY_WRITE", " , ")
+    code, _, err = _run(capsys, monkeypatch, tmp_path, "memory_put", FACT, "blank")
+    assert code == 2
+    assert "MULTIBOT_MEMORY_WRITE has no namespace or pattern" in err
