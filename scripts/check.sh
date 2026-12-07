@@ -113,3 +113,25 @@ PYTHONPATH=src python -m multi_bot_agentic.cli replay \
 PYTHONPATH=src python -m multi_bot_agentic.cli report \
   --event-log /tmp/multi-bot-agentic-check.sqlite \
   --run-id check-usage
+# Guardrails: a guardrail rejects a tool call outside docs/ and the model re-plans (exit 0); an output
+# tripwire stops a run whose final answer carries an email address (exit 6).
+MULTIBOT_FAKE_TOOL=readonly_file PYTHONPATH=src python -m multi_bot_agentic.cli run \
+  --goal "../.env" \
+  --provider fake \
+  --run-id check-guardrails \
+  --guardrails examples/guardrails/guardrails.json \
+  --event-log /tmp/multi-bot-agentic-check.sqlite
+status=0
+PYTHONPATH=src python -m multi_bot_agentic.cli run \
+  --goal "Plan the launch and send the plan to ops@example.com" \
+  --provider fake \
+  --run-id check-guardrails-tripped \
+  --guardrails examples/guardrails/guardrails.json \
+  --output-schema examples/structured-output/launch-plan.schema.json \
+  --event-log /tmp/multi-bot-agentic-check.sqlite || status=$?
+test "$status" -eq 6
+PYTHONPATH=src python -m multi_bot_agentic.cli replay \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --run-id check-guardrails-tripped \
+  --event-type guardrail_result \
+  --format text

@@ -1,0 +1,30 @@
+{
+  "guardrails": [
+    {
+      "name": "no-secrets",
+      "type": "secrets",
+      "stages": ["input", "tool_call", "tool_result", "output"],
+      "action": "block"
+    },
+    {
+      "name": "docs-only",
+      "type": "tool_args",
+      "tools": ["readonly_file"],
+      "path_prefixes": ["docs/", "examples/", "README.md"],
+      "action": "reject_call"
+    },
+    {
+      "name": "no-pii-in-answers",
+      "type": "pii",
+      "stages": ["output"],
+      "action": "block"
+    },
+    {
+      "name": "concise-answers",
+      "type": "max_chars",
+      "stages": ["output"],
+      "max_chars": 4000,
+      "action": "warn"
+    }
+  ]
+}
