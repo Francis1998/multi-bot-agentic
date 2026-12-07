@@ -1201,7 +1201,10 @@ class MemoryStore:
             return
         with self._write_transaction():
             for name in shadows:
-                self._connection.execute(f"DELETE FROM {name}")
+                # FTS5 must still be able to open the table to drop it later: keep its text-free averages (id 1)
+                # and structure (id 10) records, and erase the segments that hold the indexed words.
+                where = " WHERE id NOT IN (1, 10)" if name == "memory_fts_data" else ""
+                self._connection.execute(f"DELETE FROM {name}{where}")
             self._mark_index_stale()
 
 
