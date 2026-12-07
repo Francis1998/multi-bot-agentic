@@ -321,25 +321,27 @@ def _class_end(pattern: str, index: int) -> int:
     return len(pattern)
 
 
-def _end_of_input_anchors(pattern: str, *, multiline: bool = False) -> str:
+def _end_of_input_anchors(pattern: str, flags: int = 0) -> str:
     """Return ``pattern`` with each ``$`` anchor rewritten to ``\\Z``, the end of the string.
 
     JSON Schema patterns follow ECMA-262, where ``$`` matches only at the end of the input.
     Python's ``$`` also matches just before a final newline, so ``^[A-Z]{3}$`` would accept
-    ``"USD\\n"``. An escaped ``\\$`` and a ``$`` in a character class stay literal, and a ``$``
+    ``"USD\\n"``. An escaped ``\\$`` and a ``$`` in a character class stay literal, comments
+    (``(?#...)``, and ``#`` to the end of the line in verbose mode) are copied unread, and a ``$``
     where multi-line mode is on (``(?m)``, ``(?m:...)``) keeps its end-of-line meaning.
 
     Args:
         pattern: A regular expression that compiles.
-        multiline: Whether multi-line mode is on for the whole pattern (a global ``(?m)``).
+        flags: The flags of the compiled pattern, where global inline flags such as ``(?m)`` and
+            ``(?x)`` show up.
 
     Returns:
         The pattern to compile for validation.
     """
 
     parts: list[str] = []
-    # One flag per open group: is multi-line mode on inside it?
-    scopes = [multiline]
+    # Per open group: which of multi-line ("m") and verbose ("x") mode are on inside it.
+    scopes = [frozenset(letter for letter, flag in (("m", re.MULTILINE), ("x", re.VERBOSE)) if flags & flag)]
     index, length = 0, len(pattern)
     while index < length:
         char = pattern[index]
@@ -348,23 +350,43 @@ def _end_of_input_anchors(pattern: str, *, multiline: bool = False) -> str:
             end = index + 2
         elif char == "[":
             end = _class_end(pattern, index)
+        elif pattern.startswith("(?#", index):
+            end = _comment_end(pattern, index + 3, ")")
+        elif char == "#" and "x" in scopes[-1]:
+            end = _comment_end(pattern, index + 1, "\n")
         elif char == "(":
-            flags = _INLINE_FLAGS.match(pattern, index)
-            if flags is None:
+            inline = _INLINE_FLAGS.match(pattern, index)
+            if inline is None:
                 scopes.append(scopes[-1])
             else:
-                end = flags.end()
-                if flags.group(3) == ":":
-                    scopes.append((scopes[-1] or "m" in flags.group(1)) and "m" not in (flags.group(2) or ""))
+                end = inline.end()
+                if inline.group(3) == ":":
+                    scopes.append((scopes[-1] | set(inline.group(1))) - set(inline.group(2) or ""))
         elif char == ")" and len(scopes) > 1:
             scopes.pop()
-        elif char == "$" and not scopes[-1]:
+        elif char == "$" and "m" not in scopes[-1]:
             parts.append(r"\Z")
             index = end
             continue
         parts.append(pattern[index:end])
         index = end
     return "".join(parts)
+
+
+def _comment_end(pattern: str, index: int, terminator: str) -> int:
+    """Return the index just after the comment text that starts at ``index`` and ends at ``terminator``.
+
+    As in Python's parser, an escaped character never ends a comment.
+    """
+
+    while index < len(pattern):
+        if pattern[index] == "\\":
+            index += 2
+        elif pattern[index] == terminator:
+            return index + 1
+        else:
+            index += 1
+    return len(pattern)
 
 
 class _SchemaChecker:
@@ -489,8 +511,8 @@ class _SchemaChecker:
         if problem is not None:
             return f"the pattern {problem}"
         try:
-            multiline = bool(re.compile(value).flags & re.MULTILINE)
-            self.patterns[value] = re.compile(_end_of_input_anchors(value, multiline=multiline))
+            compiled = re.compile(value)
+            self.patterns[value] = re.compile(_end_of_input_anchors(value, compiled.flags))
         except re.error as error:
             return f"invalid regular expression ({error})"
         return None
