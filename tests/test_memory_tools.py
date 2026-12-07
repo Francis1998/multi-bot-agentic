@@ -132,9 +132,9 @@ def test_scopes_confine_bots_to_their_namespaces(store: MemoryStore) -> None:
 def test_run_placeholder_and_glob_patterns(store: MemoryStore) -> None:
     scope = MemoryScope(namespace="runs/{run}", read=("users/*/prefs", "runs/{run}"), write=("runs/{run}",))
     toolkit = MemoryToolkit(store, scope)
-    context = MemoryCallContext(run_id="nightly 2026/12/06", bot=None)
+    context = MemoryCallContext(run_id="nightly-7", bot=None)
     written = _call(toolkit, "memory_put", "scratch note", context)
-    assert written.event["namespace"] == "runs/nightly-2026-12-06"
+    assert written.event["namespace"] == "runs/nightly-7"
     readable = _call(toolkit, "memory_get", '{"key": "k", "namespace": "users/alice/prefs"}', context)
     assert readable.event["status"] == "ok"
     assert (
@@ -221,3 +221,37 @@ def test_recorded_reads_survive_unchanged_writes(store: MemoryStore) -> None:
     recorded = RecordedReads("source", [_read_event(3, key, [])])
     assert toolkit.call("memory_put", {"text": "already stored"}, RUN, recorded=recorded).event["status"] == "unchanged"
     assert toolkit.call("memory_search", {"text": "stored"}, RUN, recorded=recorded).event["source"] == "recorded"
+
+
+# Review round 1 (PR #365): identities in placeholders, and recorded-read invalidation.
+
+
+@pytest.mark.parametrize("run_id", ["nightly 2026/12/06", "writer/a", "x" * 65, "4155550134"])
+def test_ids_that_are_not_safe_namespace_segments_are_refused(store: MemoryStore, run_id: str) -> None:
+    toolkit = MemoryToolkit(store, MemoryScope(namespace="runs/{run}", read=("runs/{run}",), write=("runs/{run}",)))
+    outcome = _call(toolkit, "memory_put", "scratch note", MemoryCallContext(run_id=run_id))
+    assert (outcome.result.ok, outcome.event["status"]) == (False, "invalid")
+    assert "cannot be used in a {run} namespace" in outcome.event["error"]
+    assert store.list_items() == []
+    assert _call(toolkit, "memory_put", "note", MemoryCallContext(run_id="writer-a")).event["status"] == "created"
+
+
+def test_a_ttl_refresh_invalidates_recorded_reads(store: MemoryStore) -> None:
+    toolkit = MemoryToolkit(store)
+    toolkit.call("memory_put", {"text": "kept fact"}, RUN)
+    key = _call(toolkit, "memory_search", "kept").event["request_key"]
+    recorded = RecordedReads("source", [_read_event(3, key, [])])
+    payload = {"text": '{"text": "kept fact", "ttl_seconds": 60}'}
+    refreshed = toolkit.call("memory_put", payload, RUN, recorded=recorded)
+    assert refreshed.event["status"] == "unchanged"
+    assert toolkit.call("memory_search", {"text": "kept"}, RUN, recorded=recorded).event["source"] == "live"
+
+
+def test_a_delete_of_a_missing_key_invalidates_recorded_reads(store: MemoryStore) -> None:
+    toolkit = MemoryToolkit(store)
+    key = _call(toolkit, "memory_get", "gone").event["request_key"]
+    old_hit = {"namespace": "default", "key": "gone", "version": 1, "text": "old"}
+    recorded = RecordedReads("source", [_read_event(3, key, [old_hit])])
+    assert toolkit.call("memory_delete", {"text": "gone"}, RUN, recorded=recorded).event["status"] == "missing"
+    after = toolkit.call("memory_get", {"text": "gone"}, RUN, recorded=recorded)
+    assert (after.event["source"], after.event["hits"]) == ("live", [])

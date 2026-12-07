@@ -292,3 +292,13 @@ def test_a_forks_memory_summary_shows_its_own_configuration(event_log: SQLiteEve
     assert plain.state is RunState.SUCCEEDED
     unscoped = event_log.list_events("fork-without-memory")
     assert memory_summary(unscoped, inherited_through_seq=1 + unscoped[0].payload["inherited_events"]) is None
+
+
+def test_trace_content_redacts_memory_namespaces_and_keys(event_log: SQLiteEventLog, store: MemoryStore) -> None:
+    _runner(event_log, store, "memory_put").run('{"key": "password:hunter2", "text": "rotate it"}', run_id="secret")
+    events = event_log.list_events("secret")
+    span = next(
+        span for span in build_trace(events, include_content=True).spans if span.name == "execute_tool memory_put"
+    )
+    assert span.attributes["multi_bot_agentic.memory.key"] == "password:[REDACTED]"
+    assert "hunter2" not in render_mermaid(events, include_content=True).split("ok (")[1].split(")")[0]
