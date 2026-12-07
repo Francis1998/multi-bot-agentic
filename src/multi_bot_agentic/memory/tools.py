@@ -48,7 +48,6 @@ HIT_PREFIX: Final[str] = "- ["
 _PLACEHOLDER: Final[re.Pattern[str]] = re.compile(r"\{([^{}]*)\}")
 _PLACEHOLDERS: Final[frozenset[str]] = frozenset({"bot", "run"})
 _PATTERN_CHARS: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.*?!\[\]/-]{1,200}$")
-_UNSAFE_SEGMENT_CHARS: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_.-]")
 
 _NAMESPACE_ARGUMENT: Final[dict[str, Any]] = {
     "type": "string",
@@ -307,17 +306,19 @@ class MemoryToolkit:
         base: dict[str, Any] = {"tool": tool, "op": tool.removeprefix("memory_"), "bot": context.bot}
         if context.step is not None:
             base["step"] = context.step
+        reading = event_type is EventType.MEMORY_READ
         try:
             args = parse_arguments(tool, arguments)
             namespace = validate_namespace(args.get("namespace") or self.scope.default_namespace(context))
+            # Expanding {bot}/{run} refuses ids that are not safe namespace segments (see _segment).
+            allowed = (self.scope.readable if reading else self.scope.writable)(namespace, context)
+            patterns = self.scope.read if reading else self.scope.write
+            shown = ", ".join(_expand(pattern, context) for pattern in patterns) or "none"
         except MemoryStoreError as error:
             return _failed(tool, event_type, base, "invalid", str(error))
         base["namespace"] = namespace
-        allowed = self.scope.readable if event_type is EventType.MEMORY_READ else self.scope.writable
-        if not allowed(namespace, context):
-            patterns = self.scope.read if event_type is EventType.MEMORY_READ else self.scope.write
-            kind = "read" if event_type is EventType.MEMORY_READ else "write"
-            shown = ", ".join(_expand(pattern, context) for pattern in patterns) or "none"
+        if not allowed:
+            kind = "read" if reading else "write"
             return _failed(
                 tool, event_type, base, "refused", f"namespace {namespace} is outside the {kind} scope ({shown})"
             )
@@ -403,7 +404,8 @@ class MemoryToolkit:
                 provenance=provenance,
             )
             item = result.item
-            changed = result.status != "unchanged"
+            # A TTL refresh changes the item's expiry even when its text is unchanged.
+            changed = result.status != "unchanged" or ttl is not None
             event = base | {
                 "status": result.status,
                 "key": item.key,
@@ -421,7 +423,8 @@ class MemoryToolkit:
             summary: dict[str, Any] = {"key": item.key, "version": item.version, "status": result.status}
         else:
             deleted = self.store.delete(namespace, args["key"], provenance=provenance)
-            changed = deleted.deleted
+            # Missing or not, the key is gone for the fork's later reads.
+            changed = True
             status = "deleted" if deleted.deleted else "missing"
             event = base | {"status": status, "key": deleted.key, "version": deleted.version}
             if deleted.deleted:
@@ -553,17 +556,40 @@ def _check_placeholders(template: Any, label: str) -> str:
 
 
 def _expand(template: str, context: MemoryCallContext) -> str:
-    """Replace ``{bot}`` and ``{run}`` with the call's bot and run (``default`` when absent)."""
+    """Replace ``{bot}`` and ``{run}`` with the call's bot and run (``default`` when absent).
 
-    values = {"bot": _segment(context.bot), "run": _segment(context.run_id)}
+    Raises:
+        MemoryStoreError: If a placeholder's id is not a safe namespace segment.
+    """
+
+    names = set(_PLACEHOLDER.findall(template))
+    values = {
+        "bot": _segment(context.bot, "bot") if "bot" in names else "",
+        "run": _segment(context.run_id, "run") if "run" in names else "",
+    }
     return _PLACEHOLDER.sub(lambda match: values.get(match.group(1), match.group(0)), template)
 
 
-def _segment(value: str | None) -> str:
-    """Return ``value`` as one namespace segment."""
+def _segment(value: str | None, name: str) -> str:
+    """Return a bot or run id as one namespace segment, used verbatim so distinct ids never share a namespace.
 
-    cleaned = _UNSAFE_SEGMENT_CHARS.sub("-", value or "")[:64]
-    return cleaned or DEFAULT_NAMESPACE
+    Raises:
+        MemoryStoreError: If the id is not 1-64 letters, digits, ``_``, ``.``, ``-``, or looks like personal
+            data (it would be refused as a namespace).
+    """
+
+    if value is None:
+        return DEFAULT_NAMESPACE
+    try:
+        if "/" in value:
+            raise MemoryStoreError("contains '/'")
+        validate_namespace(value)
+    except MemoryStoreError as error:
+        raise MemoryStoreError(
+            f"this {name} id cannot be used in a {{{name}}} namespace: use 1-64 letters, digits, '_', '.', '-' "
+            "and no personal data"
+        ) from error
+    return value
 
 
 def _in_scope(namespace: str, patterns: Sequence[str], context: MemoryCallContext) -> bool:

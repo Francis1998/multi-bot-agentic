@@ -627,7 +627,9 @@ class _TraceBuilder:
             shown = ("status", "source", "hits", "version") + (("namespace", "key") if self.include_content else ())
             for name in shown:
                 value = memory.get(name)
-                if isinstance(value, (str, int)) and not isinstance(value, bool):
+                if isinstance(value, str) and name in {"namespace", "key"}:
+                    attributes[f"{NAMESPACE}.memory.{name}"] = redact_text(value)
+                elif isinstance(value, (str, int)) and not isinstance(value, bool):
                     attributes[f"{NAMESPACE}.memory.{name}"] = value
         if call.ok is not None:
             attributes[f"{NAMESPACE}.tool.ok"] = call.ok
