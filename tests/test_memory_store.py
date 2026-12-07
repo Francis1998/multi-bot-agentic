@@ -118,12 +118,12 @@ def test_ttl_expiry_prune_and_refresh(store: MemoryStore, clock: Clock) -> None:
     assert store.search("session", "staging cluster") == []
     assert [item.key for item in store.list_items("session")] == ["keep"]
 
-    assert [item.key for item in store.prune(dry_run=True)] == ["token-hint"]
+    assert [item.key for item in store.prune(dry_run=True).items] == ["token-hint"]
     assert store.get("session", "token-hint", include_expired=True) is not None
-    assert [item.key for item in store.prune()] == ["token-hint"]
+    assert [item.key for item in store.prune().items] == ["token-hint"]
     assert store.get("session", "token-hint", include_expired=True) is None
     assert store.history("session", "token-hint") == []  # retention erases the history too
-    assert store.prune() == []
+    assert store.prune().items == []
 
 
 def test_update_without_ttl_keeps_the_expiry_and_expired_keys_are_recreated(store: MemoryStore, clock: Clock) -> None:
@@ -371,7 +371,9 @@ def _database_contains(path: Path, needle: str) -> bool:
 
     connection = sqlite3.connect(path)
     try:
-        tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        # Virtual tables are skipped: their shadow tables hold the raw data.
+        query = "SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'"
+        tables = [row[0] for row in connection.execute(query)]
         for table in tables:
             for row in connection.execute(f'SELECT * FROM "{table}"'):
                 for value in row:
@@ -454,3 +456,21 @@ def test_import_with_a_null_expiry_clears_the_expiry(store: MemoryStore) -> None
     ]
     store.import_items(records)
     assert [item.expires_at for item in store.list_items("n")] == [None, None]
+
+
+@needs_fts5
+def test_a_store_opened_without_fts5_discards_the_index_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from multi_bot_agentic.memory import store as store_module
+
+    path = tmp_path / "memory.sqlite"
+    with MemoryStore(path) as memory:
+        memory.put("n", "k", "the zebra codeword")
+        memory.put("n", "keep", "an ordinary memory")
+    monkeypatch.setattr(store_module, "fts5_available", lambda: False)
+    with MemoryStore(path) as memory:
+        assert memory.search_mode == SEARCH_LIKE
+        memory.delete("n", "k", purge=True)
+    assert not _database_contains(path, "zebra")
+    monkeypatch.undo()
+    with MemoryStore(path) as memory:
+        assert [hit.item.key for hit in memory.search("n", "ordinary memory")] == ["keep"]

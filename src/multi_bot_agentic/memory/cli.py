@@ -417,8 +417,9 @@ def _import(store: MemoryStore, args: argparse.Namespace) -> int:
 
 
 def _prune(store: MemoryStore, args: argparse.Namespace) -> int:
-    items = store.prune(dry_run=args.dry_run)
-    _print_json({"dry_run": args.dry_run, "pruned": [f"{item.namespace}#{item.key}" for item in items]})
+    result = store.prune(dry_run=args.dry_run)
+    pruned = [f"{item.namespace}#{item.key}" for item in result.items]
+    _print_json({"dry_run": args.dry_run, "pruned": pruned, "history_entries": result.history_entries})
     return 0
 
 

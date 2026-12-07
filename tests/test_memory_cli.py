@@ -217,7 +217,7 @@ def test_memory_commands_round_trip(capsys: pytest.CaptureFixture[str], tmp_path
     code, out, _ = _memory(capsys, tmp_path, "import", str(export_path), "--by", "restore")
     assert json.loads(out)["created"] == 1
     code, out, _ = _memory(capsys, tmp_path, "prune", "--dry-run")
-    assert json.loads(out) == {"dry_run": True, "pruned": []}
+    assert json.loads(out) == {"dry_run": True, "pruned": [], "history_entries": 0}
 
 
 def test_memory_commands_report_errors(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:

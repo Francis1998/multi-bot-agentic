@@ -327,6 +327,19 @@ class DeleteResult:
 
 
 @dataclass(frozen=True)
+class PruneResult:
+    """Outcome of :meth:`MemoryStore.prune`.
+
+    Attributes:
+        items: Expired items erased (or, in a dry run, that would be), ordered by namespace and key.
+        history_entries: History entries erased with them or because their own expiry passed.
+    """
+
+    items: list[MemoryItem]
+    history_entries: int
+
+
+@dataclass(frozen=True)
 class ImportSummary:
     """Outcome of :meth:`MemoryStore.import_items`.
 
@@ -402,17 +415,23 @@ def validate_prefix(prefix: Any) -> str:
     return validate_namespace(prefix)
 
 
-def validate_key(key: Any) -> str:
+def validate_key(key: Any, *, check_sensitive: bool = True) -> str:
     """Return ``key`` when it is a valid key (1-128 letters, digits, ``_``, ``.``, ``:``, ``-``).
 
+    Args:
+        key: The key.
+        check_sensitive: Refuse a key that looks like personal data or a secret (writes); lookups skip it,
+            so every stored key (including a derived one) can be read and deleted.
+
     Raises:
-        MemoryStoreError: If it is invalid or looks like personal data or a secret.
+        MemoryStoreError: If it is invalid (or, when checked, looks like personal data or a secret).
     """
 
     if not isinstance(key, str) or not _KEY.match(key):
         shown = key[:80] if isinstance(key, str) else key
         raise MemoryStoreError(f"invalid key {shown!r}: use 1-128 letters, digits, '_', '.', ':', '-'")
-    _refuse_sensitive("key", key)
+    if check_sensitive:
+        _refuse_sensitive("key", key)
     return key
 
 
@@ -527,7 +546,15 @@ class MemoryStore:
         self._redactor = ObservationRedactor()
         self._connection = sqlite3.connect(path)
         try:
+            # Refuse another application's database before changing anything in it.
+            tables = {
+                str(row[0]) for row in self._connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+            if tables and "memory_items" not in tables:
+                raise MemoryStoreError(f"{path} is not a memory store (it holds other tables); use a separate file")
             self._connection.execute("PRAGMA journal_mode=WAL")
+            # Deleted memories are overwritten on disk, not just unlinked.
+            self._connection.execute("PRAGMA secure_delete=ON")
             version = int(self._connection.execute("PRAGMA user_version").fetchone()[0])
             if version > SCHEMA_VERSION:
                 raise MemoryStoreError(
@@ -535,12 +562,16 @@ class MemoryStore:
                 )
             self._connection.executescript(SCHEMA_SQL)
             self._connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            available = fts5_available()
-            if use_fts is True and not available:
+            # With FTS5 the index is kept current even when use_fts=False only switches search to LIKE.
+            self._fts_module = fts5_available()
+            if use_fts is True and not self._fts_module:
                 raise MemoryStoreError("SQLite FTS5 is not available in this Python build; use the LIKE fallback")
-            self._fts_table = self._has_table("memory_fts")
-            self.search_mode = self._prepare_fts() if (available if use_fts is None else use_fts) else SEARCH_LIKE
             self._connection.commit()
+            if self._fts_module:
+                self._refresh_index()
+            else:
+                self._discard_index_copy()
+            self.search_mode = SEARCH_FTS5 if self._fts_module and use_fts is not False else SEARCH_LIKE
         except BaseException:
             self._connection.close()
             raise
@@ -601,13 +632,14 @@ class MemoryStore:
         expires = None if ttl_seconds is None else now + timedelta(seconds=self._ttl(ttl_seconds))
         prepared = self._prepare(namespace, key, text, metadata)
         with self._write_transaction():
-            return self._write(prepared, expires, now, provenance or Provenance("api"), refresh=ttl_seconds is not None)
+            writer = provenance or Provenance("api")
+            return self._write(prepared, expires, now, writer, explicit_expiry=ttl_seconds is not None)
 
     def get(self, namespace: str, key: str, *, include_expired: bool = False) -> MemoryItem | None:
         """Return the item stored under ``namespace``/``key``, or ``None`` (expired items count as missing)."""
 
         validate_namespace(namespace)
-        validate_key(key)
+        validate_key(key, check_sensitive=False)
         row = self._connection.execute(
             f"SELECT {_ITEM_COLUMNS} FROM memory_items WHERE namespace = ? AND key = ?", (namespace, key)
         ).fetchone()
@@ -652,7 +684,7 @@ class MemoryStore:
 
         prefix = validate_prefix(namespace_prefix)
         sql = f"SELECT {_ITEM_COLUMNS} FROM memory_items WHERE {_PREFIX_SQL}"
-        params: list[Any] = [prefix, prefix, _prefix_like(prefix)]
+        params: list[Any] = _prefix_params(prefix)
         if not include_expired:
             sql += " AND (expires_at IS NULL OR expires_at > ?)"
             params.append(_iso(self.now()))
@@ -666,7 +698,7 @@ class MemoryStore:
         """Return every recorded change of ``namespace``/``key``, oldest first (empty after a purge)."""
 
         validate_namespace(namespace)
-        validate_key(key)
+        validate_key(key, check_sensitive=False)
         rows = self._connection.execute(
             "SELECT namespace, key, version, op, text, metadata_json, expires_at, changed_at, provenance_json "
             "FROM memory_history WHERE namespace = ? AND key = ? ORDER BY id",
@@ -706,7 +738,7 @@ class MemoryStore:
         """
 
         validate_namespace(namespace)
-        validate_key(key)
+        validate_key(key, check_sensitive=False)
         now = self.now()
         with self._write_transaction():
             row = self._connection.execute(
@@ -717,6 +749,7 @@ class MemoryStore:
                 self._remove(int(row[0]))
                 if row[2] is not None and row[2] <= _iso(now):
                     self._erase_history(namespace, key)
+                    self._compact_index()
                     row = None
                 else:
                     version = int(row[1]) + 1
@@ -724,27 +757,50 @@ class MemoryStore:
                         writer = provenance or Provenance("api")
                         self._record(namespace, key, version, "delete", None, None, None, now, writer)
             purged = self._erase_history(namespace, key) if purge else 0
+            if purge:
+                self._compact_index()
         return DeleteResult(namespace=namespace, key=key, deleted=row is not None, version=version, purged=purged)
 
-    def prune(self, *, dry_run: bool = False) -> list[MemoryItem]:
-        """Erase expired items together with their history (retention), or only list them with ``dry_run``.
+    def prune(self, *, dry_run: bool = False) -> PruneResult:
+        """Erase expired items with their history, and every expired version left in a history (retention).
+
+        A version's retention is the expiry it was written with, so the text of a deleted or rewritten key is
+        erased once its expiry passes too. ``dry_run`` reports what would be erased and changes nothing.
 
         Returns:
-            The expired items, ordered by namespace and key.
+            The expired items (ordered by namespace and key) and the number of history entries erased.
         """
 
-        with self._write_transaction():
+        now = _iso(self.now())
+        if self._connection.in_transaction:
+            self._connection.commit()
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
             rows = self._connection.execute(
                 f"SELECT id, {_ITEM_COLUMNS} FROM memory_items WHERE expires_at IS NOT NULL AND expires_at <= ? "
                 "ORDER BY namespace, key",
-                (_iso(self.now()),),
+                (now,),
             ).fetchall()
             items = [_item(row[1:]) for row in rows]
-            if not dry_run:
-                for row, item in zip(rows, items, strict=True):
-                    self._remove(int(row[0]))
-                    self._erase_history(item.namespace, item.key)
-        return items
+            erased = 0
+            for row, item in zip(rows, items, strict=True):
+                self._remove(int(row[0]))
+                erased += self._erase_history(item.namespace, item.key)
+            erased += int(
+                self._connection.execute(
+                    "DELETE FROM memory_history WHERE expires_at IS NOT NULL AND expires_at <= ?", (now,)
+                ).rowcount
+            )
+            if (items or erased) and not dry_run:
+                self._compact_index()
+        except BaseException:
+            self._connection.rollback()
+            raise
+        if dry_run:
+            self._connection.rollback()
+        else:
+            self._connection.commit()
+        return PruneResult(items=items, history_entries=erased)
 
     def export_items(self, namespace_prefix: str = "") -> list[dict[str, Any]]:
         """Return the live items under ``namespace_prefix`` as dictionaries (for ``memory export`` JSONL)."""
@@ -778,13 +834,19 @@ class MemoryStore:
             if expires is not None and expires <= now:
                 skipped += 1
                 continue
+            if expires is not None and (expires - now).total_seconds() > self.limits.max_ttl_seconds:
+                raise MemoryStoreError(
+                    f"record {index}: expires_at is more than {self.limits.max_ttl_seconds} seconds away "
+                    "(the TTL limit)"
+                )
             prepared.append((entry, expires))
         statuses: dict[str, int] = {"created": 0, "updated": 0, "unchanged": 0}
         redactions = 0
         with self._write_transaction():
             for index, (entry, expires) in enumerate(prepared, 1):
                 try:
-                    result = self._write(entry, expires, now, provenance or Provenance("import"), refresh=True)
+                    writer = provenance or Provenance("import")
+                    result = self._write(entry, expires, now, writer, explicit_expiry=True)
                 except MemoryStoreError as error:
                     raise MemoryStoreError(f"record {index}: {error}") from error
                 statuses[result.status] += 1
@@ -806,7 +868,9 @@ class MemoryStore:
         size = len(metadata_json.encode("utf-8"))
         if size > self.limits.max_metadata_bytes:
             raise MemoryStoreError(f"metadata is {size} bytes as JSON; the limit is {self.limits.max_metadata_bytes}")
-        resolved = derive_key(clean) if key is None else validate_key(key)
+        derived = derive_key(clean)
+        # A key equal to the text's digest is not personal data, even when its digits look like a phone number.
+        resolved = derived if key is None or key == derived else validate_key(key)
         redactions = Redactions(
             count=scrubbed.redaction_count + count,
             categories=tuple(sorted(set(scrubbed.categories) | categories)),
@@ -836,15 +900,32 @@ class MemoryStore:
             if isinstance(value, list):
                 return [scrub(item) for item in value]
             if isinstance(value, dict):
+                for name in value:
+                    found_in_key = self._redactor.redact(name)
+                    if found_in_key.redaction_count:
+                        raise MemoryStoreError(
+                            "a metadata key looks like it contains personal data or a secret "
+                            f"({', '.join(found_in_key.categories)}); rename it"
+                        )
                 return {name: scrub(item) for name, item in value.items()}
             return value
 
         return scrub(normalized), sum(found), categories
 
     def _write(
-        self, entry: _Prepared, expires: datetime | None, now: datetime, provenance: Provenance, *, refresh: bool
+        self,
+        entry: _Prepared,
+        expires: datetime | None,
+        now: datetime,
+        provenance: Provenance,
+        *,
+        explicit_expiry: bool,
     ) -> PutResult:
-        """Create or update one prepared item inside a write transaction."""
+        """Create or update one prepared item inside a write transaction.
+
+        With ``explicit_expiry`` the write sets the expiry to ``expires`` (``None``: never); without it an
+        existing key keeps its expiry.
+        """
 
         row = self._connection.execute(
             f"SELECT id, {_ITEM_COLUMNS} FROM memory_items WHERE namespace = ? AND key = ?",
@@ -855,19 +936,25 @@ class MemoryStore:
             # Erase the expired item as prune would, so its old versions never outlive it in the history.
             self._remove(int(row[0]))
             self._erase_history(entry.namespace, entry.key)
+            self._compact_index()
             row = current = None
         stamp = _iso(now)
         if row is not None and current is not None:
             item_id = int(row[0])
+            wanted = _iso(expires) if expires is not None else None
             if current.text == entry.text and current.metadata == entry.metadata:
-                if refresh and expires is not None:
-                    current = replace(current, expires_at=_iso(expires))
+                if explicit_expiry and wanted != current.expires_at:
+                    current = replace(current, expires_at=wanted)
+                    self._connection.execute("UPDATE memory_items SET expires_at = ? WHERE id = ?", (wanted, item_id))
+                    # The current version's retention moves with the item's.
                     self._connection.execute(
-                        "UPDATE memory_items SET expires_at = ? WHERE id = ?", (current.expires_at, item_id)
+                        "UPDATE memory_history SET expires_at = ? WHERE namespace = ? AND key = ? AND version = ? "
+                        "AND op = 'put'",
+                        (wanted, entry.namespace, entry.key, current.version),
                     )
                 return PutResult(item=current, status="unchanged", redactions=entry.redactions)
             version, created_at, status = current.version + 1, current.created_at, "updated"
-            expires_at = _iso(expires) if expires is not None else current.expires_at
+            expires_at = wanted if explicit_expiry else current.expires_at
             self._connection.execute(
                 "UPDATE memory_items SET text = ?, metadata_json = ?, version = ?, updated_at = ?, expires_at = ?, "
                 "provenance_json = ? WHERE id = ?",
@@ -926,6 +1013,7 @@ class MemoryStore:
     def _search_fts(self, prefix: str, words: Sequence[str], count: int, include_expired: bool) -> list[MemoryHit]:
         """Rank matches with FTS5 BM25 (any query word matches)."""
 
+        self._refresh_index()
         match = " OR ".join('"' + word.replace('"', '""') + '"' for word in words)
         columns = ", ".join(f"i.{name.strip()}" for name in _ITEM_COLUMNS.split(","))
         sql = (
@@ -933,7 +1021,7 @@ class MemoryStore:
             "JOIN memory_items AS i ON i.id = memory_fts.rowid "
             f"WHERE memory_fts MATCH ? AND {_PREFIX_SQL.replace('namespace', 'i.namespace')}"
         )
-        params: list[Any] = [match, prefix, prefix, _prefix_like(prefix)]
+        params: list[Any] = [match, *_prefix_params(prefix)]
         if not include_expired:
             sql += " AND (i.expires_at IS NULL OR i.expires_at > ?)"
             params.append(_iso(self.now()))
@@ -952,7 +1040,7 @@ class MemoryStore:
         stems = list(dict.fromkeys(_light_stem(word) for word in words))
         matches = " OR ".join("(lower(key) || ' ' || lower(text)) LIKE ? ESCAPE '\\'" for _ in stems)
         sql = f"SELECT {_ITEM_COLUMNS} FROM memory_items WHERE {_PREFIX_SQL} AND ({matches})"
-        params: list[Any] = [prefix, prefix, _prefix_like(prefix), *(_like_pattern(stem) for stem in stems)]
+        params: list[Any] = [*_prefix_params(prefix), *(_like_pattern(stem) for stem in stems)]
         if not include_expired:
             sql += " AND (expires_at IS NULL OR expires_at > ?)"
             params.append(_iso(self.now()))
@@ -979,10 +1067,17 @@ class MemoryStore:
         """Delete one item row and its search index entry."""
 
         self._connection.execute("DELETE FROM memory_items WHERE id = ?", (item_id,))
-        if self.search_mode == SEARCH_FTS5:
+        self._unindex(item_id)
+
+    def _unindex(self, item_id: int) -> None:
+        """Remove one item from the FTS5 index (without FTS5: its stored copy, and mark the index stale)."""
+
+        if self._fts_module:
             self._connection.execute("DELETE FROM memory_fts WHERE rowid = ?", (item_id,))
-        elif self._fts_table:
-            self._mark_index_stale()
+            return
+        self._mark_index_stale()
+        if self._has_table("memory_fts_content"):
+            self._connection.execute("DELETE FROM memory_fts_content WHERE id = ?", (item_id,))
 
     def _erase_history(self, namespace: str, key: str) -> int:
         """Delete every history entry of one key and return how many there were."""
@@ -996,19 +1091,29 @@ class MemoryStore:
     def _index(self, item_id: int, entry: _Prepared) -> None:
         """Replace the search index entry of one item."""
 
-        if self.search_mode == SEARCH_FTS5:
-            self._connection.execute("DELETE FROM memory_fts WHERE rowid = ?", (item_id,))
+        self._unindex(item_id)
+        if self._fts_module:
             self._connection.execute(
                 "INSERT INTO memory_fts (rowid, namespace, key, text) VALUES (?, ?, ?, ?)",
                 (item_id, entry.namespace, entry.key, entry.text),
             )
-        elif self._fts_table:
-            self._mark_index_stale()
 
     def _mark_index_stale(self) -> None:
-        """Note that an FTS5 index written elsewhere missed a change, so the next FTS5 open rebuilds it."""
+        """Note that the FTS5 index missed a change, so the next FTS5 search or open rebuilds it."""
 
         self._connection.execute("INSERT OR REPLACE INTO memory_meta (name, value) VALUES ('fts_stale', '1')")
+
+    def _index_stale(self) -> bool:
+        """Return whether a writer without FTS5 changed items since the index was built."""
+
+        row = self._connection.execute("SELECT value FROM memory_meta WHERE name = 'fts_stale'").fetchone()
+        return row is not None and row[0] == "1"
+
+    def _compact_index(self) -> None:
+        """Merge the FTS5 index so erased text leaves no tokens behind in older index segments."""
+
+        if self._fts_module:
+            self._connection.execute("INSERT INTO memory_fts (memory_fts) VALUES ('optimize')")
 
     def _record(
         self,
@@ -1071,19 +1176,33 @@ class MemoryStore:
         row = self._connection.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (name,)).fetchone()
         return row is not None
 
-    def _prepare_fts(self) -> str:
-        """Create the FTS5 index, rebuilding it when it is new or missed writes made without FTS5."""
+    def _refresh_index(self) -> None:
+        """Create the FTS5 index, or rebuild it from the items after a writer without FTS5 changed them."""
 
-        self._connection.execute(_FTS_SQL)
-        stale = self._connection.execute("SELECT value FROM memory_meta WHERE name = 'fts_stale'").fetchone()
-        if not self._fts_table or (stale is not None and stale[0] == "1"):
-            self._connection.execute("DELETE FROM memory_fts")
+        if self._has_table("memory_fts") and not self._index_stale():
+            return
+        with self._write_transaction():
+            exists, stale = self._has_table("memory_fts"), self._index_stale()
+            if exists and not stale:
+                return
+            if exists:
+                self._connection.execute("DROP TABLE memory_fts")
+            self._connection.execute(_FTS_SQL)
             self._connection.execute(
                 "INSERT INTO memory_fts (rowid, namespace, key, text) SELECT id, namespace, key, text FROM memory_items"
             )
             self._connection.execute("INSERT OR REPLACE INTO memory_meta (name, value) VALUES ('fts_stale', '0')")
-        self._fts_table = True
-        return SEARCH_FTS5
+
+    def _discard_index_copy(self) -> None:
+        """Without FTS5, empty an FTS5 index written elsewhere (it cannot be kept current); it is rebuilt later."""
+
+        shadows = [name for name in _FTS_SHADOW_TABLES if self._has_table(name)]
+        if not shadows:
+            return
+        with self._write_transaction():
+            for name in shadows:
+                self._connection.execute(f"DELETE FROM {name}")
+            self._mark_index_stale()
 
 
 @dataclass(frozen=True)
@@ -1098,14 +1217,21 @@ class _Prepared:
     redactions: Redactions
 
 
-# Matches a namespace prefix: ``?`` is the prefix (twice), then its ``LIKE`` pattern for descendants.
-_PREFIX_SQL: Final[str] = "(? = '' OR namespace = ? OR namespace LIKE ? ESCAPE '\\')"
+# Matches a namespace prefix (see _prefix_params), case-sensitively like the scope checks; LIKE would not be.
+_PREFIX_SQL: Final[str] = "(? = '' OR namespace = ? OR substr(namespace, 1, length(?)) = ?)"
+# Tables FTS5 stores the index of memory_fts in (memory_fts_config holds settings only).
+_FTS_SHADOW_TABLES: Final[tuple[str, ...]] = (
+    "memory_fts_data",
+    "memory_fts_idx",
+    "memory_fts_content",
+    "memory_fts_docsize",
+)
 
 
-def _prefix_like(prefix: str) -> str:
-    """Return the ``LIKE`` pattern of a prefix's descendants (``a/b`` -> ``a/b/%``)."""
+def _prefix_params(prefix: str) -> list[Any]:
+    """Return the parameters of :data:`_PREFIX_SQL`: the prefix twice, then its descendants' start twice."""
 
-    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
+    return [prefix, prefix, prefix + "/", prefix + "/"]
 
 
 def _item(row: Sequence[Any]) -> MemoryItem:
