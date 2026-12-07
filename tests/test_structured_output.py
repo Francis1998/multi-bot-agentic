@@ -166,6 +166,7 @@ def test_errors_are_capped_and_counted() -> None:
         ({"enum": []}, "schema #/enum: expected a non-empty array"),
         ({"anyOf": []}, "schema #/anyOf: expected a non-empty array of schemas"),
         ({"pattern": "("}, "schema #/pattern: invalid regular expression"),
+        ({"pattern": "(?#[)(a+)+]"}, "schema #/pattern: the pattern repeats a group whose content varies in length"),
         ({"properties": []}, "schema #/properties: expected an object of schemas"),
         ([], "schema #: expected a schema object or a boolean, got array"),
         (
@@ -209,6 +210,31 @@ def test_schema_limits() -> None:
         ("(a)\\1", "backreference"),
         ("(?P<n>a)(?P=n)", "backreference"),
         ("a" * 257, "the limit is 256"),
+        # The check reads a pattern as `re` does. A comment adds nothing, so it cannot hide a class
+        # bracket, a parenthesis, or a backreference, nor separate a group from its quantifier; an
+        # escaped `)` or newline does not end a comment.
+        ("(?#\\)[)(a+)+]", "repeats a group whose content varies"),
+        ("(a+(?#())+b", "repeats a group whose content varies"),
+        ("(a+)(?#c)+", "repeats a group whose content varies"),
+        ("(?#[)(a)\\1]", "backreference"),
+        ("(?x)#\\\n[\n(a+)+]", "repeats a group whose content varies"),
+        ("(?x:#[\n(a+)+])", "repeats a group whose content varies"),
+        ("(?x)(a+)#c\n+", "repeats a group whose content varies"),
+        ("(?x)(a+) +", "repeats a group whose content varies"),
+        # Python 3.10 still accepts global flags mid-pattern: they add nothing, and a verbose flag
+        # re-reads the whole pattern in verbose mode once one is met outside a verbose group.
+        ("(a+)(?i)+", "repeats a group whose content varies"),
+        ("(a+) +(?x)", "repeats a group whose content varies"),
+        ("(?x:(?x))(?i)(a+) +", "repeats a group whose content varies"),
+        ("(?x:(?x))#(a+)+", "repeats a group whose content varies"),
+        ("x#(a+)+", "repeats a group whose content varies"),
+        ("^([A-Z]+) +[0-9]+$", None),
+        ("(?x)(?-x:(a+) +)", None),
+        ("(?x)^[a-z]+$  # not (a+)+", None),
+        # `{,n}` and `{,}` are quantifiers; `{}` is literal text.
+        ("(a+){,3}", "repeats a group whose content varies"),
+        ("(a+){,}", "repeats a group whose content varies"),
+        ("(a+){}", None),
     ],
 )
 def test_pattern_problem(pattern: str, refused: str | None) -> None:
