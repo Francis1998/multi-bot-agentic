@@ -27,8 +27,9 @@
   memory result after a memory tool call. `fork --dry-run` checks the memory settings without creating or opening the
   store. Review hardening: SQLite files that are not memory stores are refused untouched, `--memory-db` and
   `--output-file` may not name the event log, the store, or their SQLite files, blank scope variables fail closed,
-  namespace prefixes match case-sensitively, `{bot}`/`{run}` ids that are not safe segments are refused instead of
-  rewritten, metadata keys that look like personal data are refused, prune erases history entries whose own expiry
+  namespace prefixes match case-sensitively, `{bot}`/`{run}` ids that are not safe segments are encoded collision-free
+  instead of rewritten, forks replay reads that failed in their source, memory events record the store and scope
+  they ran with (`report` lists differing ones under `configs_used`), metadata keys that look like personal data are refused, prune erases history entries whose own expiry
   passed, imports respect the TTL limit and can clear an expiry, deletes use `secure_delete` and purges compact the
   FTS5 index (kept current even when search uses `LIKE`, and rebuilt after writes without FTS5), derived keys stay
   readable, TTL refreshes and deletes invalidate a fork's recorded reads, and `trace --include-content` redacts memory

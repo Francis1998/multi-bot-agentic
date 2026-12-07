@@ -303,8 +303,9 @@ opens a SQLite memory store and registers, allowlists, and advertises the `memor
 | `--memory-ttl-seconds N` | `MULTIBOT_MEMORY_TTL_SECONDS` | never | Expiry of bot writes that set no `ttl_seconds` |
 
 Flags replace their variables (a non-blank variable that names no pattern, such as `,`, is an error), and `resume`
-and `fork` use the settings they are given (like `--mcp-config`). `{bot}`/`{run}` expand to the id verbatim; ids
-that are not 1-64 letters, digits, `_`, `.`, `-` make memory calls under such a scope fail as `invalid`. The run
+and `fork` use the settings they are given (like `--mcp-config`; each memory event records the settings it used).
+`{bot}`/`{run}` expand to the id verbatim when it is 1-64 letters, digits, `_`, `.`, `-` that do not look like personal
+data, and otherwise to `x--` and 24 letters derived from it (so `--run-id 1733500000` still gets its own namespace). The run
 records the store and effective scope in `run_created` (a fork in `run_forked`). Limits: 2,000 characters of text,
 2,048 bytes of metadata, 1,000 live items per namespace, 20 search results. Without FTS5 in the Python's SQLite build,
 search falls back to `LIKE` matching. See the [Long-Term Memory Guide](guides/LONG_TERM_MEMORY_GUIDE.md).

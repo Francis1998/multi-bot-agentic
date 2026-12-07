@@ -155,9 +155,11 @@ Namespace prefixes match case-sensitively, exactly like the scope checks (`agent
 (`--memory-read`, default `*`), and write patterns (`--memory-write`, default `*`). Patterns are namespaces or `fnmatch`
 globs, and a pattern also covers the namespaces below it. `{bot}` expands to the active bot (`default` without bots) and
 `{run}` to the run id, verbatim, so `--memory-write 'agents/{bot}'` gives each bot its own writable namespace and
-`--memory-namespace 'runs/{run}'` gives each run a scratch namespace. A call whose bot or run id is not a safe
-namespace segment (1-64 letters, digits, `_`, `.`, `-`, and nothing that looks like personal data) is refused as
-`invalid`, so two ids never share a namespace: use such ids with placeholder scopes. A read of a namespace outside the read scope, or a
+`--memory-namespace 'runs/{run}'` gives each run a scratch namespace. An id that is not a safe namespace segment
+(1-64 letters, digits, `_`, `.`, `-`, nothing that looks like personal data, and not starting with `x--`), such as
+`nightly-20261206-0001` or `1733500000` (both look like phone numbers), expands to `x--` and 24 letters derived from
+its SHA-256 instead: stable, valid, and never equal to another id's namespace. Runs without a bot share `{bot}` =
+`default` with a bot named `default`. A read of a namespace outside the read scope, or a
 write or delete outside the write scope, is refused (`ok: false`, status `refused`) and recorded; nothing is read or
 written.
 
@@ -170,14 +172,18 @@ version, expiry, and what redaction replaced.
 its source run recorded after the fork point: when the fork repeats a read (same tool and arguments, matched in order)
 it gets the recorded hits, `source: "recorded"` with `recorded_from` naming the source run and event, and the model
 sees exactly the text the source saw. Reads the source never made, and reads of a namespace the fork itself changed
-(read-your-writes: a changed write, a write that sets a TTL, or any delete), query the live store (`source: "live"`). Steps before the fork point are not re-executed at all:
+(read-your-writes: a changed write, a write that sets a TTL, or any delete), query the live store (`source: "live"`).
+A read that failed in the source's store (`status: "error"`) is replayed as the same failure, since the source's
+decisions followed it; refused and invalid reads are decided again by the fork's own scope and validation. Steps before the fork point are not re-executed at all:
 their reads are inherited with the copied events. `resume` continues a run against the live store and records its
 reads like any run.
 
 ## Tool reference
 
 Models call the tools with `TOOL:<name>:<payload>`. The payload is a JSON object of arguments, or plain text for the
-one required argument (`query`, `key`, or `text`). Unknown arguments and wrong types are refused (status `invalid`). The
+one required argument (`query`, `key`, or `text`). Unknown arguments and wrong types are refused (status `invalid`);
+in direct Python calls (`MemoryToolkit.call`), `{"text": ...}` with a string is read as such a payload, and any
+other value keeps its type (so `{"text": 5}` is refused). The
 tool catalog sent to the model lists the arguments below.
 
 | Tool | Arguments | Result the model sees |
@@ -211,7 +217,8 @@ a non-blank `MULTIBOT_MEMORY_READ`/`MULTIBOT_MEMORY_WRITE` that names no pattern
 before anything runs. The run records the store and the
 effective scope in its `run_created` event (a fork in its `run_forked` event). `resume` and `fork` use the memory
 settings they are given, not the recorded ones, like `--mcp-config`: pass the same flags (or set the variables) to
-continue with the same memory.
+continue with the same memory. Every memory event records the store and scope it ran with (`config`), and `report`
+lists settings that differ from the run's recorded ones under `configs_used`.
 
 ### `memory` commands
 
@@ -258,6 +265,8 @@ are `MemoryLimits` fields in the Python API.
 ```json
 {
   "tool": "memory_search", "op": "search", "bot": null, "step": 2, "namespace": "default",
+  "config": {"store": "demo-output/memory.sqlite", "search": "fts5", "namespace": "default", "read": ["*"],
+             "write": ["*"], "ttl_seconds": null},
   "request": {"namespace": "default", "query": "How does the user like answers formatted?", "limit": 5},
   "request_key": "929e6b570f8bb057", "status": "ok", "source": "live", "search": "fts5",
   "hits": [{"namespace": "default", "key": "m-29ea8582ab0c", "text": "Remember: the user prefers ...", "metadata": {},
@@ -278,8 +287,9 @@ recorded `hits` and `search` mode. `memory_write`:
 }
 ```
 
-A delete records `status` (`deleted` or `missing`), `key`, and `version`. A refused, invalid, or failed call records
-`status` and `error` instead of hits or an item. The call's `action_result` metadata carries a compact summary, for
+Every memory event carries the same `config` (store, search mode, and scope of the call). A delete records `status`
+(`deleted` or `missing`), `key`, and `version`. A refused, invalid, or failed call records `status` and `error`
+instead of hits or an item; a read that failed in the store also records its `request` and `request_key`. The call's `action_result` metadata carries a compact summary, for
 example `{"memory": {"op": "search", "namespace": "default", "status": "ok", "source": "live", "hits": 1}}`, which
 `trace` reads.
 
@@ -488,7 +498,8 @@ refuses it; fork the run to retry). Such an orphaned write is visible in the sto
   prepend history): the model decides when to call `memory_search`.
 - One SQLite file per store, for one host: concurrent writers are serialized by SQLite's write lock.
 - The `LIKE` fallback matches whole words and simple plurals only, and is case-insensitive for ASCII letters only.
-- `resume` and `fork` take memory settings from their own flags, not from the recorded configuration.
+- `resume` and `fork` take memory settings from their own flags, not from the recorded configuration (each memory
+  event records the settings it used, and `report` shows them).
 
 ## Troubleshooting
 
@@ -504,7 +515,7 @@ refuses it; fork the run to retry). Such an orphaned write is visible in the sto
 | A fork recalls an old memory | Intended: forks reuse the reads their source recorded. Start a new `run` to read the live store |
 | `error: memory store not found` | `list`, `search`, `show`, `delete`, `export`, and `prune` never create a store: check the path |
 | `error: ... is not a memory store (it holds other tables)` | The path is another database (an event log, say); memory needs its own file |
-| `memory_put invalid: this run id cannot be used in a {run} namespace` | The run (or bot) id has characters other than letters, digits, `_`, `.`, `-` (or looks like a phone number): choose a simpler `--run-id` |
+| A `{run}` namespace reads `runs/x--...` | The run id is not a safe namespace segment (for example `1733500000` looks like a phone number), so it is encoded; choose a simpler `--run-id` for readable namespaces |
 
 ## FAQ
 

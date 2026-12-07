@@ -271,8 +271,8 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
 - **Isolation limits.** Scopes govern the store, not a run's context: within one run every bot sees the run's
   observations, including memories an earlier bot recalled, and forks inherit them. Run bots whose memories must stay
   private in separate runs. Namespace prefixes match case-sensitively, like the scope checks, and `{bot}`/`{run}`
-  expand to the id verbatim (an id that is not a safe namespace segment is refused), so distinct ids never share a
-  namespace.
+  expand to the id verbatim (an id that is not a safe namespace segment is encoded from its SHA-256), so distinct ids
+  never share a namespace.
 - **Integrity.** Each memory call's event and its `action_result` are one transaction, every write runs under
   SQLite's write lock, and an `unchanged` write adds no version. The store is a separate database from the event log:
   a crash after a write commits but before it is recorded makes `resume` re-run the step (at least once, like every
