@@ -474,7 +474,7 @@ def _plural(count: int, noun: str) -> str:
 Check = Callable[[GuardrailContext], GuardrailResult]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class ConfiguredGuardrail:
     """A guardrail built from one JSON configuration entry (it implements :class:`Guardrail`).
 
@@ -510,6 +510,12 @@ class ConfiguredGuardrail:
         """Run the check."""
 
         return self.checker(context)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, ConfiguredGuardrail) and self.describe() == other.describe()
+
+    def __hash__(self) -> int:
+        return hash(_digest(self.describe()))
 
     def describe(self) -> dict[str, Any]:
         """Return the normalized configuration entry recorded in the run."""
@@ -1037,9 +1043,11 @@ _TYPE_STAGES: Final[Mapping[str, frozenset[str]]] = {
 # ---------------------------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class GuardrailSet:
     """The guardrails of a run, in evaluation order (``SafetyPolicy.guardrails``).
+
+    Two sets are equal when their recorded configurations are (same :attr:`sha256`).
 
     Attributes:
         guardrails: Guardrails with unique names.
@@ -1058,6 +1066,13 @@ class GuardrailSet:
             raise GuardrailConfigError(f"at most {MAX_GUARDRAILS} guardrails are supported, got {len(self.guardrails)}")
         seen: set[str] = set()
         for guardrail in self.guardrails:
+            if not isinstance(guardrail, Guardrail):
+                raise GuardrailConfigError(
+                    f"{guardrail!r} does not implement the Guardrail protocol "
+                    "(name, stages, action, applies_to, check, describe)"
+                )
+            if not is_json_compatible(guardrail.describe()):
+                raise GuardrailConfigError(f"guardrail {guardrail.name}: describe() must return a JSON object")
             if guardrail.name in seen:
                 raise GuardrailConfigError(f"guardrail name {guardrail.name!r} is used twice")
             seen.add(guardrail.name)
@@ -1071,6 +1086,12 @@ class GuardrailSet:
 
     def __bool__(self) -> bool:
         return bool(self.guardrails)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, GuardrailSet) and self.sha256 == other.sha256
+
+    def __hash__(self) -> int:
+        return hash(self.sha256)
 
     def __len__(self) -> int:
         return len(self.guardrails)
