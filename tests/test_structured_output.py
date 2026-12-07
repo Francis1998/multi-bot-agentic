@@ -227,14 +227,17 @@ def test_schema_limits() -> None:
         ("(a+) +(?x)", "repeats a group whose content varies"),
         ("(?x:(?x))(?i)(a+) +", "repeats a group whose content varies"),
         ("(?x:(?x))#(a+)+", "repeats a group whose content varies"),
+        ("(?#[)#(a+)+\n(?x)^a+$", None),
         ("x#(a+)+", "repeats a group whose content varies"),
         ("^([A-Z]+) +[0-9]+$", None),
         ("(?x)(?-x:(a+) +)", None),
         ("(?x)^[a-z]+$  # not (a+)+", None),
-        # `{,n}` and `{,}` are quantifiers; `{}` is literal text.
+        # `{,n}` and `{,}` are quantifiers; `{}` is literal text, and so is a bound written with
+        # non-ASCII digits such as ARABIC-INDIC DIGIT THREE.
         ("(a+){,3}", "repeats a group whose content varies"),
         ("(a+){,}", "repeats a group whose content varies"),
         ("(a+){}", None),
+        ("(a+){,\u0663}", None),
     ],
 )
 def test_pattern_problem(pattern: str, refused: str | None) -> None:
