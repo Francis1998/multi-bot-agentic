@@ -1,0 +1,26 @@
+$ multi-bot-agentic memory import examples/memory/team-notes.jsonl --memory-db demo-output/memory.sqlite --by demo | jq -c .
+{"created":3,"updated":0,"unchanged":0,"skipped_expired":0,"redactions":0}
+$ MULTIBOT_FAKE_TOOL=memory_put multi-bot-agentic run --goal "Remember: the user prefers concise answers as Markdown tables" --provider fake --event-log demo-output/runs.sqlite --memory-db demo-output/memory.sqlite --run-id run-1 | jq -c "{state, answer}"
+{"state":"succeeded","answer":"Stored memory default#m-29ea8582ab0c (version 1, created)."}
+$ MULTIBOT_FAKE_TOOL=memory_search multi-bot-agentic run --goal "How does the user like answers formatted?" --provider fake --event-log demo-output/runs.sqlite --memory-db demo-output/memory.sqlite --run-id run-2 | jq -c "{state, answer}"
+{"state":"succeeded","answer":"recalled from memory: Remember: the user prefers concise answers as Markdown tables"}
+$ multi-bot-agentic memory search "markdown tables" --memory-db demo-output/memory.sqlite
+1. default#m-29ea8582ab0c v1 score=1.679  Remember: the user prefers concise answers as Markdown tables
+   written by run run-1 step 2 (event 17) at 2026-12-07T01:21:17
+$ multi-bot-agentic replay --event-log demo-output/runs.sqlite --run-id run-2 --event-type memory_read --format text
+018 acting     memory_read op=search ns=default status=ok hits=1 source=live
+$ multi-bot-agentic memory put --memory-db demo-output/memory.sqlite --key m-29ea8582ab0c --text "The user now prefers long prose" --by ops | jq -c "{status, version: .item.version}"
+{"status":"updated","version":2}
+$ MULTIBOT_FAKE_TOOL=memory_search multi-bot-agentic fork --event-log demo-output/runs.sqlite --run-id run-2 --at-step 0 --new-run-id run-2-fork --provider fake --memory-db demo-output/memory.sqlite | jq -c "{state, answer}"
+note: forked run run-2 after step 0 into run-2-fork (1 event inherited)
+{"state":"succeeded","answer":"recalled from memory: Remember: the user prefers concise answers as Markdown tables"}
+$ multi-bot-agentic replay --event-log demo-output/runs.sqlite --run-id run-2-fork --event-type memory_read --format text
+020 acting     memory_read op=search ns=default status=ok hits=1 source=recorded from=run-2#18
+$ multi-bot-agentic memory show m-29ea8582ab0c --memory-db demo-output/memory.sqlite
+default#m-29ea8582ab0c v2
+  text: The user now prefers long prose
+  created: 2026-12-07T01:21:17.405018+00:00  updated: 2026-12-07T01:21:17.742490+00:00  expires: never
+  written by: ops via cli
+  history:
+    put v1 2026-12-07T01:21:17 by run run-1 step 2 (event 17): Remember: the user prefers concise answers as Markdown tables
+    put v2 2026-12-07T01:21:17 by ops via cli: The user now prefers long prose

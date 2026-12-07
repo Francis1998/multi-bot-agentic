@@ -289,6 +289,28 @@ the Gemini default `gemini-3.8-flash`, are unpriced until `MULTIBOT_PRICES_FILE`
 
 See the [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md).
 
+## Long-Term Memory
+
+Memory across runs is off by default. `--memory-db PATH` (or `MULTIBOT_MEMORY_DB`) on `run`, `resume`, and `fork`
+opens a SQLite memory store and registers, allowlists, and advertises the `memory_search`, `memory_get`,
+`memory_put`, and `memory_delete` tools. The store must be a different file from the event log.
+
+| Flag | Environment variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--memory-db PATH` | `MULTIBOT_MEMORY_DB` | off | Memory store file (also the default of the `memory` commands) |
+| `--memory-namespace NS` | `MULTIBOT_MEMORY_NAMESPACE` | `default` | Namespace of tool calls that name none; `{bot}` and `{run}` expand to the active bot and the run id |
+| `--memory-read NS[,NS]` | `MULTIBOT_MEMORY_READ` | `*` | Namespaces or `fnmatch` patterns bots may read (a pattern covers the namespaces below it) |
+| `--memory-write NS[,NS]` | `MULTIBOT_MEMORY_WRITE` | `*` | Namespaces or patterns bots may write and delete |
+| `--memory-ttl-seconds N` | `MULTIBOT_MEMORY_TTL_SECONDS` | never | Expiry of bot writes that set no `ttl_seconds` |
+
+Flags replace their variables (a non-blank variable that names no pattern, such as `,`, is an error), and `resume`
+and `fork` use the settings they are given (like `--mcp-config`; each memory event records the settings it used).
+`{bot}`/`{run}` expand to the id verbatim when it is 1-64 letters, digits, `_`, `.`, `-` that do not look like personal
+data, and otherwise to `x--` and 24 letters derived from it (so `--run-id 1733500000` still gets its own namespace). The run
+records the store and effective scope in `run_created` (a fork in `run_forked`). Limits: 2,000 characters of text,
+2,048 bytes of metadata, 1,000 live items per namespace, 20 search results. Without FTS5 in the Python's SQLite build,
+search falls back to `LIKE` matching. See the [Long-Term Memory Guide](guides/LONG_TERM_MEMORY_GUIDE.md).
+
 ## Guardrails
 
 Guardrails are configured per run with a JSON file (no environment variable):

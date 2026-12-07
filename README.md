@@ -91,6 +91,13 @@ and tool result, and the final answer on the way. See [Architecture](docs/ARCHIT
 
 ![Observe → Decide → Act → Replay animation](docs/demo.gif)
 
+**Long-term memory across runs:** `--memory-db` gives bots scoped, redacted memory that they search and write through
+`memory_*` tools, with provenance (run, step, bot, event) and a version history. Every recall is recorded in the event
+log, so `replay` shows it and a `fork` reuses it after the store has changed
+([Long-term memory guide](docs/guides/LONG_TERM_MEMORY_GUIDE.md)).
+
+![Long-term memory demo: run 1 stores a preference, run 2 recalls it, memory search shows its provenance, replay shows the recorded read, a human changes the memory, a fork of run 2 reuses the recorded read, and memory show lists the version history](assets/demo/long-term-memory.gif)
+
 ## Feature Map
 
 | Capability | What you get | Code | Docs |
@@ -107,6 +114,7 @@ and tool result, and the final answer on the way. See [Architecture](docs/ARCHIT
 | **Human-in-the-loop interrupts** | `--require-approval TOOL[,TOOL]` pauses a run durably before matching tool calls (`awaiting_approval` state, exit 3). `approvals list/show`, `approve [--args JSON]`, and `reject --reason` record who decided what and when; `resume` runs an approved call exactly once or feeds a rejection back so the model re-plans. Shown in `replay`, `report`, `history`, and `trace`. The file-backed gate remains for caller-driven flows | `approval.py`, `runner.py`, `cli.py` | [HITL interrupts](docs/guides/HITL_INTERRUPTS_GUIDE.md), [HITL gate](docs/guides/HITL_APPROVAL_GATE_GUIDE.md) |
 | **Structured output** | `--output-schema schema.json` requires a final answer that is a JSON document validating against a JSON Schema (a dependency-free subset with exact error paths; unsupported keywords are refused, never ignored). Invalid answers get correction rounds (`--output-retries`, default 2), then the run stops in `output_invalid` (exit 4). The contract is recorded, so `resume` and `fork` enforce it; `--output-file` writes the output atomically. Shown in `replay`, `report`, `history`, `trace`, and asserted by `eval` (`expected_output`, `output_schema`) | `structured_output.py`, `runner.py`, `cli.py` | [Structured output](docs/guides/STRUCTURED_OUTPUT_GUIDE.md) |
 | **Usage & cost limits** | Every model call records normalized provider usage (input, output, cached, reasoning tokens) and its cost from a dated price table (or the provider's own cost) as an `llm_usage` event. `--max-requests`, `--max-*-tokens`, and `--max-cost-usd` are checked before and after each call; a breach stops the run in `usage_limit_exceeded` (exit 5), and `resume` with a higher limit continues. `report` per run/bot/model, `gen_ai.usage.*` in `trace`, eval budgets | `usage.py`, `pricing.py`, `runner.py` | [Usage limits](docs/guides/USAGE_LIMITS_GUIDE.md) |
+| **Long-term memory** | `--memory-db` opens a namespaced SQLite memory store shared across runs: `memory_search` (FTS5/BM25, deterministic ties), `memory_get`, `memory_put`, and `memory_delete` tools under the allowlist, approval gates, and `{bot}`/`{run}` namespace scopes; versions and history, TTLs, provenance (run, step, bot, event), redaction on write. Reads are recorded (`memory_read`), so `replay` shows them and forks reuse them; `memory list/search/show/put/delete/export/import/prune` for humans; `report` and `trace` show memory use | `memory/`, `runner.py` | [Long-term memory](docs/guides/LONG_TERM_MEMORY_GUIDE.md) |
 | **Guardrails** | `--guardrails FILE` checks the goal, every tool call (before approval and execution), every tool result (before the model sees it), and the final answer with deterministic built-ins (`deny_patterns`, `max_chars`, `pii`, `secrets`, `tool_args` path/URL allowlists, `json_schema`) and `custom` `module:function` checks. `block` stops the run in `guardrail_tripped` (exit 6, a blocked tool result is withheld), `reject_call` makes the model re-plan, `warn` records. Fail-closed on errors; every check is a `guardrail_result` event; recorded in the run for `resume` and `fork`; in `replay`, `report`, `history`, `trace`, and `eval` (`expected_guardrails`) | `guardrails.py`, `runner.py`, `cli.py` | [Guardrails](docs/guides/GUARDRAILS_GUIDE.md) ([demo GIF](assets/demo/guardrails.gif)) |
 | Parallel fan-out | Capped, order-preserving task batches | `fanout.py` | [Fan-out](docs/guides/PARALLEL_FANOUT_GUIDE.md) |
 | Tool-call hygiene | Rate limits, PII redaction, result truncation, per-bot permissions | `tool_runner.py`, `observation_redactor.py`, `tool_result_truncator.py`, `tool_permission.py` | [Rate limiter](docs/guides/RATE_LIMITED_TOOL_RUNNER_GUIDE.md) |
@@ -148,6 +156,7 @@ no vendor accounts. See [Configuration](docs/CONFIGURATION.md) and
   [Run fork (time travel)](docs/guides/RUN_FORK_GUIDE.md),
   [Human-in-the-loop interrupts](docs/guides/HITL_INTERRUPTS_GUIDE.md),
   [Usage & cost limits](docs/guides/USAGE_LIMITS_GUIDE.md),
+  [Long-term memory](docs/guides/LONG_TERM_MEMORY_GUIDE.md),
   [Guardrails](docs/guides/GUARDRAILS_GUIDE.md),
   [HITL approval gate](docs/guides/HITL_APPROVAL_GATE_GUIDE.md),
   [Structured output](docs/guides/STRUCTURED_OUTPUT_GUIDE.md),
@@ -167,6 +176,8 @@ no vendor accounts. See [Configuration](docs/CONFIGURATION.md) and
   inspect who approved the tool call and how that edit reached the JSON plan.
 - **Look up a release note without trusting a model to execute tools.** [Use the bundled stdio MCP server](docs/use-cases/USE-CASE-mcp-release-readiness.md);
   compare an allowed lookup with a refused request.
+- **Remember a user's preference across runs, and see where it came from.** [Store, recall, and fork with long-term memory](docs/guides/LONG_TERM_MEMORY_GUIDE.md#quickstart);
+  `memory show` names the run, step, and event that wrote each version.
 - **Rehearse a budget stop without a bill.** [Cap deterministic fake usage and resume](docs/QUICKSTART.md#cap-tokens-and-cost).
 - **Keep a model out of files, secrets, and personal data.** [Add guardrails](docs/QUICKSTART.md#add-guardrails):
   a read outside `docs/` is rejected and the model re-plans, and a final answer that carries an email address stops
@@ -182,6 +193,7 @@ tests/                   deterministic unit and integration tests (MCP server fi
 examples/mcp/            demo MCP server and mcpServers configs (bundled + official servers)
 examples/bots/           release-crew bot identities and tool scopes
 examples/structured-output/  output schema used by the structured-output guide and check.sh
+examples/memory/         seed memories for the long-term memory guide (memory import)
 examples/guardrails/     guardrails files (and a custom check) used by the guardrails guide and check.sh
 scripts/                 check, demo, and GIF rendering scripts
 migrations/              sqlite schema scaffold
@@ -194,7 +206,8 @@ docs/                    architecture, safety, configuration, quickstart, guides
 For development, [install the dev extra](docs/QUICKSTART.md#install), then run [`bash scripts/check.sh`](scripts/check.sh).
 The [CI matrix](.github/workflows/ci.yml) runs it on Python 3.10, 3.11, and 3.12: Ruff lint/format, strict mypy,
 pytest (including the [actual demo script](tests/test_portfolio_agentic_contract.py)), and fake-provider CLI
-smokes for replay, trace, fork, approval, schema correction, usage limits, and guardrails. No live LLM calls.
+smokes for replay, trace, fork, approval, schema correction, usage limits, long-term memory (recall across runs
+and a fork that reuses a recorded read), and guardrails. No live LLM calls.
 
 ## Contributing
 

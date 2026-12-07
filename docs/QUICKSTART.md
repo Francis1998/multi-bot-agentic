@@ -141,6 +141,22 @@ multi-bot-agentic report --event-log data/runs.sqlite --run-id priced
 
 See the [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md).
 
+## Remember Facts Across Runs
+
+```bash
+# Run 1 stores a preference in the memory store; run 2 recalls it (the fake provider calls the named tool)
+MULTIBOT_FAKE_TOOL=memory_put multi-bot-agentic run --provider fake --event-log data/runs.sqlite \
+  --memory-db data/memory.sqlite --run-id mem-1 --goal "Remember: the user prefers concise answers as Markdown tables"
+MULTIBOT_FAKE_TOOL=memory_search multi-bot-agentic run --provider fake --event-log data/runs.sqlite \
+  --memory-db data/memory.sqlite --run-id mem-2 --goal "How does the user like answers formatted?"
+
+# The store with provenance and history, and the read run 2 recorded
+multi-bot-agentic memory search "markdown tables" --memory-db data/memory.sqlite
+multi-bot-agentic replay --event-log data/runs.sqlite --run-id mem-2 --event-type memory_read --format text
+```
+
+See the [Long-Term Memory Guide](guides/LONG_TERM_MEMORY_GUIDE.md).
+
 ## Add Guardrails
 
 ```bash

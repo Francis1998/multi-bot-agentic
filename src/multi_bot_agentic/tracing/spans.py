@@ -301,6 +301,9 @@ def tool_error_type(call: ToolCall) -> str | None:
     error_code = call.metadata.get("error_code")
     if isinstance(error_code, int) and not isinstance(error_code, bool):
         return str(error_code)
+    memory = memory_operation(call)
+    if memory is not None and isinstance(memory.get("status"), str):
+        return f"memory_{memory['status']}"
     error_kind = call.metadata.get("error_kind")
     return error_kind if isinstance(error_kind, str) and error_kind else "tool_error"
 
@@ -315,6 +318,25 @@ def mcp_identity(call: ToolCall) -> tuple[str, str] | None:
         server, remote = call.tool[5:].split("__", 1)
         return server, remote
     return None
+
+
+def memory_operation(call: ToolCall) -> Mapping[str, Any] | None:
+    """Return the summary a long-term memory tool call recorded (``op``, ``status``, ...), or ``None``."""
+
+    memory = call.metadata.get("memory")
+    return memory if isinstance(memory, dict) and isinstance(memory.get("op"), str) else None
+
+
+def memory_label(memory: Mapping[str, Any]) -> str:
+    """Describe a memory call without its content: ``search: 2 hits, live`` or ``put: created v3``."""
+
+    if memory.get("op") in {"search", "get"} and memory.get("status") == "ok":
+        hits = memory.get("hits")
+        count = hits if isinstance(hits, int) and not isinstance(hits, bool) else 0
+        return f"{memory.get('op')}: {count} hit{'' if count == 1 else 's'}, {memory.get('source')}"
+    label = f"{memory.get('op')}: {memory.get('status')}"
+    version = memory.get("version")
+    return label + (f" v{version}" if isinstance(version, int) and not isinstance(version, bool) else "")
 
 
 def run_error_type(timeline: RunTimeline) -> str | None:
@@ -612,6 +634,16 @@ class _TraceBuilder:
             era = call.metadata.get("mcp_era")
             if isinstance(era, str) and era:
                 attributes[f"{NAMESPACE}.mcp.era"] = era
+        memory = memory_operation(call)
+        if memory is not None:
+            attributes[f"{NAMESPACE}.memory.operation"] = memory["op"]
+            shown = ("status", "source", "hits", "version") + (("namespace", "key") if self.include_content else ())
+            for name in shown:
+                value = memory.get(name)
+                if isinstance(value, str) and name in {"namespace", "key"}:
+                    attributes[f"{NAMESPACE}.memory.{name}"] = redact_text(value)
+                elif isinstance(value, (str, int)) and not isinstance(value, bool):
+                    attributes[f"{NAMESPACE}.memory.{name}"] = value
         if call.ok is not None:
             attributes[f"{NAMESPACE}.tool.ok"] = call.ok
             if call.withheld:

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 
-from multi_bot_agentic.models import ModelOutput, ModelRequest
+from multi_bot_agentic.memory.tools import MEMORY_TOOL_NAMES, READ_TOOLS, hit_texts
+from multi_bot_agentic.models import ModelOutput, ModelRequest, Observation
 from multi_bot_agentic.structured_output import CORRECTION_SOURCE, OutputSchema, example_instance
 from multi_bot_agentic.usage import estimate_usage
 
@@ -45,7 +46,8 @@ class FakeLLMAdapter:
             With an output schema, its first final answer is still plain text (like a model that
             ignores the format), so every fake run shows one correction round: after the validation
             errors it answers with a JSON document built from the schema, the goal, and the latest
-            tool result.
+            tool result. After a long-term memory tool it answers from that result: what it recalled
+            (``memory_search``/``memory_get``) or what it stored or deleted.
         """
 
         latest = request.observations[-1] if request.observations else None
@@ -72,6 +74,8 @@ class FakeLLMAdapter:
         elif not [observation for observation in request.observations if observation.source.startswith("tool:")]:
             text = f"TOOL:{self.tool_name}:{request.goal[:120]}"
             mode = "deterministic-checklist-request" if self.tool_name == "checklist" else "deterministic-tool-request"
+        elif latest is not None and latest.source.removeprefix("tool:") in MEMORY_TOOL_NAMES:
+            text, mode = f"DONE: {_memory_answer(latest)}", "deterministic-memory-answer"
         else:
             text = f"DONE: synthesized plan from {len(request.observations)} observations"
             mode = "deterministic-final"
@@ -82,3 +86,16 @@ class FakeLLMAdapter:
             usage=estimate_usage(request, text),
             model=self.model,
         )
+
+
+def _memory_answer(observation: Observation) -> str:
+    """Answer from a memory tool result: the recalled texts, or the first line of a write's result."""
+
+    first_line = observation.content.splitlines()[0][:300] if observation.content else ""
+    if observation.source.removeprefix("tool:") not in READ_TOOLS:
+        return first_line or "memory updated"
+    texts = hit_texts(observation.content)
+    if texts:
+        return "recalled from memory: " + " | ".join(texts)[:300]
+    failed = any(f" {status}: " in first_line for status in ("refused", "invalid", "error"))
+    return first_line if failed else "nothing recalled from memory"

@@ -55,7 +55,7 @@ fail, or cancel. A tool request may first pause for approval. The LLM never invo
 
 ## Durable Event Log
 
-The sqlite event log stores every lifecycle transition, observation, decision, action request, action result, model call's usage and cost (`llm_usage`), usage-limit stop, human-approval interrupt and decision, output-schema validation (`output_validation_failed`, `final_output`), guardrail check (`guardrail_result`), and failure with a per-run sequence number. A run can be replayed without calling a provider. Its `run_leases` table holds the lease of the process currently continuing each run (see [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts)); it is operational state, not part of the replayed history.
+The sqlite event log stores every lifecycle transition, observation, decision, action request, action result, model call's usage and cost (`llm_usage`), usage-limit stop, human-approval interrupt and decision, output-schema validation (`output_validation_failed`, `final_output`), long-term memory read and write (`memory_read`, `memory_write`), guardrail check (`guardrail_result`), and failure with a per-run sequence number. A run can be replayed without calling a provider. Its `run_leases` table holds the lease of the process currently continuing each run (see [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts)); it is operational state, not part of the replayed history.
 
 `run` creates the log file and its directory when they are missing. Commands that read a log (`replay`, `report`, `resume`, `history`, `trace`, and `fork`) never create one: a missing `--event-log` fails with `error: event log not found: <path>` and exit code 2, so a mistyped path is not mistaken for a run that recorded nothing.
 
@@ -262,6 +262,31 @@ resume   -> totals = sum of the run's llm_usage events; limits = recorded limits
 
 See `docs/guides/USAGE_LIMITS_GUIDE.md`.
 
+## Long-Term Memory
+
+```text
+TOOL:memory_*:<args> -> decision engine (allowlist) -> approval gate -> runner._execute_tool
+  -> MemoryToolkit.call(tool, args, context = run, step, bot, action_requested seq; recorded reads when forking)
+     -> scope check (namespace vs read/write patterns, {bot}/{run} expanded) -> refused | MemoryStore
+     -> memory_read (request, request_key, hits, source live|recorded) or memory_write (item, version, redactions)
+  -> memory event + action_result appended in one transaction -> observation for the model
+```
+
+- `memory/store.py` (`MemoryStore`) keeps namespaced items in their own SQLite file (`memory_items`, a Mem0-style
+  `memory_history`, and an FTS5 `memory_fts` index with Porter stemming; a `LIKE` fallback without FTS5). Writes are
+  validated, redacted, size-limited, and versioned under `BEGIN IMMEDIATE`; an unchanged write adds no version. Search
+  ranks by BM25 and breaks ties by update time, namespace, and key. TTLs hide items at once; `prune` erases them.
+- `memory/tools.py` (`MemoryToolkit`, `MemoryScope`, `RecordedReads`) turns the four tools into calls with scopes,
+  provenance, and the event payloads; `memory/cli.py` adds the `--memory-*` flags and the `memory` commands.
+- Determinism: `replay`, `report`, `history`, and `trace` read recorded events only. `AgentRunner.fork` hands the
+  toolkit the source run's successful `memory_read` events after the fork point; a repeated read (same tool and
+  arguments, in order) reuses the recorded hits, while unmatched reads and reads of namespaces the fork changed go to
+  the live store. `resume` always reads the live store.
+- `report` adds a per-run `memory` summary, and `trace` adds `multi_bot_agentic.memory.*` attributes to memory tool
+  spans and `ok (search: N hits, live|recorded)` to Mermaid replies.
+
+See `docs/guides/LONG_TERM_MEMORY_GUIDE.md`.
+
 ## Guardrails
 
 ```text
@@ -331,4 +356,4 @@ See `docs/guides/RUN_FORK_GUIDE.md`.
 
 ## SharedBlackboard
 
-In-process typed scratchpad for multi-bot coordination with revision counters and size caps. See `docs/guides/SHARED_BLACKBOARD_GUIDE.md`.
+In-process typed scratchpad for multi-bot coordination with revision counters and size caps. See `docs/guides/SHARED_BLACKBOARD_GUIDE.md`. It lives for one run; facts that must outlive a run go to [long-term memory](#long-term-memory).

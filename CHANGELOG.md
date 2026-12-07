@@ -4,6 +4,39 @@
 
 ### Added
 
+- Long-term memory across runs (`docs/guides/LONG_TERM_MEMORY_GUIDE.md`, demo `assets/demo/long-term-memory.gif`).
+  `run`, `resume`, and `fork --memory-db PATH` (or `MULTIBOT_MEMORY_DB`) open a SQLite memory store, separate from
+  the event log, and register, allowlist, and advertise four tools: `memory_search`, `memory_get`, `memory_put`, and
+  `memory_delete`. `memory/store.py` keeps namespaced items (namespace paths, keys, text, JSON metadata, created and
+  updated times, version, `expires_at`, provenance: run, step, bot, and the `action_requested` event of the call, or
+  the `--by` name of a human write) with a Mem0-style history of every version, FTS5/BM25 keyword search with Porter
+  stemming and deterministic tie-breaks (newest update, namespace, key), a whole-word `LIKE` fallback for SQLite
+  builds without FTS5, TTLs, size limits (2,000 characters, 2,048 metadata bytes, 1,000 live items per namespace, 20
+  results), redaction of every write with the observation redactor (keys and namespaces that look like personal data
+  are refused), and idempotent `unchanged` writes. Namespace scopes (`--memory-namespace`, `--memory-read`,
+  `--memory-write`, `--memory-ttl-seconds`, with `{bot}`/`{run}` placeholders) refuse out-of-scope calls on top of
+  the allowlist, bot scopes, and `--require-approval`. Every call appends a `memory_read` (request, `request_key`, full
+  hits) or `memory_write` (stored item, version, redactions) event with its `action_result` in one transaction; a
+  `fork` reuses its source's recorded reads after the fork point (`source: recorded`, `recorded_from`) instead of
+  querying the live store, except for reads of namespaces the fork changed, and `resume` reads the live store. The new
+  `memory list|search|show|put|delete|export|import|prune` commands (`--format json` for list, search, and show) let
+  humans manage the store; `--purge` erases a key's history and `prune` erases expired items with theirs. `replay
+  --format text` summarizes memory events, `report` adds a per-run `memory` summary, `trace` adds
+  `multi_bot_agentic.memory.*` span attributes (namespace and key only with `--include-content`), `error.type`
+  `memory_<status>`, and Mermaid replies such as `ok (search: 1 hit, live)`, and the fake provider answers from a
+  memory result after a memory tool call. `fork --dry-run` checks the memory settings without creating or opening the
+  store. Review hardening: SQLite files that are not memory stores are refused untouched, `--memory-db` and
+  `--output-file` may not name the event log, the store, or their SQLite files, blank scope variables fail closed,
+  namespace prefixes match case-sensitively, `{bot}`/`{run}` ids that are not safe segments are encoded collision-free
+  instead of rewritten, forks replay reads that failed in their source, memory events record the store and scope
+  they ran with (`report` lists differing ones under `configs_used`), metadata keys that look like personal data are refused, prune erases history entries whose own expiry
+  passed, imports respect the TTL limit and can clear an expiry, deletes use `secure_delete` and purges compact the
+  FTS5 index (kept current even when search uses `LIKE`, and rebuilt after writes without FTS5), derived keys stay
+  readable, TTL refreshes and deletes invalidate a fork's recorded reads, and `trace --include-content` redacts memory
+  namespaces and keys. A memory result a guardrail tripwire blocks is withheld from its memory event as well as its
+  `action_result`. `examples/memory/team-notes.jsonl` seeds a store, `scripts/check.sh` smoke-tests recall across runs, the
+  recorded read, and a fork that reuses it, and `.env.example`, `QUICKSTART`, `CONFIGURATION`, `SAFETY`,
+  `ARCHITECTURE`, and `TOOLS` describe it.
 - Offline [rollback review demo](docs/use-cases/USE-CASE-gated-rollback.md): `scripts/run_demo.sh`
   leaves a fresh SQLite log, schema-validated plan, report, and Mermaid trace. `resume --bots PATH`
   can now continue an approved bot-scoped fork under the supplied registry. Trace file exports
