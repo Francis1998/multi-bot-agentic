@@ -26,7 +26,7 @@ in [Model lifecycle](#model-lifecycle).
 
 | Provider | Default here | Other current models | Notes |
 | --- | --- | --- | --- |
-| OpenAI ([models](https://developers.openai.com/api/docs/models)) | `gpt-6.2-sol` | `gpt-6.2-astra` (flagship for the hardest work), `gpt-6.1-terra` (fast), `gpt-6-luna` (fastest, lowest cost). GPT-6.2 (released 2026-11-17) supersedes `gpt-6.1-sol` and `gpt-6-astra`, which stay available | Reasoning models: the adapter calls Chat Completions with `max_completion_tokens` (default 32768, which covers reasoning and visible output; set it with `OPENAI_MAX_COMPLETION_TOKENS`) and no `temperature`/`top_p`, reasoning effort, or native tools |
+| OpenAI ([models](https://developers.openai.com/api/docs/models)) | `gpt-6.2-sol` | `gpt-6.3-astra` (current flagship for the hardest work, verified 2026-12-13; supersedes `gpt-6.2-astra` and `gpt-6-astra`), `gpt-6.1-terra` (fast), `gpt-6-luna` (fastest, lowest cost). `gpt-6.2-astra`, `gpt-6.1-sol`, and `gpt-6-astra` stay available | Reasoning models: the adapter calls Chat Completions with `max_completion_tokens` (default 32768, which covers reasoning and visible output; set it with `OPENAI_MAX_COMPLETION_TOKENS`) and no `temperature`/`top_p`, reasoning effort, or native tools |
 | Anthropic via Claude Code CLI ([models](https://platform.claude.com/docs/en/models/overview)) | the CLI's own setting | `claude-opus-5-5` (recommended starting point), `claude-fable-5-2` (demanding reasoning and long-horizon agentic work), `claude-sonnet-5-5`, `claude-haiku-5-5` | Choose one with `CLAUDE_CODE_COMMAND="claude -p --model claude-opus-5-5"` (keep `-p`, print mode). `claude-fable-5-2` (released 2026-11-09) supersedes Fable 5.1 and requires 30-day data retention ([Fable 5.2](https://platform.claude.com/docs/en/models/fable-5-2/overview)) |
 | Google Gemini ([models](https://aistudio.google.com/docs/models)) | `gemini-3.8-flash` | `gemini-4-hydrogen` (fast agentic model, Google's recommended upgrade from 3.8 Flash), `gemini-4-neon` (frontier-level quality with fast task completion, between Hydrogen and Carbon, paid tier only), `gemini-4-carbon` (strongest reasoning, paid tier only), `gemini-3.5-flash-lite` (fastest, lowest cost) | `generateContent` API. Gemini 4 models share one 1,048,576-token window for input, thinking, and output. See [Gemini default](#gemini-default). Gemini 4 Argon is deprecated: see [Model lifecycle](#model-lifecycle) |
 | Kimi / Moonshot ([models](https://platform.kimi.ai/docs/models.md), [parameters](https://platform.kimi.ai/docs/api/models-overview.md)) | `kimi-k3.1-pro` | `kimi-k3.1-pro-highspeed` (same model, about 2-3× faster), `kimi-k3` (previous-generation flagship) | The K3 series fixes `temperature`/`top_p`/`n`/penalties and always reasons, so none of those are sent. `KIMI_MAX_COMPLETION_TOKENS` sets the budget (default 32768). The K2 series closed to new users on 2026-10-31 and retires by the end of December 2026 |
@@ -69,7 +69,8 @@ Limits and Standard prices per 1M tokens come from the
 | Model | Context window | Max output | Input | Cached input | Output | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | `gpt-6.2-sol` (default here) | 1,050,000 (up to 922,000 input) | 128,000 | $2 | $0.10 | $10 | OpenAI's everyday model for coding and agents, at GPT-6.1 Sol's price. Cache writes $2.50. Knowledge cutoff 2026-06-01 |
-| `gpt-6.2-astra` | 1,050,000 (up to 922,000 input) | 128,000 | $8 | $0.40 | $40 | Flagship for the hardest work, 20% below GPT-6 Astra's $10 / $50. Cache writes $10. Knowledge cutoff 2026-05-18 |
+| `gpt-6.3-astra` | 1,050,000 (up to 922,000 input) | 128,000 | $8 | $0.40 | $40 | Current flagship for the hardest work (verified 2026-12-13; supersedes `gpt-6.2-astra`, supports persistent reasoning on Responses API). Cache writes $10. Knowledge cutoff 2026-05-18 |
+| `gpt-6.2-astra` | 1,050,000 (up to 922,000 input) | 128,000 | $8 | $0.40 | $40 | Superseded by `gpt-6.3-astra`; still served and priced. Cache writes $10. Knowledge cutoff 2026-05-18 |
 | `gemini-4-neon` | 1,048,576, shared by input, thinking, and output | 65,536 per request; long decode can use the rest of the window | $3 | $0.15 (implicit caching only) | $15 | Paid tier only. The output price covers thinking tokens. Batch and Flex $1.50 / $7.50, Priority $5.40 / $27 |
 
 GPT-6.2 cache writes keep the prefix for 30 minutes. A request with more than 272K input tokens pays twice the
@@ -131,7 +132,7 @@ OpenAI GPT:
 
 ```bash
 export OPENAI_API_KEY=...
-export OPENAI_MODEL=gpt-6.2-sol  # or gpt-6.2-astra for the hardest work
+export OPENAI_MODEL=gpt-6.2-sol  # or gpt-6.3-astra for the hardest work
 multi-bot-agentic run --goal "Draft a launch checklist" --provider openai
 ```
 

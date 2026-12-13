@@ -189,10 +189,15 @@ def test_price_table_prices_cached_input_and_long_context() -> None:
 
     # 200 x $2 + 1000 x $0.10 + 300 x $10 per 1M tokens.
     assert short.usd == pytest.approx(0.0035)
-    assert short.rate["verified"] == "2026-12-06"
+    assert short.rate["verified"] == "2026-12-13"
     # More than 272K input tokens: 2x input ($16) and 1.5x output ($60).
     assert long.usd == pytest.approx(300_000 * 16e-6 + 1000 * 60e-6)
     assert long.notes == ("long-context rates: more than 272,000 input tokens",)
+    astra63 = price_call(
+        Usage(input_tokens=300_000, output_tokens=1000), model="gpt-6.3-astra", provider_cost=None, table=table, on=DAY
+    )
+    assert astra63.usd == pytest.approx(long.usd)
+    assert astra63.rate["verified"] == "2026-12-13"
 
 
 def test_gemini_4_carbon_price_is_effective_dated() -> None:

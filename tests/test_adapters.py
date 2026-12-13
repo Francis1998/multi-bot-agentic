@@ -252,6 +252,7 @@ def _captured_payload(monkeypatch: MonkeyPatch, adapter: OpenAIAdapter) -> dict[
     ("adapter_cls", "model"),
     [
         (OpenAIAdapter, "gpt-6.2-sol"),
+        (OpenAIAdapter, "gpt-6.3-astra"),
         (OpenAIAdapter, "gpt-6.2-astra"),
         (OpenAIAdapter, "gpt-6.1-sol"),
         (KimiAdapter, "kimi-k3.1-pro"),
@@ -278,7 +279,7 @@ def test_reasoning_model_payload_uses_max_completion_tokens(
     assert _FIXED_OR_UNSUPPORTED.isdisjoint(payload)
 
 
-@pytest.mark.parametrize("model", ["gpt-6.2-sol", "gpt-6.2-astra"])
+@pytest.mark.parametrize("model", ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"])
 def test_gpt_6_2_chat_payload_sends_tools_as_prompt_text_and_no_effort(monkeypatch: MonkeyPatch, model: str) -> None:
     """A configured GPT-6.2 model gets a Chat Completions request it accepts.
 

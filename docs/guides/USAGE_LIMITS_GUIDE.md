@@ -377,6 +377,7 @@ USD per 1M tokens at the Standard tier, verified on 2026-12-06. Only model ids t
 | Model | Input | Cached input | Output | Notes | Source |
 | --- | --- | --- | --- | --- | --- |
 | `gpt-6.2-sol` | $2.00 | $0.10 | $10.00 | More than 272,000 input tokens: 2x input and cached, 1.5x output for the whole request | [OpenAI pricing](https://developers.openai.com/api/docs/pricing) |
+| `gpt-6.3-astra` | $8.00 | $0.40 | $40.00 | Same long-context rule (>272K input: 2x/1.5x) | [OpenAI pricing](https://developers.openai.com/api/docs/pricing) |
 | `gpt-6.2-astra` | $8.00 | $0.40 | $40.00 | Same long-context rule | [OpenAI pricing](https://developers.openai.com/api/docs/pricing) |
 | `gemini-4-neon` | $3.00 | $0.15 | $15.00 | Paid tier only | [Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon) |
 | `gemini-4-hydrogen` | $1.50 | $0.075 | $7.50 | Paid-tier rates (the free tier is not billed); implicit caching only | [Gemini pricing](https://aistudio.google.com/docs/pricing) |
