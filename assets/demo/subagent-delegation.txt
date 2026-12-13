@@ -1,0 +1,14 @@
+$ python scripts/demo_subagent_delegation.py
+run_id=launch-v24 state=succeeded steps=4
+answer: Launch package verified across specialists.
+$ # Delegation lineage reconstructed offline from SQLite event log:
+root (launch-v24) [succeeded, steps=4, tokens=450]
+`-- planner (launch-v24::sub::01::planner) [succeeded, steps=6, tokens=675]
+    `-- writer (launch-v24::sub::01::planner::sub::01::writer) [succeeded, steps=4, tokens=450 $0.0016]
+$ # Mermaid flowchart export:
+flowchart TD
+    n1["root<br/>succeeded · 4 steps · 450 tok"]
+    n2["planner<br/>succeeded · 6 steps · 675 tok"]
+    n3["writer<br/>succeeded · 4 steps · 450 tok"]
+    n2 -->|delegate| n3
+    n1 -->|delegate| n2
