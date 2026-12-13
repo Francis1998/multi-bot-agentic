@@ -112,8 +112,14 @@ def _extract_gemini_text(decoded: dict[str, Any]) -> str:
     parts = content.get("parts")
     if not isinstance(parts, list):
         raise ValueError(f"Gemini content did not include parts{_finish_reason_suffix(first_candidate)}")
-    text_parts = [part.get("text") for part in parts if isinstance(part, dict)]
-    return "\n".join(part for part in text_parts if isinstance(part, str))
+    text_parts = [part.get("text") for part in parts if isinstance(part, dict) and part.get("thought") is not True]
+    visible = [part for part in text_parts if isinstance(part, str)]
+    if not visible and any(isinstance(part, dict) and part.get("thought") is True for part in parts):
+        raise ValueError(
+            f"Gemini candidate included only thought parts and no non-thought text"
+            f"{_finish_reason_suffix(first_candidate)}"
+        )
+    return "\n".join(visible)
 
 
 def _finish_reason_suffix(candidate: dict[str, Any]) -> str:
