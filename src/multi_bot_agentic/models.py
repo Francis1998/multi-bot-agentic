@@ -48,6 +48,8 @@ class EventType(str, Enum):
     MEMORY_READ = "memory_read"
     MEMORY_WRITE = "memory_write"
     GUARDRAIL_RESULT = "guardrail_result"
+    SUBAGENT_DELEGATED = "subagent_delegated"
+    SUBAGENT_COMPLETED = "subagent_completed"
 
 
 DecisionAction = Literal["call_llm", "call_tool", "handoff", "finish", "fail", "cancel"]
