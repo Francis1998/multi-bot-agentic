@@ -133,7 +133,7 @@ log, so `replay` shows it and a `fork` reuses it after the store has changed
 | `kimi` | `KimiAdapter` | `kimi-k3.1-pro` | Moonshot Chat Completions endpoint and `KIMI_API_KEY` |
 
 These are the [adapter constructors and defaults](src/multi_bot_agentic/config.py), not a live availability
-check. For example, `OPENAI_MODEL` can select another ID such as `gpt-6.2-astra`. The demo and CI need
+check. For example, `OPENAI_MODEL` can select another ID such as `gpt-6.3-astra`. The demo and CI need
 no vendor accounts. See [Configuration](docs/CONFIGURATION.md) and
 [`.env.example`](.env.example) for model overrides, parameter choices, and optional live setup.
 

@@ -26,7 +26,7 @@ from typing import Any, Final
 
 from multi_bot_agentic.models import Usage
 
-PRICES_VERIFIED: Final[str] = "2026-12-06"
+PRICES_VERIFIED: Final[str] = "2026-12-13"
 OPENAI_PRICING: Final[str] = "https://developers.openai.com/api/docs/pricing"
 GEMINI_NEON_PRICING: Final[str] = "https://aistudio.google.com/docs/models/gemini-4-neon"
 GEMINI_PRICING: Final[str] = "https://aistudio.google.com/docs/pricing"
@@ -109,6 +109,7 @@ def _gpt_6_2(model: str, input_rate: float, cached: float, output: float) -> Mod
 
 
 BUILTIN_PRICES: Final[tuple[ModelPrice, ...]] = (
+    _gpt_6_2("gpt-6.3-astra", 8.00, 0.40, 40.00),
     _gpt_6_2("gpt-6.2-sol", 2.00, 0.10, 10.00),
     _gpt_6_2("gpt-6.2-astra", 8.00, 0.40, 40.00),
     ModelPrice("gemini-4-neon", "google", GEMINI_NEON_PRICING, (PriceRate(3.00, 15.00, cached_input=0.15),)),
