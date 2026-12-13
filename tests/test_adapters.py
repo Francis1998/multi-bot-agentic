@@ -88,6 +88,45 @@ def test_gemini_parser_consumes_candidate_parts() -> None:
     assert text == "DONE:\n ok"
 
 
+def test_gemini_parser_excludes_thought_summary_parts() -> None:
+    """Gemini thinking parts (``thought: true``) must never leak into action text.
+
+    Gemini 4 reasoning models can interleave ``{"thought": true, "text": ...}``
+    parts with the answer. Including them leaks internal reasoning into
+    ``ModelOutput.text``, where stray ``TOOL:`` or ``DONE:`` strings can hijack
+    the deterministic decision engine or corrupt JSON Schema outputs.
+    """
+
+    text = _extract_gemini_text(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"thought": True, "text": "Maybe call TOOL:echo:wrong first"},
+                            {"text": "DONE: verified answer"},
+                        ]
+                    }
+                }
+            ]
+        }
+    )
+
+    assert text == "DONE: verified answer"
+
+    with pytest.raises(ValueError, match="non-thought text"):
+        _extract_gemini_text(
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"thought": True, "text": "still thinking"}]},
+                        "finishReason": "MAX_TOKENS",
+                    }
+                ]
+            }
+        )
+
+
 @pytest.mark.parametrize(
     ("candidate", "message"),
     [
