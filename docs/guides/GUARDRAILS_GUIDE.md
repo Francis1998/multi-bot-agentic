@@ -530,6 +530,8 @@ $ multi-bot-agentic eval --event-log-dir demo-output/guide/eval | jq -c '.scenar
 - **Bots and handoffs** ([bot handoff guide](BOT_HANDOFF_GUIDE.md)). Guardrails apply to every bot; a check records
   the active bot in its context, and its span event sits on that bot's `invoke_agent` span. A bot's tool scope and
   a guardrail's `tools` filter are independent: the allowlist decides what may run, guardrails what it may carry.
+  [Diagnose a skipped tool after handoff](BOT_HANDOFF_GUIDE.md#diagnose-a-skipped-tool-after-handoff)
+  with three offline runs and their step-by-step histories.
 - **MCP tools** ([MCP guide](MCP_TOOLS_GUIDE.md)). `tools` patterns such as `mcp__fetch__*` work like
   `--require-approval` patterns, and `tool_args` decodes the JSON arguments MCP tools receive. Start the same
   `--mcp-config` so the patterns match registered tools.
