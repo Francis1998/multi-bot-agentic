@@ -157,9 +157,19 @@ def test_runner_run_refuses_a_run_id_the_log_already_holds(tmp_path: Path) -> No
     assert after == before
 
 
+def _mcp_config(tmp_path: Path) -> Path:
+    """A local fixture with both a config warning and a successful startup line."""
+
+    server = {"command": sys.executable, "args": [str(MCP_FIXTURES / "modern_server.py")], "unknown": True}
+    config = tmp_path / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {"notes": server}}), encoding="utf-8")
+    return config
+
+
+@pytest.mark.parametrize("with_mcp", [False, True])
 @pytest.mark.parametrize("command", ["run", "fork"])
 def test_creation_refuses_an_id_taken_between_preflight_and_lease(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: str, with_mcp: bool
 ) -> None:
     """Another runner finishes on a separate connection before this command can take the lease."""
 
@@ -183,6 +193,8 @@ def test_creation_refuses_an_id_taken_between_preflight_and_lease(
             args = ["fork", "--run-id", "source", "--at-step", "1", "--new-run-id", "demo"]
             refusal = f"error: run demo already exists in event log {path}; choose a new --new-run-id"
 
+        if with_mcp:
+            args.extend(["--mcp-config", str(_mcp_config(tmp_path))])
         code = cli.main([*args, "--provider", "fake", "--event-log", str(path)])
         captured = capsys.readouterr()
 
@@ -191,3 +203,34 @@ def test_creation_refuses_an_id_taken_between_preflight_and_lease(
         lease, acquired = log.acquire_lease("demo")
         assert acquired
         log.release_lease(lease)
+
+
+@pytest.mark.parametrize("command", ["run", "fork"])
+def test_mcp_diagnostics_survive_success_and_other_refusals(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    path = tmp_path / "runs.sqlite"
+    if command == "run":
+        args = ["run", "--goal", GOAL, "--run-id", "demo"]
+        valid: list[str] = []
+        invalid = ["--require-approval", "no_such_tool"]
+        error = "error: require-approval matches no registered tool"
+    else:
+        assert _run(path, "source", GOAL).returncode == 0
+        args = ["fork", "--run-id", "source", "--new-run-id", "demo"]
+        valid = ["--at-step", "1"]
+        invalid = ["--at-step", "4"]
+        error = "error: step 4 ended run source"
+    args.extend(["--provider", "fake", "--event-log", str(path), "--mcp-config", str(_mcp_config(tmp_path))])
+
+    assert cli.main([*args, *invalid]) == 2
+    refused = capsys.readouterr()
+    warning, status, reason = refused.err.splitlines()
+    assert warning.startswith("warning: MCP server 'notes':")
+    assert status.startswith("mcp: notes modern ")
+    assert reason.startswith(error)
+
+    assert cli.main([*args, *valid]) == 0
+    succeeded = capsys.readouterr()
+    assert json.loads(succeeded.out)["state"] == "succeeded"
+    assert succeeded.err.splitlines()[:2] == [warning, status]

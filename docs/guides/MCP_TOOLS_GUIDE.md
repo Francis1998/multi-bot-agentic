@@ -180,9 +180,11 @@ multi-bot-agentic resume --run-id R --event-log runs.sqlite --mcp-config mcp.jso
 
 - `mcp-tools` exits `0` when every server started, `1` if any server failed (the failure is listed in the
   output), and `2` for an invalid config.
-- `run`/`resume` fail fast with exit code `2` and an `error: MCP server startup failed: ...` message if a
+- `run`/`fork`/`resume` fail fast with exit code `2` and an `error: MCP server startup failed: ...` message if a
   configured server can't start. On success, they print one `mcp: <server> <era> <version> (<n> tools)` line
   per server to stderr. The JSON result on stdout is unchanged.
+- If `run` or `fork` refuses an ID that already exists, stderr contains just the refusal, even if another
+  process claimed the ID during MCP startup. Other failures keep the MCP warnings and status lines.
 - Without `--mcp-config`, every command behaves exactly as before.
 
 Python API:

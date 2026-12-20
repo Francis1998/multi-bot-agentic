@@ -78,6 +78,10 @@ class ForkError(ValueError):
     """Raised when a run cannot be forked as requested. Nothing has been written."""
 
 
+class ForkRunExistsError(ForkError):
+    """The destination run id is already recorded, either at preflight or under the lease."""
+
+
 @dataclass(frozen=True)
 class ForkLineage:
     """Where a fork branched off, read from its ``run_forked`` event.
@@ -578,7 +582,9 @@ def plan_fork(
     if not events:
         raise ForkError(f"run {source_run_id} not found in event log {event_log.path}")
     if event_log.list_events(new_run_id):
-        raise ForkError(f"run {new_run_id} already exists in event log {event_log.path}; choose a new --new-run-id")
+        raise ForkRunExistsError(
+            f"run {new_run_id} already exists in event log {event_log.path}; choose a new --new-run-id"
+        )
     scan = _scan(events)
     point = scan.fork_point(at_step)
     registry = dict(bots or {})
