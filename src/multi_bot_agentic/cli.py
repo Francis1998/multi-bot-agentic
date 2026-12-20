@@ -10,12 +10,13 @@ import os
 import shlex
 import sqlite3
 import sys
-from collections.abc import Iterable, Mapping, Sequence
-from contextlib import ExitStack
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from fnmatch import fnmatchcase
+from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from multi_bot_agentic.approval import (
     ApprovalDecision,
@@ -34,6 +35,7 @@ from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
 from multi_bot_agentic.fork import (
     RUN_FORKED,
     ForkError,
+    ForkRunExistsError,
     RunHistory,
     build_history,
     fork_children,
@@ -562,12 +564,12 @@ def run_command(args: argparse.Namespace) -> int:
         return 2
     if args.run_id and config.event_log.is_file() and _run_recorded(config.event_log, args.run_id):
         return _report_existing_run(config.event_log, args.run_id)
-    try:
-        toolset = start_mcp_toolset(args.mcp_config)
-    except (McpConfigError, McpStartupError) as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 2
-    with ExitStack() as cleanup:
+    with ExitStack() as cleanup, _creation_diagnostics() as diagnostics:
+        try:
+            toolset = start_mcp_toolset(args.mcp_config, diagnostics=diagnostics)
+        except (McpConfigError, McpStartupError) as error:
+            print(f"error: {error}", file=diagnostics)
+            return 2
         if toolset is not None:
             cleanup.callback(toolset.close)
         try:
@@ -578,7 +580,7 @@ def run_command(args: argparse.Namespace) -> int:
             check_approval_policy(safety_policy, tools)
             check_guardrail_tools(safety_policy.guardrails, tools)
         except ValueError as error:
-            print(f"error: {error}", file=sys.stderr)
+            print(f"error: {error}", file=diagnostics)
             return 2
         event_log = SQLiteEventLog(config.event_log)
         cleanup.callback(event_log.close)
@@ -594,11 +596,12 @@ def run_command(args: argparse.Namespace) -> int:
         try:
             result = runner.run(goal=args.goal, run_id=args.run_id, output_contract=contract)
         except RunExistsError:
+            diagnostics.truncate(0)
             return _report_existing_run(config.event_log, args.run_id)
         except RunBusyError as error:
-            print(f"error: {error}", file=sys.stderr)
+            print(f"error: {error}", file=diagnostics)
             return EXIT_RUN_BUSY
-        return print_result(result, config.event_log, args.output_file)
+    return print_result(result, config.event_log, args.output_file)
 
 
 def load_guardrails_flag(path: Path | None) -> GuardrailSet:
@@ -1629,12 +1632,12 @@ def fork_command(args: argparse.Namespace) -> int:
     except (BotRegistryError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    try:
-        toolset = start_mcp_toolset(args.mcp_config)
-    except (McpConfigError, McpStartupError) as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 2
-    with ExitStack() as cleanup:
+    with ExitStack() as cleanup, _creation_diagnostics() as diagnostics:
+        try:
+            toolset = start_mcp_toolset(args.mcp_config, diagnostics=diagnostics)
+        except (McpConfigError, McpStartupError) as error:
+            print(f"error: {error}", file=diagnostics)
+            return 2
         if toolset is not None:
             cleanup.callback(toolset.close)
         event_log = SQLiteEventLog(path)
@@ -1663,9 +1666,8 @@ def fork_command(args: argparse.Namespace) -> int:
             if args.output_file is not None and plan.output_contract is None:
                 raise ValueError(f"run {args.run_id} has no output schema, so --output-file needs --output-schema PATH")
             provider = build_llm_adapter(config.provider)
-        except (ForkError, ValueError) as error:
-            print(f"error: {error}", file=sys.stderr)
-            return 2
+        except ValueError as error:
+            return _report_fork_error(error, diagnostics)
         if args.dry_run:
             dry_run = plan.to_dict()
             inherited, limits = fork_usage(plan, safety_policy.usage_limits, reset=args.reset_usage_limits)
@@ -1695,19 +1697,26 @@ def fork_command(args: argparse.Namespace) -> int:
                 reset_usage_limits=args.reset_usage_limits,
             )
         except ForkError as error:
-            print(f"error: {error}", file=sys.stderr)
-            return 2
+            return _report_fork_error(error, diagnostics)
         except RunBusyError as error:
-            print(f"error: {error}", file=sys.stderr)
+            print(f"error: {error}", file=diagnostics)
             return EXIT_RUN_BUSY
-        overrides = plan.lineage.get("overrides", {})
-        changed = f"; new {', '.join(sorted(overrides))}" if overrides else ""
-        print(
-            f"note: forked run {args.run_id} after step {args.at_step} into {result.run_id} "
-            f"({_quantity(len(plan.point.prefix), 'event')} inherited{changed})",
-            file=sys.stderr,
-        )
-        return print_result(result, path, args.output_file, parent_run_id=args.run_id, fork_step=args.at_step)
+    overrides = plan.lineage.get("overrides", {})
+    changed = f"; new {', '.join(sorted(overrides))}" if overrides else ""
+    print(
+        f"note: forked run {args.run_id} after step {args.at_step} into {result.run_id} "
+        f"({_quantity(len(plan.point.prefix), 'event')} inherited{changed})",
+        file=sys.stderr,
+    )
+    return print_result(result, path, args.output_file, parent_run_id=args.run_id, fork_step=args.at_step)
+
+
+def _report_fork_error(error: ValueError, diagnostics: StringIO) -> int:
+    if isinstance(error, ForkRunExistsError):
+        diagnostics.seek(0)
+        diagnostics.truncate()
+    print(f"error: {error}", file=diagnostics)
+    return 2
 
 
 def approvals_command(args: argparse.Namespace) -> int:
@@ -2056,11 +2065,24 @@ def trace_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def start_mcp_toolset(path: Path | None) -> McpToolset | None:
+@contextmanager
+def _creation_diagnostics() -> Iterator[StringIO]:
+    """Keep startup messages local until run/fork can rule out a one-line ID refusal."""
+
+    diagnostics = StringIO()
+    try:
+        yield diagnostics
+    finally:
+        if messages := diagnostics.getvalue():
+            sys.stderr.write(messages)
+
+
+def start_mcp_toolset(path: Path | None, *, diagnostics: TextIO | None = None) -> McpToolset | None:
     """Start the MCP servers in ``path`` for a run, failing fast on any startup error.
 
     Args:
         path: Optional MCP config path from ``--mcp-config``.
+        diagnostics: Destination for warnings and server status lines (defaults to stderr).
 
     Returns:
         Started toolset, or ``None`` when no config was given.
@@ -2072,9 +2094,11 @@ def start_mcp_toolset(path: Path | None) -> McpToolset | None:
 
     if path is None:
         return None
+    if diagnostics is None:
+        diagnostics = sys.stderr
     config = load_mcp_config(path)
     for warning in config.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
+        print(f"warning: {warning}", file=diagnostics)
     toolset = McpToolset(config)
     try:
         statuses = toolset.start()
@@ -2089,7 +2113,7 @@ def start_mcp_toolset(path: Path | None) -> McpToolset | None:
         if not status.disabled:
             print(
                 f"mcp: {status.name} {status.era} {status.protocol_version} ({_count(status.tools, 'tool')})",
-                file=sys.stderr,
+                file=diagnostics,
             )
     return toolset
 
