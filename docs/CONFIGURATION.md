@@ -19,8 +19,13 @@ The [rollback rehearsal](use-cases/USE-CASE-gated-rollback.md) needs no environm
 
 ## Current Model Stack
 
-Defaults and model lists were verified against the providers' documentation on 2026-12-06. Override any default
-with the environment variables below. For prices, see each provider's pricing page; the models added on
+Without `--provider` or `MULTIBOT_PROVIDER`, the CLI uses `fake`. The **Default here** column comes
+from the [adapter configuration](../src/multi_bot_agentic/config.py), not the vendors' recommendations.
+The linked catalogs were checked on 2026-12-19 (Pacific) for GPT-6.3 Astra, Claude Opus 5.5 and
+Claude Fable 5.2, Gemini 4 Carbon and Gemini 4 Neon, and Kimi K3.1 Pro. Selecting `claude_code`
+leaves model selection to Claude Code unless you specify a model in its command.
+
+Override defaults with the environment variables below. For prices, see each provider's pricing page; the models added on
 2026-11-19 are summarized in [GPT-6.2 and Gemini 4 Neon](#gpt-62-and-gemini-4-neon), and deprecated or retired models
 in [Model lifecycle](#model-lifecycle).
 
@@ -28,8 +33,8 @@ in [Model lifecycle](#model-lifecycle).
 | --- | --- | --- | --- |
 | OpenAI ([models](https://developers.openai.com/api/docs/models)) | `gpt-6.2-sol` | `gpt-6.3-astra` (current flagship for the hardest work, verified 2026-12-13; supersedes `gpt-6.2-astra` and `gpt-6-astra`), `gpt-6.1-terra` (fast), `gpt-6-luna` (fastest, lowest cost). `gpt-6.2-astra`, `gpt-6.1-sol`, and `gpt-6-astra` stay available | Reasoning models: the adapter calls Chat Completions with `max_completion_tokens` (default 32768, which covers reasoning and visible output; set it with `OPENAI_MAX_COMPLETION_TOKENS`) and no `temperature`/`top_p`, reasoning effort, or native tools |
 | Anthropic via Claude Code CLI ([models](https://platform.claude.com/docs/en/models/overview)) | the CLI's own setting | `claude-opus-5-5` (recommended starting point), `claude-fable-5-2` (demanding reasoning and long-horizon agentic work), `claude-sonnet-5-5`, `claude-haiku-5-5` | Choose one with `CLAUDE_CODE_COMMAND="claude -p --model claude-opus-5-5"` (keep `-p`, print mode). `claude-fable-5-2` (released 2026-11-09) supersedes Fable 5.1 and requires 30-day data retention ([Fable 5.2](https://platform.claude.com/docs/en/models/fable-5-2/overview)) |
-| Google Gemini ([models](https://aistudio.google.com/docs/models)) | `gemini-3.8-flash` | `gemini-4-hydrogen` (fast agentic model, Google's recommended upgrade from 3.8 Flash), `gemini-4-neon` (frontier-level quality with fast task completion, between Hydrogen and Carbon, paid tier only), `gemini-4-carbon` (strongest reasoning, paid tier only), `gemini-3.5-flash-lite` (fastest, lowest cost) | `generateContent` API. Gemini 4 models share one 1,048,576-token window for input, thinking, and output. See [Gemini default](#gemini-default). Gemini 4 Argon is deprecated: see [Model lifecycle](#model-lifecycle) |
-| Kimi / Moonshot ([models](https://platform.kimi.ai/docs/models.md), [parameters](https://platform.kimi.ai/docs/api/models-overview.md)) | `kimi-k3.1-pro` | `kimi-k3.1-pro-highspeed` (same model, about 2-3× faster), `kimi-k3` (previous-generation flagship) | The K3 series fixes `temperature`/`top_p`/`n`/penalties and always reasons, so none of those are sent. `KIMI_MAX_COMPLETION_TOKENS` sets the budget (default 32768). The K2 series closed to new users on 2026-10-31 and retires by the end of December 2026 |
+| Google Gemini ([models](https://ai.google.dev/gemini-api/docs/models)) | `gemini-3.8-flash` | `gemini-4-hydrogen` (fast agentic model, Google's recommended upgrade from 3.8 Flash), `gemini-4-neon` (frontier-level quality with fast task completion, between Hydrogen and Carbon, paid tier only), `gemini-4-carbon` (strongest reasoning, paid tier only), `gemini-3.5-flash-lite` (fastest, lowest cost) | `generateContent` API. Gemini 4 models share one 1,048,576-token window for input, thinking, and output. See [Gemini default](#gemini-default). Gemini 4 Argon is deprecated: see [Model lifecycle](#model-lifecycle) |
+| Kimi / Moonshot ([K3.1 Pro quickstart](https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart.md), [models](https://platform.kimi.ai/docs/models.md), [parameters](https://platform.kimi.ai/docs/api/models-overview.md)) | `kimi-k3.1-pro` | `kimi-k3.1-pro-highspeed` (same model, about 2-3× faster), `kimi-k3` (previous-generation flagship) | The K3 series fixes `temperature`/`top_p`/`n`/penalties and always reasons, so none of those are sent. `KIMI_MAX_COMPLETION_TOKENS` sets the budget (default 32768). The K2 series closed to new users on 2026-10-31 and retires by the end of December 2026 |
 
 If you override `OPENAI_MODEL` with an older model whose output limit is below 32768 tokens, lower
 `OPENAI_MAX_COMPLETION_TOKENS` to match. For example, `gpt-4o` documents a 16384-token output limit.
@@ -313,6 +318,9 @@ records the store and effective scope in `run_created` (a fork in `run_forked`).
 search falls back to `LIKE` matching. See the [Long-Term Memory Guide](guides/LONG_TERM_MEMORY_GUIDE.md).
 
 ## Guardrails
+
+Did a tool disappear after a bot switch? [Run the offline handoff drill](guides/BOT_HANDOFF_GUIDE.md#diagnose-a-skipped-tool-after-handoff)
+to distinguish a destination bot's allowlist refusal from a tool-call guardrail block.
 
 Guardrails are configured per run with a JSON file (no environment variable):
 
