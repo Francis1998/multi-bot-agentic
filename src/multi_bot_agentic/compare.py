@@ -93,7 +93,9 @@ def _history(db: sqlite3.Connection, run_id: str) -> RunHistory:
         "SELECT seq, timestamp, event_type, state, payload_json FROM events WHERE run_id = ? ORDER BY seq", (run_id,)
     )
     events = []
-    for seq, timestamp, kind, state, raw in rows:
+    for expected, (seq, timestamp, kind, state, raw) in enumerate(rows, start=1):
+        if seq != expected:
+            raise ValueError(f"damaged event log for run {run_id!r}: expected sequence {expected}")
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError(f"invalid event payload at sequence {seq}")

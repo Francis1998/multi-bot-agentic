@@ -108,3 +108,15 @@ def test_damaged_fork_is_not_reported_as_a_match(log: Path, capsys: pytest.Captu
     assert _compare(log, "base", "same") == 2
     captured = capsys.readouterr()
     assert not captured.out and "damaged" in captured.err
+
+
+@pytest.mark.parametrize(("run_id", "seq"), [("same", 1), ("base", 2)])
+def test_missing_event_is_an_input_error(log: Path, capsys: pytest.CaptureFixture[str], run_id: str, seq: int) -> None:
+    with closing(sqlite3.connect(log)) as db:
+        db.execute("DELETE FROM events WHERE run_id = ? AND seq = ?", (run_id, seq))
+        db.commit()
+    before = {p.name: p.read_bytes() for p in log.parent.iterdir()}
+    assert _compare(log, "base", "same", "--format", "json", "--fail-on-change") == 2
+    captured = capsys.readouterr()
+    assert not captured.out and f"sequence {seq}" in captured.err and run_id in captured.err
+    assert {p.name: p.read_bytes() for p in log.parent.iterdir()} == before

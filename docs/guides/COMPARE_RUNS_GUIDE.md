@@ -93,8 +93,9 @@ an input guardrail, for example, can stop a run before any decision.
   immutable mode so it does not initialize a schema or create WAL/SHM files. It refuses
   a `-wal` or `-journal` sidecar rather than silently missing updates. Close writers or
   use a consistent SQLite backup; **never delete sidecars** or copy a live main file alone.
-  Check the path and both IDs if the log or run is missing. A damaged fork prefix is an
-  error; use an intact backup. Prefix verification is not proof of authenticity.
+  Check the path and both IDs if the log or run is missing. Each run's event sequence
+  must start at 1 and have no gaps. A gap or damaged fork prefix is an input error
+  (exit 2); use an intact backup. These checks do not prove authenticity.
 - [LangGraph checkpoint forks](https://docs.langchain.com/oss/python/langgraph/use-time-travel#fork)
   explore alternatives by continuing execution, which can repeat external calls.
   Here `fork` creates the alternative; `compare` only inspects already recorded evidence.
