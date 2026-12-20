@@ -352,31 +352,32 @@ class AgentRunner:
         """
 
         self.safety_policy.validate_goal(goal)
-        if run_id and self.event_log.list_events(run_id):
-            raise RunExistsError(
-                f"run {run_id} already exists in event log {self.event_log.path}; "
-                "choose a new run id (resume continues an interrupted run)"
-            )
-        self._restore_initial_scope()
-        self._contract, self._output_failures = output_contract, 0
         selected_run_id = run_id or str(uuid4())
-        state_machine = RunStateMachine()
-        observations: tuple[Observation, ...] = (Observation(source="user", content=goal),)
-        created: dict[str, Any] = {"goal": goal, "provider": self.provider.provider_name}
-        if self.safety_policy.require_approval:
-            created["require_approval"] = sorted(self.safety_policy.require_approval)
-        if output_contract is not None:
-            created[CONTRACT_KEY] = output_contract.to_payload()
-        if self.safety_policy.usage_limits.active:
-            created["usage_limits"] = self.safety_policy.usage_limits.to_dict()
-        if self.memory is not None:
-            created["memory"] = self.memory.describe()
-        self._guardrails = self._initial_guardrails
-        if self._guardrails:
-            created[GUARDRAILS_KEY] = self._guardrails.to_record()
-        self._usage = UsageTotals()
-        self._recorded_reads = None
         with self._sole_owner(selected_run_id):
+            # A previous owner may have finished and released the lease after the CLI's preflight.
+            if self.event_log.list_events(selected_run_id):
+                raise RunExistsError(
+                    f"run {selected_run_id} already exists in event log {self.event_log.path}; "
+                    "choose a new run id (resume continues an interrupted run)"
+                )
+            self._restore_initial_scope()
+            self._contract, self._output_failures = output_contract, 0
+            state_machine = RunStateMachine()
+            observations: tuple[Observation, ...] = (Observation(source="user", content=goal),)
+            created: dict[str, Any] = {"goal": goal, "provider": self.provider.provider_name}
+            if self.safety_policy.require_approval:
+                created["require_approval"] = sorted(self.safety_policy.require_approval)
+            if output_contract is not None:
+                created[CONTRACT_KEY] = output_contract.to_payload()
+            if self.safety_policy.usage_limits.active:
+                created["usage_limits"] = self.safety_policy.usage_limits.to_dict()
+            if self.memory is not None:
+                created["memory"] = self.memory.describe()
+            self._guardrails = self._initial_guardrails
+            if self._guardrails:
+                created[GUARDRAILS_KEY] = self._guardrails.to_record()
+            self._usage = UsageTotals()
+            self._recorded_reads = None
             self.event_log.append(selected_run_id, state_machine.state, EventType.RUN_CREATED, created)
             tripped = self._check_input(selected_run_id, state_machine, goal, step=0)
             if tripped is not None:
@@ -554,7 +555,8 @@ class AgentRunner:
         when it has none, under the source's recorded ones; either way they are recorded in the
         ``run_forked`` event, and the fork's goal is checked by its input guardrails before its first step.
 
-        Every check in :func:`multi_bot_agentic.fork.plan_fork` runs before anything is written.
+        Every check in :func:`multi_bot_agentic.fork.plan_fork` runs under the destination lease
+        before any events are written, so the new run id stays available until the fork starts.
 
         Args:
             source_run_id: Run to branch from.
@@ -577,21 +579,21 @@ class AgentRunner:
         """
 
         self._restore_initial_scope()
-        plan = plan_fork(
-            self.event_log,
-            source_run_id,
-            at_step,
-            new_run_id,
-            provider=self.provider.provider_name,
-            policy=replace(self.safety_policy, allowed_tools=self._policy_allowed_tools),
-            bots=self.bots,
-            goal=goal,
-            bot_id=bot_id,
-            output_schema=output_schema,
-            output_retries=output_retries,
-            guardrails=self._initial_guardrails,
-        )
         with self._sole_owner(new_run_id):
+            plan = plan_fork(
+                self.event_log,
+                source_run_id,
+                at_step,
+                new_run_id,
+                provider=self.provider.provider_name,
+                policy=replace(self.safety_policy, allowed_tools=self._policy_allowed_tools),
+                bots=self.bots,
+                goal=goal,
+                bot_id=bot_id,
+                output_schema=output_schema,
+                output_retries=output_retries,
+                guardrails=self._initial_guardrails,
+            )
             return self._start_fork(new_run_id, plan, reset_usage_limits=reset_usage_limits)
 
     def _start_fork(self, new_run_id: str, plan: ForkPlan, *, reset_usage_limits: bool) -> RunResult:

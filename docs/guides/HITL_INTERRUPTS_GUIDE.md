@@ -153,6 +153,10 @@ so a killed run can still be resumed. A lease from another host or a pid that is
 over; if its process is really gone (for example the log was copied from another machine after a crash), fork the
 run to continue it under a new id.
 
+`run` and `fork` check that the destination run id is unused while holding its lease. If another process
+finished or paused a run with that id after the CLI's initial check, creation fails with `already exists`
+(exit 2) without appending events or executing steps. Choose a new id or use `resume` to continue the existing run.
+
 **Gates added at resume survive a crash.** `resume --require-approval` can add entries to the recorded policy.
 Before the resume advances, it records the merged policy in a checkpoint for the same step (inside the atomic claim
 when it resumes an approved call), so if the process dies before the run's next checkpoint, the next `resume`
