@@ -28,6 +28,7 @@ from multi_bot_agentic.approval import (
     paused_interrupt,
 )
 from multi_bot_agentic.bots import BotRegistryError, BotSpec, load_bot_registry
+from multi_bot_agentic.compare import compare_runs, format_comparison
 from multi_bot_agentic.config import AppConfig, build_llm_adapter
 from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
 from multi_bot_agentic.fork import (
@@ -162,6 +163,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return trace_command(args)
     if args.command == "history":
         return history_command(args)
+    if args.command == "compare":
+        return compare_command(args)
     if args.command == "fork":
         return fork_command(args)
     if args.command == "approvals":
@@ -299,6 +302,13 @@ def build_parser() -> argparse.ArgumentParser:
     history_parser.add_argument("--event-log", type=Path, required=True, help="sqlite event log path")
     history_parser.add_argument("--run-id", default=None, help="run id (default: the most recently active run)")
     history_parser.add_argument("--format", choices=("text", "json"), default="text", help="output format")
+
+    compare_parser = subparsers.add_parser("compare", help="compare two recorded decision paths without executing them")
+    compare_parser.add_argument("--event-log", type=Path, required=True, help="closed SQLite event log or backup")
+    compare_parser.add_argument("--left", required=True, help="baseline run id")
+    compare_parser.add_argument("--right", required=True, help="candidate run id")
+    compare_parser.add_argument("--format", choices=("text", "json"), default="text")
+    compare_parser.add_argument("--fail-on-change", action="store_true", help="exit 1 if steps or final states differ")
 
     fork_parser = subparsers.add_parser(
         "fork", help="branch a recorded run after step N into a new run and continue it (time travel)"
@@ -1446,6 +1456,20 @@ def guardrail_report(events: Sequence[EventRecord]) -> dict[str, Any] | None:
     if trip is not None:
         report["tripped"] = trip.to_dict()
     return report
+
+
+def compare_command(args: argparse.Namespace) -> int:
+    """Compare recorded runs without loading runtime configuration, adapters or tools."""
+
+    if _event_log_missing(args.event_log):
+        return 2
+    try:
+        result = compare_runs(args.event_log, args.left, args.right)
+    except (OSError, sqlite3.Error, ValueError, TypeError) as error:
+        print(f"error: cannot compare recorded runs: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(result.to_dict(), indent=2) if args.format == "json" else format_comparison(result))
+    return 1 if args.fail_on_change and not result.equal else 0
 
 
 def history_command(args: argparse.Namespace) -> int:

@@ -4,6 +4,8 @@
 
 ### Added
 
+- [Compare recorded runs](docs/guides/COMPARE_RUNS_GUIDE.md): `compare` aligns decisions by step, highlights
+  the first divergence and changed fields, and supports `--format json` and `--fail-on-change` for CI.
 - Model stack refresh (verified 2026-12-13): added OpenAI `gpt-6.3-astra` ($8.00 input / $0.40 cached / $40.00 output per 1M, 2x/1.5x above 272K input tokens) to `BUILTIN_PRICES` in `src/multi_bot_agentic/pricing.py` (`PRICES_VERIFIED = "2026-12-13"`), updated docs and `.env.example`, and added adapter & pricing contract tests.
 - Long-term memory across runs (`docs/guides/LONG_TERM_MEMORY_GUIDE.md`, demo `assets/demo/long-term-memory.gif`).
   `run`, `resume`, and `fork --memory-db PATH` (or `MULTIBOT_MEMORY_DB`) open a SQLite memory store, separate from

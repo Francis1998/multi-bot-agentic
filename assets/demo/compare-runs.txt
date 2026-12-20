@@ -1,0 +1,20 @@
+$ compare --left base --right regular
+left: base (succeeded)
+right: regular (succeeded) from base after step 1
+No differences
+$ compare --left regular --right limited
+left: regular (succeeded) from base after step 1
+right: limited (succeeded) from base after step 1
+First divergence: step 2
+step  field    left                         right
+2     action   call_tool                    finish
+2     target   checklist                    -
+2     rule_id  model.requested-tool         model.done-or-budget
+2     outcome  checklist ok                 succeeded
+3     action   call_llm                     <absent>
+3     target   fake                         <absent>
+3     rule_id  tool.result-needs-synthesis  <absent>
+3     outcome  DONE                         <absent>
+4     action   finish                       <absent>
+4     rule_id  model.done-or-budget         <absent>
+4     outcome  succeeded                    <absent>
