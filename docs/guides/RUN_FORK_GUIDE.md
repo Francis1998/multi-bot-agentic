@@ -649,6 +649,7 @@ differ from the GIF's.
   branches any recorded step into a new run.
 - [Bot Handoff Guide](BOT_HANDOFF_GUIDE.md): bot scopes and the handoff a `--bot` switch records.
 - [OpenTelemetry Trace Export Guide](OTEL_TRACE_EXPORT_GUIDE.md): the span model that fork links extend.
+- [Compare recorded runs](COMPARE_RUNS_GUIDE.md): find the first different decision between branches by step.
 - [Run Replay Diff Guide](RUN_REPLAY_DIFF_GUIDE.md): `RunReplayDiff` compares two event sequences, for example a
   fork's own events with its parent's events after the fork point.
 - [MCP Tool Bridge Guide](MCP_TOOLS_GUIDE.md): MCP tools in a fork's scope with `--mcp-config`.
