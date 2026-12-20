@@ -14,11 +14,13 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from multi_bot_agentic.event_log import SQLiteEventLog
+from multi_bot_agentic import cli
+from multi_bot_agentic.event_log import EventRecord, RunLease, SQLiteEventLog
 from multi_bot_agentic.llm.fake import FakeLLMAdapter
 from multi_bot_agentic.models import EventType, RunState
 from multi_bot_agentic.runner import AgentRunner, build_default_tools
@@ -153,3 +155,39 @@ def test_runner_run_refuses_a_run_id_the_log_already_holds(tmp_path: Path) -> No
         f"run demo already exists in event log {path}; choose a new run id (resume continues an interrupted run)"
     )
     assert after == before
+
+
+@pytest.mark.parametrize("command", ["run", "fork"])
+def test_creation_refuses_an_id_taken_between_preflight_and_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    """Another runner finishes on a separate connection before this command can take the lease."""
+
+    path = tmp_path / "runs.sqlite"
+    with closing(SQLiteEventLog(path)) as log:
+        winner = AgentRunner(FakeLLMAdapter(), log, build_default_tools(root=tmp_path), SafetyPolicy(max_steps=5))
+        before: list[EventRecord] = []
+
+        class RacingLog(SQLiteEventLog):
+            def acquire_lease(self, run_id: str) -> tuple[RunLease, bool]:
+                assert winner.run(GOAL, run_id=run_id).state is RunState.SUCCEEDED
+                before.extend(log.list_events(run_id))
+                return super().acquire_lease(run_id)
+
+        monkeypatch.setattr(cli, "SQLiteEventLog", RacingLog)
+        if command == "run":
+            args = ["run", "--goal", OTHER_GOAL, "--run-id", "demo"]
+            refusal = _refusal("demo", path)
+        else:
+            assert winner.run(OTHER_GOAL, run_id="source").state is RunState.SUCCEEDED
+            args = ["fork", "--run-id", "source", "--at-step", "1", "--new-run-id", "demo"]
+            refusal = f"error: run demo already exists in event log {path}; choose a new --new-run-id"
+
+        code = cli.main([*args, "--provider", "fake", "--event-log", str(path)])
+        captured = capsys.readouterr()
+
+        assert before and log.list_events("demo") == before
+        assert (code, captured.out, captured.err.splitlines()) == (2, "", [refusal])
+        lease, acquired = log.acquire_lease("demo")
+        assert acquired
+        log.release_lease(lease)

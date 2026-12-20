@@ -66,6 +66,7 @@ from multi_bot_agentic.runner import (
     AgentRunner,
     ResumeError,
     RunBusyError,
+    RunExistsError,
     RunResult,
     build_default_tools,
     fork_usage,
@@ -560,12 +561,7 @@ def run_command(args: argparse.Namespace) -> int:
     if prices is None:
         return 2
     if args.run_id and config.event_log.is_file() and _run_recorded(config.event_log, args.run_id):
-        print(
-            f"error: run {args.run_id} already exists in event log {config.event_log}; "
-            "choose a new --run-id (resume continues an interrupted run)",
-            file=sys.stderr,
-        )
-        return 2
+        return _report_existing_run(config.event_log, args.run_id)
     try:
         toolset = start_mcp_toolset(args.mcp_config)
     except (McpConfigError, McpStartupError) as error:
@@ -597,6 +593,8 @@ def run_command(args: argparse.Namespace) -> int:
         )
         try:
             result = runner.run(goal=args.goal, run_id=args.run_id, output_contract=contract)
+        except RunExistsError:
+            return _report_existing_run(config.event_log, args.run_id)
         except RunBusyError as error:
             print(f"error: {error}", file=sys.stderr)
             return EXIT_RUN_BUSY
@@ -1074,6 +1072,18 @@ def _run_recorded(path: Path, run_id: str) -> bool:
         return bool(event_log.list_events(run_id))
     finally:
         event_log.close()
+
+
+def _report_existing_run(path: Path, run_id: str | None) -> int:
+    """Report the same conflict whether preflight or the lease holder detected it."""
+
+    label = f"run {run_id}" if run_id else "generated run id"
+    print(
+        f"error: {label} already exists in event log {path}; "
+        "choose a new --run-id (resume continues an interrupted run)",
+        file=sys.stderr,
+    )
+    return 2
 
 
 def _report_unknown_run(path: Path, run_id: str) -> int:
@@ -1684,6 +1694,9 @@ def fork_command(args: argparse.Namespace) -> int:
                 output_retries=args.output_retries,
                 reset_usage_limits=args.reset_usage_limits,
             )
+        except ForkError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
         except RunBusyError as error:
             print(f"error: {error}", file=sys.stderr)
             return EXIT_RUN_BUSY
