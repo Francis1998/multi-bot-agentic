@@ -21,8 +21,8 @@ The [rollback rehearsal](use-cases/USE-CASE-gated-rollback.md) needs no environm
 
 Without `--provider` or `MULTIBOT_PROVIDER`, the CLI uses `fake`. The **Default here** column comes
 from the [adapter configuration](../src/multi_bot_agentic/config.py), not the vendors' recommendations.
-The linked catalogs were checked on 2026-12-19 (Pacific) for GPT-6.3 Astra, Claude Opus 5.5 and
-Claude Fable 5.2, Gemini 4 Carbon and Gemini 4 Neon, and Kimi K3.1 Pro. Selecting `claude_code`
+The linked catalogs were checked on 2026-12-22 (Pacific) for GPT-6.3 Astra, Claude Opus 5.6 and
+Sonnet 5.6, Gemini 4 Carbon, and Kimi K3.1 Pro. Selecting `claude_code`
 leaves model selection to Claude Code unless you specify a model in its command.
 
 Override defaults with the environment variables below. For prices, see each provider's pricing page; the models added on
@@ -32,7 +32,7 @@ in [Model lifecycle](#model-lifecycle).
 | Provider | Default here | Other current models | Notes |
 | --- | --- | --- | --- |
 | OpenAI ([models](https://developers.openai.com/api/docs/models)) | `gpt-6.2-sol` | `gpt-6.3-astra` (current flagship for the hardest work, verified 2026-12-13; supersedes `gpt-6.2-astra` and `gpt-6-astra`), `gpt-6.1-terra` (fast), `gpt-6-luna` (fastest, lowest cost). `gpt-6.2-astra`, `gpt-6.1-sol`, and `gpt-6-astra` stay available | Reasoning models: the adapter calls Chat Completions with `max_completion_tokens` (default 32768, which covers reasoning and visible output; set it with `OPENAI_MAX_COMPLETION_TOKENS`) and no `temperature`/`top_p`, reasoning effort, or native tools |
-| Anthropic via Claude Code CLI ([models](https://platform.claude.com/docs/en/models/overview)) | the CLI's own setting | `claude-opus-5-5` (recommended starting point), `claude-fable-5-2` (demanding reasoning and long-horizon agentic work), `claude-sonnet-5-5`, `claude-haiku-5-5` | Choose one with `CLAUDE_CODE_COMMAND="claude -p --model claude-opus-5-5"` (keep `-p`, print mode). `claude-fable-5-2` (released 2026-11-09) supersedes Fable 5.1 and requires 30-day data retention ([Fable 5.2](https://platform.claude.com/docs/en/models/fable-5-2/overview)) |
+| Anthropic via Claude Code CLI ([models](https://platform.claude.com/docs/en/models/overview)) | the CLI's own setting | `claude-opus-5-6` (recommended starting point), `claude-sonnet-5-6`, `claude-fable-5-2` (demanding reasoning and long-horizon agentic work), `claude-haiku-5-5` | See [Provider Commands](#provider-commands) for explicit selection and Opus 5.6 retention. [Fable 5.2](https://platform.claude.com/docs/en/models/fable-5-2/overview) supersedes Fable 5.1 and requires 30-day data retention |
 | Google Gemini ([models](https://ai.google.dev/gemini-api/docs/models)) | `gemini-3.8-flash` | `gemini-4-hydrogen` (fast agentic model, Google's recommended upgrade from 3.8 Flash), `gemini-4-neon` (frontier-level quality with fast task completion, between Hydrogen and Carbon, paid tier only), `gemini-4-carbon` (strongest reasoning, paid tier only), `gemini-3.5-flash-lite` (fastest, lowest cost) | `generateContent` API. Gemini 4 models share one 1,048,576-token window for input, thinking, and output. See [Gemini default](#gemini-default). Gemini 4 Argon is deprecated: see [Model lifecycle](#model-lifecycle) |
 | Kimi / Moonshot ([K3.1 Pro quickstart](https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart.md), [models](https://platform.kimi.ai/docs/models.md), [parameters](https://platform.kimi.ai/docs/api/models-overview.md)) | `kimi-k3.1-pro` | `kimi-k3.1-pro-highspeed` (same model, about 2-3× faster), `kimi-k3` (previous-generation flagship) | The K3 series fixes `temperature`/`top_p`/`n`/penalties and always reasons, so none of those are sent. `KIMI_MAX_COMPLETION_TOKENS` sets the budget (default 32768). The K2 series closed to new users on 2026-10-31 and retires by the end of December 2026 |
 
@@ -121,7 +121,7 @@ the official docs on 2026-11-12, and the GPT-6.2 and Gemini 4 Neon rules on 2026
 | Provider | Rule (official docs) | What the adapter does |
 | --- | --- | --- |
 | OpenAI GPT-6.2 and GPT-6 | GPT-6.2 Astra and Sol reject reasoning effort `none` (OpenAI's migration advice: use `low` instead of `none` or `minimal`), never take `temperature`, `top_p`, `logprobs`, or `top_logprobs` on Chat Completions, and require the Responses API for tool calling, although they support Chat Completions ([GPT-6.2 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra)). On GPT-6, when reasoning effort is not `none`, remove `temperature`, `top_p`, and `top_logprobs` (and `logprobs` on Chat Completions). `gpt-6.1-sol` and `gpt-6-astra` support only `low`..`max`. `gpt-6.1-terra` and `gpt-6-luna` accept `temperature` only with `reasoning_effort: none` ([GPT-6 guide](https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra.md)) | Sends only `model`, `messages`, and `max_completion_tokens` to Chat Completions: no reasoning effort (each model keeps its default), no sampling parameters, and no native `tools`. The tool catalog is part of the prompt, and the model answers with `TOOL:` text |
-| Anthropic Claude 5.5 and Fable 5.2 | A non-default `temperature`, `top_p`, or `top_k` returns 400. Since API version 2026-10-21, any of them returns 400 on every model. Use `output_config.effort` instead; Fable 5.2 and Opus 5.5 always think ([thinking](https://platform.claude.com/docs/en/build-with-claude/thinking.md), [effort](https://platform.claude.com/docs/en/build-with-claude/effort.md)) | The Claude Code CLI adapter runs only the configured command (for example `claude -p --model claude-opus-5-5`) and adds no flags of its own |
+| Anthropic Claude 5.6 and Fable 5.2 | Since API version 2026-10-21, `temperature`, `top_p`, or `top_k` returns 400 on every model. Opus 5.6 and Sonnet 5.6 always use adaptive [thinking](https://platform.claude.com/docs/en/build-with-claude/thinking.md); use [effort](https://platform.claude.com/docs/en/build-with-claude/effort.md) instead of sampling parameters | The Claude Code CLI adapter runs only the configured command (for example `claude -p --model claude-sonnet-5-6`) and adds no flags of its own |
 | Google Gemini 4 and 3.x | Remove `temperature`, `top_p`, and `top_k`; if provided, they are ignored. Thinking is on by default and set with `thinkingConfig.thinkingLevel`: Hydrogen and Neon default to `high` and add `xhigh`, while Carbon and 3.8 Flash default to `medium`. Gemini 4 and 3.8 Flash reject `minimal` ([Hydrogen migration](https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen#migrate-from-gemini-3-8-flash), [Neon migration](https://aistudio.google.com/docs/whats-new-gemini-4-neon#migration-checklist), [thinking levels](https://aistudio.google.com/docs/thinking#thinking-levels), [Gemini 3 guide](https://aistudio.google.com/docs/gemini-3.md)) | Sends only `contents`, with no `generationConfig`, so each model keeps its default thinking level |
 | Kimi K3 series (`kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k3`) | `temperature` is fixed at 1.0 (any other value errors), as are `top_p`, `n`, and penalties. Use top-level `reasoning_effort` (`low`/`high`/`max`, default `max`) ([parameters](https://platform.kimi.ai/docs/api/models-overview.md)) | Sends only `model`, `messages`, and `max_completion_tokens` |
 
@@ -141,12 +141,20 @@ export OPENAI_MODEL=gpt-6.2-sol  # or gpt-6.3-astra for the hardest work
 multi-bot-agentic run --goal "Draft a launch checklist" --provider openai
 ```
 
-Claude Code CLI:
+Claude Code CLI (optional explicit version and JSON accounting):
 
 ```bash
-export CLAUDE_CODE_COMMAND="claude -p --model claude-opus-5-5"
+export CLAUDE_CODE_COMMAND="claude -p --model claude-sonnet-5-6 --output-format json"
 multi-bot-agentic run --goal "Draft a launch checklist" --provider claude_code
 ```
+
+Keep `-p` to read the prompt on stdin. `--model` selects the main model for this invocation, not a new
+provider or a second call. Leave `CLAUDE_CODE_COMMAND` blank for `claude -p` and the local CLI's model.
+Plain text carries no [usage or cost](guides/USAGE_LIMITS_GUIDE.md#provider-usage-mapping).
+
+To use `claude-opus-5-6`, first check [Anthropic's retention requirements](https://platform.claude.com/docs/en/models/opus-5-6/overview).
+Opus 5.6 requires 30-day data retention unless your organization is eligible for zero data retention
+with this model. The Claude API rejects ineligible requests with HTTP 400.
 
 Gemini:
 

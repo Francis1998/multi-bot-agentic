@@ -134,10 +134,14 @@ log, so `replay` shows it and a `fork` reuses it after the store has changed
 | `gemini` | `GeminiAdapter` | `gemini-3.8-flash` | Gemini `generateContent` API and `GEMINI_API_KEY` |
 | `kimi` | `KimiAdapter` | `kimi-k3.1-pro` | Moonshot Chat Completions endpoint and `KIMI_API_KEY` |
 
-These are the [adapter constructors and defaults](src/multi_bot_agentic/config.py), not a live availability
-check. For example, `OPENAI_MODEL` can select another ID such as `gpt-6.3-astra`. The demo and CI need
-no vendor accounts. See [Configuration](docs/CONFIGURATION.md) and
-[`.env.example`](.env.example) for model overrides, parameter choices, and optional live setup.
+The [provider catalogs](docs/CONFIGURATION.md#current-model-stack) checked on 2026-12-22 include GPT-6.3 Astra,
+Claude Opus 5.6 and Sonnet 5.6, Gemini 4 Carbon, and Kimi K3.1 Pro. These choices don't change the
+[adapter defaults](src/multi_bot_agentic/config.py) or guarantee access. The demo and CI need no vendor accounts.
+
+Set `CLAUDE_CODE_COMMAND="claude -p --model claude-sonnet-5-6 --output-format json"` to select a version and
+[record usage and estimated cost](docs/guides/USAGE_LIMITS_GUIDE.md#provider-usage-mapping). Before choosing
+`claude-opus-5-6`, check its [retention requirements](docs/CONFIGURATION.md#provider-commands).
+See [`.env.example`](.env.example) for other overrides.
 
 > **Gemini 4 Argon is deprecated** (Google, 2026-12-01). From 2026-12-15 every `gemini-4-argon` request is served by
 > Gemini 4 Carbon at the same $4 / $20 per 1M price, so `GEMINI_MODEL=gemini-4-argon` keeps working (and stays priced
