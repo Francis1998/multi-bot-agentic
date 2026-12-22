@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -11,7 +14,7 @@ import pytest
 from multi_bot_agentic import cli
 from multi_bot_agentic.event_log import SQLiteEventLog
 from multi_bot_agentic.llm.fake import FakeLLMAdapter
-from multi_bot_agentic.models import ModelOutput, ModelRequest
+from multi_bot_agentic.models import EventType, ModelOutput, ModelRequest, RunState
 from multi_bot_agentic.runner import AgentRunner, build_default_tools
 from multi_bot_agentic.safety import SafetyPolicy
 
@@ -304,3 +307,100 @@ def test_read_only_commands_do_not_create_a_missing_log(capsys: pytest.CaptureFi
         code, _, err = _cli(capsys, *argv, "--event-log", str(log))
         assert code == 2 and "event log not found" in err
     assert not log.exists()
+
+
+def test_overdue_orders_real_pauses_by_instant_without_exposing_arguments_or_writing(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "review #1?.sqlite"
+    # 2026-01-01 00:00:00 UTC; the cutoff is inclusive, down to the microsecond.
+    monkeypatch.setattr(time, "time_ns", lambda: 1_767_225_600_000_000_000)
+    timestamps = {
+        "alpha": "2025-12-31T23:59:00Z",
+        "bravo": "2026-01-01T00:59:00+01:00",
+        "zulu": "2026-01-01T01:58:59.999999+02:00",
+        "fresh": "2025-12-31T23:59:00.000001+00:00",
+        "future": "2026-01-01T00:01:00Z",
+        "approved": "2025-12-31T23:00:00Z",
+        "rejected": "2025-12-31T23:00:00Z",
+        "expired": "2025-12-31T23:00:00Z",
+    }
+    ids = {}
+    for run_id in timestamps:
+        interrupt = _start(capsys, log, run_id, "--require-approval", "checklist")["interrupt"]
+        assert isinstance(interrupt, dict)
+        ids[run_id] = interrupt["interrupt_id"]
+    for verdict, run_id in (("approve", "approved"), ("reject", "rejected")):
+        args = ["--run-id", run_id, "--reason", "private reason"]
+        assert _cli(capsys, verdict, "--event-log", str(log), *args)[0] == 0
+    with closing(SQLiteEventLog(log)) as events:
+        events.append("expired", RunState.CANCELLED, EventType.RUN_CANCELLED, {})
+    with closing(sqlite3.connect(log)) as db:
+        db.executemany(
+            "UPDATE events SET timestamp = ? WHERE event_type = 'interrupt' AND run_id = ?",
+            [(stamp, run) for run, stamp in timestamps.items()],
+        )
+        db.commit()
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("overdue must not initialize a writer, provider or tool")
+
+    for name in ("SQLiteEventLog", "build_llm_adapter", "build_default_tools"):
+        monkeypatch.setattr(cli, name, unexpected)
+    argv = ("approvals", "overdue", "--event-log", str(log), "--min-age-seconds")
+    code, out, err = _cli(capsys, *argv, "60", "--format", "json")
+    assert code == 1 and not err
+    assert json.loads(out) == [
+        {"interrupt_id": ids[run], "run_id": run, "tool": "checklist", "age_seconds": 60}
+        for run in ("zulu", "alpha", "bravo")
+    ]
+    code, out, err = _cli(capsys, *argv, "60")
+    assert code == 1 and not err
+    assert GOAL not in out and "private reason" not in out
+    assert [line.split() for line in out.splitlines()[1:]] == [
+        [ids[run], run, "checklist", "60"] for run in ("zulu", "alpha", "bravo")
+    ]
+    assert _cli(capsys, *argv, "61", "--format", "json") == (0, "[]\n", "")
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("age", ["0", "-1", "1.5"])
+def test_overdue_requires_positive_seconds(capsys: pytest.CaptureFixture[str], tmp_path: Path, age: str) -> None:
+    with pytest.raises(SystemExit) as raised:
+        cli.main(["approvals", "overdue", "--event-log", str(tmp_path / "missing"), "--min-age-seconds", age])
+    assert raised.value.code == 2
+    assert "--min-age-seconds" in capsys.readouterr().err
+
+
+def test_overdue_refuses_missing_or_unreliable_snapshots(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    log = tmp_path / "nested" / "runs.sqlite"
+    argv = ("approvals", "overdue", "--event-log", str(log), "--min-age-seconds", "30", "--format", "json")
+    code, out, err = _cli(capsys, *argv)
+    assert code == 2 and not out and "event log not found" in err
+    assert not log.parent.exists()
+
+    _start(capsys, log, "demo", "--require-approval", "checklist")
+    with closing(sqlite3.connect(log)) as db:
+        db.execute("UPDATE events SET timestamp = 'invalid' WHERE event_type = 'interrupt'")
+        db.commit()
+        code, out, err = _cli(capsys, *argv)
+        assert code == 2 and not out and "WAL" in err
+    code, out, err = _cli(capsys, *argv)
+    assert code == 2 and not out and "timestamp" in err and "Traceback" not in err
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["DELETE FROM events WHERE event_type = 'interrupt'", "UPDATE events SET payload_json = '[]' WHERE seq = 1"],
+)
+def test_overdue_does_not_report_a_damaged_log_as_clear(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, damage: str
+) -> None:
+    log = tmp_path / "runs.sqlite"
+    _start(capsys, log, "demo", "--require-approval", "checklist")
+    with closing(sqlite3.connect(log)) as db:
+        db.execute(damage)
+        db.commit()
+    code, out, err = _cli(capsys, "approvals", "overdue", "--event-log", str(log), "--min-age-seconds", "1")
+    assert code == 2 and not out and "error:" in err and GOAL not in err
