@@ -20,7 +20,7 @@ class ClaudeCodeCLIAdapter:
     """Adapter that consumes output from a local Claude Code CLI command.
 
     The prompt is written to the command's stdin, so the command must run Claude Code
-    non-interactively (print mode, ``-p``), e.g. ``claude -p --model claude-opus-5-5``. Add
+    non-interactively (print mode, ``-p``), e.g. ``claude -p --model claude-opus-5-6``. Add
     ``--output-format json`` to record the call's token usage and Claude Code's own cost estimate
     (``total_cost_usd``); plain-text output carries no usage.
     """
@@ -130,32 +130,39 @@ def _model_usage(models: Any) -> Usage | None:
 
     Each entry reports ``inputTokens`` without cache reads and writes, so ``cacheReadInputTokens``
     and ``cacheCreationInputTokens`` are added to the input; cache reads are the cached tokens.
+    ``thinkingTokens`` is already part of output. Report its sum only if every model supplies it.
     """
 
     if not isinstance(models, dict) or not models:
         return None
     input_tokens = output_tokens = cached = 0
+    reasoning: int | None = 0
     for entry in models.values():
-        counts = (
+        if not isinstance(entry, dict):
+            return None
+        usage = parse_anthropic_usage(
             {
                 "input_tokens": entry.get("inputTokens"),
                 "output_tokens": entry.get("outputTokens"),
                 "cache_read_input_tokens": entry.get("cacheReadInputTokens"),
                 "cache_creation_input_tokens": entry.get("cacheCreationInputTokens"),
             }
-            if isinstance(entry, dict)
-            else None
         )
-        usage = parse_anthropic_usage(counts)
         if usage is None or usage.input_tokens is None or usage.output_tokens is None:
             return None
         input_tokens += usage.input_tokens
         output_tokens += usage.output_tokens
         cached += usage.cached_input_tokens or 0
+        thinking = entry.get("thinkingTokens")
+        if type(thinking) is not int or not 0 <= thinking <= usage.output_tokens:
+            reasoning = None
+        elif reasoning is not None:
+            reasoning += thinking
     return Usage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cached_input_tokens=cached,
+        reasoning_tokens=reasoning,
         total_tokens=input_tokens + output_tokens,
     )
 

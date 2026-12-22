@@ -156,6 +156,45 @@ def test_claude_code_json_output_reports_usage_and_its_own_cost(monkeypatch: Mon
     assert output.usage == Usage(input_tokens=2312, output_tokens=80, cached_input_tokens=2000, total_tokens=2392)
 
 
+@pytest.fixture()
+def claude_mixed_result() -> dict[str, Any]:
+    path = Path(__file__).parent / "fixtures/claude_code/opus_sonnet_56.json"
+    result: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return result
+
+
+@pytest.mark.parametrize(("thinking", "expected"), [(0, 17), (None, None), (True, None), (-1, None), (21, None)])
+def test_claude_code_optional_thinking_counts(
+    monkeypatch: MonkeyPatch, claude_mixed_result: dict[str, Any], thinking: int | None, expected: int | None
+) -> None:
+    """An unknown subset must not hide the model's output or turn a partial count into a total."""
+
+    background = claude_mixed_result["modelUsage"]["claude-sonnet-5-6"]
+    if thinking is None:
+        del background["thinkingTokens"]
+    else:
+        background["thinkingTokens"] = thinking
+    output = _claude(monkeypatch, json.dumps(claude_mixed_result)).complete(REQUEST, 5)
+
+    assert output.usage == Usage(
+        input_tokens=2900, output_tokens=100, cached_input_tokens=2500, reasoning_tokens=expected, total_tokens=3000
+    )
+
+
+@pytest.mark.parametrize(("reported", "source"), [(None, "unpriced"), (0.0, "provider")])
+def test_claude_code_does_not_reconstruct_a_mixed_model_cost(
+    monkeypatch: MonkeyPatch, claude_mixed_result: dict[str, Any], reported: float | None, source: str
+) -> None:
+    if reported is None:
+        del claude_mixed_result["total_cost_usd"]
+    else:
+        claude_mixed_result["total_cost_usd"] = reported
+    output = _claude(monkeypatch, json.dumps(claude_mixed_result)).complete(REQUEST, 5)
+    cost = price_call(output.usage, model=output.model, provider_cost=output.cost_usd, table=PriceTable(), on=DAY)
+
+    assert (cost.usd, cost.source) == (reported, source)
+
+
 def test_claude_code_text_output_reports_no_usage_and_error_results_raise(monkeypatch: MonkeyPatch) -> None:
     text = _claude(monkeypatch, "DONE: ok\n").complete(REQUEST, 5)
     assert (text.text, text.usage, text.cost_usd) == ("DONE: ok", None, None)

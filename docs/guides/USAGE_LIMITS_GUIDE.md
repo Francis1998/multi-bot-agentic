@@ -58,9 +58,9 @@ What this repository adds on top of them, because its runs are durable and resum
 - Nothing else for the offline quickstart: the fake provider reports deterministic usage (about four characters
   per token) and costs $0. `MULTIBOT_FAKE_MODEL=gpt-6.2-sol` prices that usage as GPT-6.2 Sol, so cost limits can be
   rehearsed offline.
-- For real models: an API key for OpenAI (GPT-6.2 Sol or Astra), Gemini (Gemini 4 Neon, Hydrogen, or Carbon), or
-  Kimi (Kimi K3.1 Pro), or the Claude Code CLI with `--output-format json` (Claude Opus 5.5 and friends) so that it
-  reports usage and cost. See [Configuration](../CONFIGURATION.md).
+- For real models: an API key for OpenAI (GPT-6.2 Sol or GPT-6.3 Astra), Gemini (Gemini 4 Neon, Hydrogen, or Carbon),
+  or Kimi (Kimi K3.1 Pro), or the Claude Code CLI with `--output-format json` (Claude Opus 5.6 or Sonnet 5.6).
+  See [Configuration](../CONFIGURATION.md#provider-commands) for model selection and Opus retention requirements.
 
 ## Quickstart
 
@@ -361,14 +361,27 @@ That is how `resume` and `fork` know the limits a run was started with.
 | OpenAI Responses shape (compatible endpoints) | `usage` | `input_tokens` | `output_tokens` | `input_tokens_details.cached_tokens` | `output_tokens_details.reasoning_tokens` | price table |
 | `kimi` | `usage` (OpenAI-compatible) | `prompt_tokens` | `completion_tokens` | `prompt_tokens_details.cached_tokens` | `completion_tokens_details.reasoning_tokens` | price table (`KIMI_MODEL`) |
 | `gemini` | `usageMetadata` | `promptTokenCount` + `toolUsePromptTokenCount` | `candidatesTokenCount` + `thoughtsTokenCount` | `cachedContentTokenCount` | `thoughtsTokenCount` | price table (`GEMINI_MODEL`) |
-| `claude_code` with `--output-format json` | `modelUsage` (falls back to `usage`) | `inputTokens` + `cacheReadInputTokens` + `cacheCreationInputTokens` | `outputTokens` | `cacheReadInputTokens` | not reported (`null`) | `total_cost_usd`, reported by Claude Code |
+| `claude_code` with `--output-format json` | `modelUsage` (falls back to `usage`) | `inputTokens` + `cacheReadInputTokens` + `cacheCreationInputTokens` | `outputTokens` | `cacheReadInputTokens` | `thinkingTokens` when reported by all models | `total_cost_usd`, reported by Claude Code |
 | `claude_code` plain text | none | `null` | `null` | `null` | `null` | unpriced |
 | `fake` and eval `scripted` | deterministic | 40 + ceil(prompt characters / 4) | ceil(reply characters / 4) | `0` | `0` | price table (`MULTIBOT_FAKE_MODEL`, default `fake` at $0) |
 
 `total_tokens` is the provider's total when it reports one (`total_tokens`, `totalTokenCount`), otherwise input
 plus output. Gemini omits zero counts from `usageMetadata`, so a count missing from a present `usageMetadata` is
-`0`; a response without `usageMetadata` has unknown usage. Claude Code's `modelUsage` includes subagent calls,
-which its top-level `usage` leaves out.
+`0`; a response without `usageMetadata` has unknown usage.
+
+### Claude Code JSON results
+
+One CLI invocation counts as one request. If Opus 5.6 runs the main loop and Sonnet 5.6 handles a background
+task, the adapter sums both entries in [`modelUsage`](https://code.claude.com/docs/en/agent-sdk/typescript#modelusage)
+and leaves `model` null. The top-level `usage` covers only the main loop; it is a fallback, never added to that sum.
+Cache writes already include the 5-minute and 1-hour breakdowns. Only reads count as cached input.
+Thinking is already part of output. If any model omits `thinkingTokens` or reports an invalid count, the
+reasoning breakdown stays `null` without changing output or total tokens.
+
+The CLI's `total_cost_usd` wins, including zero. The adapter never sums per-model `costUSD` or guesses a mixed
+rate: without the total, a mixed-model call stays unpriced. Use independent calls for run budgets:
+[`--resume` and `--continue` can include earlier spend](https://code.claude.com/docs/en/agent-sdk/cost-tracking#accumulate-costs-across-multiple-calls),
+and the CLI may omit unfinished [background work](https://code.claude.com/docs/en/headless#background-tasks-at-exit).
 
 ## Price table
 

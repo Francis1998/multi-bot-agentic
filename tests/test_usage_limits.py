@@ -16,6 +16,7 @@ from _pytest.monkeypatch import MonkeyPatch
 from multi_bot_agentic.approval import ApprovalDecision, decide_interrupt
 from multi_bot_agentic.checkpoint import load_latest_checkpoint
 from multi_bot_agentic.cli import build_run_report, main
+from multi_bot_agentic.config import build_llm_adapter
 from multi_bot_agentic.eval import EvalScenario, EvaluationHarness, load_scenario
 from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
 from multi_bot_agentic.fork import build_history
@@ -580,6 +581,37 @@ def test_a_failed_call_that_reported_usage_is_still_recorded(
     assert result.usage is not None and result.usage.requests == 1
     if case.startswith("claude"):
         assert records[0].payload["cost"] == {"usd": 0.02, "source": "provider", "notes": ["reported by the provider"]}
+
+
+def test_claude_code_counts_main_and_background_models_once(
+    event_log: SQLiteEventLog, monkeypatch: MonkeyPatch
+) -> None:
+    """Synthetic print-mode result: main-loop usage alone fits the cap, the whole invocation does not."""
+
+    stdout = (Path(__file__).parent / "fixtures/claude_code/opus_sonnet_56.json").read_text(encoding="utf-8")
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("CLAUDE_CODE_COMMAND", "claude -p --model claude-opus-5-6 --output-format json")
+    provider = build_llm_adapter("claude_code")
+    result = _runner(event_log, provider=provider, limits=UsageLimits(max_total_tokens=2500)).run(GOAL, run_id="r")
+
+    assert commands == [["claude", "-p", "--model", "claude-opus-5-6", "--output-format", "json"]]
+    assert result.state is RunState.USAGE_LIMIT_EXCEEDED
+    assert result.usage_limit is not None and result.usage_limit.value == 3000
+    (record,) = _of(event_log, "r", EventType.LLM_USAGE)
+    assert record.payload["model"] is None
+    # The CLI total deliberately differs from the sum of the per-model cost estimates.
+    assert record.payload["cost"] == {"usd": 0.0123, "source": "provider", "notes": ["reported by the provider"]}
+    expected = Usage(
+        input_tokens=2900, output_tokens=100, cached_input_tokens=2500, reasoning_tokens=26, total_tokens=3000
+    )
+    assert record.payload["usage"] == expected.to_dict()
+    assert result.usage == UsageTotals.from_events(event_log.list_events("r"))
 
 
 def test_trace_names_the_model_claude_code_reported(event_log: SQLiteEventLog, monkeypatch: MonkeyPatch) -> None:
