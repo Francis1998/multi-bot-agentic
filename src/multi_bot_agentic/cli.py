@@ -372,13 +372,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_memory_flags(fork_parser)
 
-    approvals_parser = subparsers.add_parser("approvals", help="list or show human-approval interrupts")
+    approvals_parser = subparsers.add_parser("approvals", help="inspect human-approval interrupts and overdue waits")
     approvals_sub = approvals_parser.add_subparsers(dest="approvals_command", required=True)
     list_parser = approvals_sub.add_parser("list", help="list interrupts (default: pending ones)")
     list_parser.add_argument("--event-log", type=Path, required=True, help="sqlite event log path")
     list_parser.add_argument("--run-id", default=None, help="only this run")
     list_parser.add_argument("--all", action="store_true", help="include decided and expired interrupts")
     list_parser.add_argument("--format", choices=("text", "json"), default="text", help="output format")
+    overdue_parser = approvals_sub.add_parser(
+        "overdue",
+        help="check pending approvals by age (exit 1 if overdue)",
+        description="Read pending waits oldest first. Exit 0 if clear, 1 if overdue, 2 on input errors.",
+    )
+    overdue_parser.add_argument("--event-log", type=Path, required=True, help="closed SQLite log or clean backup")
+    overdue_parser.add_argument(
+        "--min-age-seconds",
+        type=_positive_seconds,
+        required=True,
+        metavar="N",
+        help="wait of at least N seconds (N > 0)",
+    )
+    overdue_parser.add_argument("--format", choices=("text", "json"), default="text", help="output format")
     show_parser = approvals_sub.add_parser("show", help="show one interrupt with its arguments and decision")
     show_parser.add_argument("interrupt_id", help="interrupt id (int-...)")
     show_parser.add_argument("--event-log", type=Path, required=True, help="sqlite event log path")
@@ -429,6 +443,16 @@ def usage_limits_from_args(args: argparse.Namespace) -> UsageLimits:
 
     values = {dest: getattr(args, dest, None) for dest, _ in USAGE_LIMIT_FLAGS.values()}
     return UsageLimits(**{name: value for name, value in values.items() if value is not None})
+
+
+def _positive_seconds(value: str) -> int:
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer number of seconds") from None
+    if seconds < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer number of seconds")
+    return seconds
 
 
 def _token_count(value: str) -> int:
@@ -1720,18 +1744,28 @@ def _report_fork_error(error: ValueError, diagnostics: StringIO) -> int:
 
 
 def approvals_command(args: argparse.Namespace) -> int:
-    """Execute ``approvals list`` and ``approvals show``: read-only views of interrupts.
+    """Execute the read-only views of approval interrupts.
 
     Args:
         args: Parsed arguments.
 
     Returns:
-        0 on success, 2 for a missing or unreadable log, an unknown run, or an unknown interrupt.
+        0 on success, 1 if the overdue check finds any waits, 2 for input errors.
     """
 
     path: Path = args.event_log
     if _event_log_missing(path):
         return 2
+    if args.approvals_command == "overdue":
+        from multi_bot_agentic.approval_inbox import format_overdue, overdue_approvals
+
+        try:
+            rows = overdue_approvals(path, args.min_age_seconds)
+        except (OSError, sqlite3.Error, ValueError, TypeError) as error:
+            print(f"error: cannot check overdue approvals: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(rows, indent=2) if args.format == "json" else format_overdue(rows))
+        return 1 if rows else 0
     try:
         event_log = SQLiteEventLog(path)
         try:

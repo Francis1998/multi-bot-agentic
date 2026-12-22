@@ -1,0 +1,21 @@
+$ multi-bot-agentic approvals overdue --event-log queue.sqlite --min-age-seconds 1
+interrupt_id      run_id   tool       age_seconds
+int-1f7535174621  release  checklist  5
+int-fc53d0b19392  audit    checklist  2
+$ echo $?
+1
+$ multi-bot-agentic approvals overdue --event-log queue.sqlite --min-age-seconds 4 --format json
+[
+  {
+    "interrupt_id": "int-1f7535174621",
+    "run_id": "release",
+    "tool": "checklist",
+    "age_seconds": 5
+  }
+]
+$ echo $?
+1
+$ multi-bot-agentic approvals overdue --event-log queue.sqlite --min-age-seconds 3600
+No overdue approvals.
+$ echo $?
+0
