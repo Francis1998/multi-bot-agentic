@@ -95,7 +95,12 @@ an input guardrail, for example, can stop a run before any decision.
   use a consistent SQLite backup; **never delete sidecars** or copy a live main file alone.
   Check the path and both IDs if the log or run is missing. Each run's event sequence
   must start at 1 and have no gaps. A gap or damaged fork prefix is an input error
-  (exit 2); use an intact backup. These checks do not prove authenticity.
+  (exit 2); use an intact backup.
+- `compare` also returns **2** for back-to-back `decision` events or a malformed decision:
+  the action must be recognized and the rule ID nonblank. Model calls, tool calls and
+  handoffs need a nonblank target; finish, fail and cancel have no target. Check the
+  run ID and sequence on stderr rather than treating a missing report as a match.
+  These checks cannot detect every truncated log or prove authenticity.
 - [LangGraph checkpoint forks](https://docs.langchain.com/oss/python/langgraph/use-time-travel#fork)
   explore alternatives by continuing execution, which can repeat external calls.
   Here `fork` creates the alternative; `compare` only inspects already recorded evidence.
