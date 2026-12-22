@@ -7,10 +7,11 @@ import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from multi_bot_agentic.event_log import EventRecord
 from multi_bot_agentic.fork import RUN_FORKED, HistoryStep, RunHistory, build_history, inherited_events_intact
+from multi_bot_agentic.models import DecisionAction, EventType
 
 
 @dataclass(frozen=True)
@@ -88,17 +89,40 @@ def compare_histories(left: RunHistory, right: RunHistory) -> Comparison:
     return Comparison(RunSummary.from_history(left), RunSummary.from_history(right), tuple(changes))
 
 
+def _valid_decision(payload: dict[str, Any]) -> bool:
+    """Check the fields history would otherwise silently coerce to missing values."""
+
+    action = payload.get("action")
+    rationale = payload.get("rationale")
+    if action not in get_args(DecisionAction) or not isinstance(rationale, dict):
+        return False
+    rule = rationale.get("rule_id")
+    if not isinstance(rule, str) or not rule.strip():
+        return False
+    target = payload.get("target")
+    if action in ("call_llm", "call_tool", "handoff"):
+        return isinstance(target, str) and bool(target.strip())
+    return target is None
+
+
 def _history(db: sqlite3.Connection, run_id: str) -> RunHistory:
     rows = db.execute(
         "SELECT seq, timestamp, event_type, state, payload_json FROM events WHERE run_id = ? ORDER BY seq", (run_id,)
     )
-    events = []
+    events: list[EventRecord] = []
     for expected, (seq, timestamp, kind, state, raw) in enumerate(rows, start=1):
         if seq != expected:
             raise ValueError(f"damaged event log for run {run_id!r}: expected sequence {expected}")
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError(f"invalid event payload at sequence {seq}")
+        if kind == EventType.DECISION.value:
+            # History keeps only the last pending decision. Even a resumed attempt
+            # records a new state transition before deciding again.
+            if events and events[-1].event_type == kind:
+                raise ValueError(f"consecutive decisions in run {run_id!r} at sequence {seq}")
+            if not _valid_decision(payload):
+                raise ValueError(f"invalid decision in run {run_id!r} at sequence {seq}")
         events.append(EventRecord(run_id, seq, timestamp, kind, state, payload))
     if not events:
         raise ValueError(f"unknown run {run_id!r}")

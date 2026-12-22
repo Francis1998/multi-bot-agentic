@@ -120,3 +120,50 @@ def test_missing_event_is_an_input_error(log: Path, capsys: pytest.CaptureFixtur
     captured = capsys.readouterr()
     assert not captured.out and f"sequence {seq}" in captured.err and run_id in captured.err
     assert {p.name: p.read_bytes() for p in log.parent.iterdir()} == before
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"target": ["Synthetic private target"]},
+        {"action": "Synthetic private action"},
+        {"action": "call_tool", "target": None},
+        {"rationale": {"rule_id": 42}},
+    ],
+)
+def test_malformed_decision_is_not_a_comparison(
+    log: Path, capsys: pytest.CaptureFixture[str], change: dict[str, object]
+) -> None:
+    with closing(sqlite3.connect(log)) as db:
+        seq, raw = db.execute(
+            "SELECT seq, payload_json FROM events WHERE run_id = 'same' AND event_type = 'decision' ORDER BY seq DESC"
+        ).fetchone()
+        decision = json.loads(raw)
+        assert decision["action"] == "finish"
+        decision.update(change)
+        db.execute("UPDATE events SET payload_json = ? WHERE run_id = 'same' AND seq = ?", (json.dumps(decision), seq))
+        db.commit()
+    before = {p.name: p.read_bytes() for p in log.parent.iterdir()}
+    assert _compare(log, "base", "same", "--format", "json", "--fail-on-change") == 2
+    captured = capsys.readouterr()
+    assert not captured.out and "Synthetic private" not in captured.err
+    assert "decision" in captured.err and "same" in captured.err and f"sequence {seq}" in captured.err
+    assert {p.name: p.read_bytes() for p in log.parent.iterdir()} == before
+
+
+def test_adjacent_decisions_cannot_hide_a_different_action(log: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with closing(sqlite3.connect(log)) as db:
+        decisions = db.execute(
+            "SELECT seq, payload_json FROM events WHERE run_id = 'base' AND event_type = 'decision' ORDER BY seq"
+        ).fetchall()
+        seq = decisions[-1][0]
+        # Keep every sequence number, but put a model call immediately before the finish decision.
+        db.execute(
+            "UPDATE events SET event_type = 'decision', payload_json = ? WHERE run_id = 'base' AND seq = ?",
+            (decisions[0][1], seq - 1),
+        )
+        db.commit()
+    assert _compare(log, "base", "same", "--fail-on-change") == 2
+    captured = capsys.readouterr()
+    assert not captured.out and "decision" in captured.err
+    assert "base" in captured.err and f"sequence {seq}" in captured.err
