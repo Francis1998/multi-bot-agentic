@@ -222,6 +222,10 @@
 
 ### Fixed
 
+- Usage limits stay in force through a correction round of a run with `--output-schema`. The checkpoint written after an
+  invalid final answer left the limits out, so `fork --at-step` at that step, or `resume` after the process died while
+  the model was correcting its answer, continued without `--max-cost-usd` and the other `--max-*` limits. Event logs
+  recorded before this fix still lack them at that step: pass the limits again when you fork or resume there.
 - Long-term memory, post-merge review of #365. Data integrity: keys, namespaces, and scope patterns that end in a
   newline are refused (`fullmatch`); a write's TTL counts from when it holds the write lock; `memory delete --purge`
   of an expired key reports the history it erased instead of exiting 2; a derived `m-` key whose digits look like a

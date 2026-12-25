@@ -1611,6 +1611,7 @@ class AgentRunner:
                 observations=next_observations,
                 active_bot_id=self.active_bot_id,
                 require_approval=tuple(sorted(self.safety_policy.require_approval)),
+                usage_limits=self.safety_policy.usage_limits,
             )
             self.event_log.append_guarded(
                 run_id,

@@ -120,9 +120,13 @@ def _runner(
     limits: UsageLimits | None = None,
     provider: object | None = None,
     approval: frozenset[str] = frozenset(),
+    max_steps: int = 6,
 ) -> AgentRunner:
     policy = SafetyPolicy(
-        allowed_tools=frozenset({"checklist"}), require_approval=approval, usage_limits=limits or UsageLimits()
+        max_steps=max_steps,
+        allowed_tools=frozenset({"checklist"}),
+        require_approval=approval,
+        usage_limits=limits or UsageLimits(),
     )
     return AgentRunner(provider or FakeLLMAdapter(), event_log, {"checklist": spy or SpyTool()}, policy)  # type: ignore[arg-type]
 
@@ -704,3 +708,42 @@ def test_structured_output_runs_report_usage_and_correction_rounds_count_against
     invalid = _runner(event_log).run(GOAL, run_id="strict", output_contract=OutputContract(schema=schema, retries=0))
     assert invalid.state is RunState.OUTPUT_INVALID
     assert invalid.usage is not None and invalid.usage.requests == 2
+
+
+def _title_contract() -> OutputContract:
+    """Return a contract the fake provider's first answer (plain text) fails and its second one satisfies."""
+
+    value = {"type": "object", "required": ["title"], "properties": {"title": {"type": "string"}}}
+    return OutputContract(schema=OutputSchema.from_value(value), retries=2)
+
+
+def test_a_fork_at_a_correction_round_keeps_the_usage_limits(event_log: SQLiteEventLog) -> None:
+    """The checkpoint of an invalid answer holds the limits too, so a fork there cannot spend past them."""
+
+    limits = UsageLimits(max_requests=3)
+    source = _runner(event_log, limits=limits).run(GOAL, run_id="r", output_contract=_title_contract())
+    assert source.state is RunState.SUCCEEDED and source.usage is not None and source.usage.requests == 3
+    failed = _of(event_log, "r", EventType.OUTPUT_VALIDATION_FAILED)[0]
+    correction = next(event for event in _of(event_log, "r", EventType.CHECKPOINT) if event.seq > failed.seq)
+
+    fork = _runner(event_log, max_steps=12).fork("r", correction.payload["step"], "f", goal="Plan the rollback")
+
+    assert fork.state is RunState.USAGE_LIMIT_EXCEEDED
+    assert fork.usage is not None and fork.usage.requests == 3
+
+
+def test_a_crash_in_a_correction_round_does_not_lift_the_usage_limits(event_log: SQLiteEventLog) -> None:
+    """A run killed while the model corrects its answer resumes under the limits it started with."""
+
+    limits = UsageLimits(max_total_tokens=300)
+    with pytest.raises(_Crash):
+        _runner(event_log, limits=limits, provider=CrashingProvider(crash_on=3)).run(
+            GOAL, run_id="r", output_contract=_title_contract()
+        )
+    assert UsageTotals.from_events(event_log.list_events("r")).requests == 2
+
+    resumed = _runner(event_log).resume("r")
+
+    assert resumed.state is RunState.USAGE_LIMIT_EXCEEDED
+    assert resumed.usage_limit is not None and resumed.usage_limit.cap == 300
+    assert resumed.usage is not None and resumed.usage.total_tokens is not None and resumed.usage.total_tokens > 300
