@@ -125,7 +125,7 @@ def _extract_gemini_text(decoded: dict[str, Any]) -> str:
 def _finish_reason_suffix(candidate: dict[str, Any]) -> str:
     """Describe why Gemini stopped a candidate that has no text parts.
 
-    For example, Gemini 4 Hydrogen can stop with ``MALFORMED_FUNCTION_CALL`` when it tries to
+    For example, Gemini Helium can stop with ``MALFORMED_FUNCTION_CALL`` when it tries to
     call a tool that was described in the prompt but not declared.
 
     Args:

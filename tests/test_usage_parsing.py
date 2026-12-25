@@ -228,7 +228,7 @@ def test_price_table_prices_cached_input_and_long_context() -> None:
 
     # 200 x $2 + 1000 x $0.10 + 300 x $10 per 1M tokens.
     assert short.usd == pytest.approx(0.0035)
-    assert short.rate["verified"] == "2026-12-13"
+    assert short.rate["verified"] == "2026-12-24"
     # More than 272K input tokens: 2x input ($16) and 1.5x output ($60).
     assert long.usd == pytest.approx(300_000 * 16e-6 + 1000 * 60e-6)
     assert long.notes == ("long-context rates: more than 272,000 input tokens",)
@@ -236,7 +236,7 @@ def test_price_table_prices_cached_input_and_long_context() -> None:
         Usage(input_tokens=300_000, output_tokens=1000), model="gpt-6.3-astra", provider_cost=None, table=table, on=DAY
     )
     assert astra63.usd == pytest.approx(long.usd)
-    assert astra63.rate["verified"] == "2026-12-13"
+    assert astra63.rate["verified"] == "2026-12-24"
 
 
 def test_gemini_4_carbon_price_is_effective_dated() -> None:
@@ -250,7 +250,12 @@ def test_gemini_4_carbon_price_is_effective_dated() -> None:
 
 @pytest.mark.parametrize(
     ("model", "input_rate", "cached_rate"),
-    [("gemini-4-carbon", 4.00, 0.20), ("gemini-4-hydrogen", 1.50, 0.075), ("kimi-k3.1-pro", 2.00, 0.20)],
+    [
+        ("gemini-4-carbon", 4.00, 0.20),
+        ("gemini-helium", 1.50, 0.075),
+        ("gemini-4-hydrogen", 1.50, 0.075),
+        ("kimi-k3.1-pro", 2.00, 0.20),
+    ],
 )
 def test_cache_hits_are_priced_at_the_published_cached_input_rate(
     model: str, input_rate: float, cached_rate: float
@@ -263,6 +268,26 @@ def test_cache_hits_are_priced_at_the_published_cached_input_rate(
     assert cost.usd == pytest.approx(0.6 * input_rate + 0.4 * cached_rate)
     assert cost.rate["cached_input"] == cached_rate
     assert cost.notes == ()
+
+
+def test_gemini_helium_thinking_tokens_are_priced_as_output(monkeypatch: MonkeyPatch) -> None:
+    """Google bills Helium's thinking tokens at the output rate and reports them apart from the answer's tokens."""
+
+    metadata = {
+        "promptTokenCount": 20_000,
+        "cachedContentTokenCount": 8_000,
+        "candidatesTokenCount": 1_000,
+        "thoughtsTokenCount": 3_000,
+        "totalTokenCount": 24_000,
+    }
+    reply = {"candidates": [{"content": {"parts": [{"text": "DONE: ok"}]}}], "usageMetadata": metadata}
+    monkeypatch.setattr("multi_bot_agentic.llm.gemini.post_json", lambda *args, **kwargs: reply)
+    output = GeminiAdapter(api_key="k", model="gemini-helium").complete(REQUEST, 5)
+    cost = price_call(output.usage, model=output.model, provider_cost=None, table=PriceTable(), on=date(2026, 12, 24))
+
+    # 12,000 uncached x $1.50 + 8,000 cached x $0.075 + 4,000 output x $7.50 per 1M tokens.
+    assert cost.usd == pytest.approx(0.0486)
+    assert (cost.rate["source"], cost.rate["verified"]) == ("https://aistudio.google.com/docs/pricing", "2026-12-24")
 
 
 def test_deprecated_gemini_4_argon_is_priced_like_carbon_on_both_sides_of_its_auto_routing() -> None:

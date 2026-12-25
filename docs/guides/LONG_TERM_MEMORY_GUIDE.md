@@ -570,7 +570,7 @@ source, and reads after the fork wrote to or deleted from the namespace use the 
 **Does `replay` re-run anything?** No. `replay`, `report`, `history`, and `trace` read the event log only.
 
 **Which models work?** Any provider: the tools are advertised in the tool catalog, so GPT-6.2 Sol and Astra, Claude
-Opus 5.5, Gemini 4 Neon or Hydrogen, and Kimi K3.1 Pro decide when to call them; the fake provider demos them offline.
+Opus 5.5, Gemini Helium or 4 Neon, and Kimi K3.1 Pro decide when to call them; the fake provider demos them offline.
 
 ## How the demo was recorded
 

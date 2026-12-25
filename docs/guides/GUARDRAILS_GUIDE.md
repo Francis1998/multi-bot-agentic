@@ -70,7 +70,7 @@ summaries and intermediate model replies.
   locally without network access. `MULTIBOT_FAKE_TOOL=readonly_file` makes the fake provider ask to read the goal as
   a path (`TOOL:readonly_file:<goal>`), which is how the demo provokes a rejected call.
 - For real models, the same guardrails apply to every provider: GPT-6.2 Sol or Astra (OpenAI), Claude Opus 5.5 via
-  the Claude Code CLI, Gemini 4 Neon, Hydrogen, or Carbon, and Kimi K3.1 Pro. See [Configuration](../CONFIGURATION.md).
+  the Claude Code CLI, Gemini Helium, 4 Neon, or 4 Carbon, and Kimi K3.1 Pro. See [Configuration](../CONFIGURATION.md).
 - `jq` is optional; the quickstart uses it to shorten the JSON output.
 
 ## Quickstart

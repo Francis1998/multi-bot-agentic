@@ -26,7 +26,7 @@ from typing import Any, Final
 
 from multi_bot_agentic.models import Usage
 
-PRICES_VERIFIED: Final[str] = "2026-12-13"
+PRICES_VERIFIED: Final[str] = "2026-12-24"
 OPENAI_PRICING: Final[str] = "https://developers.openai.com/api/docs/pricing"
 GEMINI_NEON_PRICING: Final[str] = "https://aistudio.google.com/docs/models/gemini-4-neon"
 GEMINI_PRICING: Final[str] = "https://aistudio.google.com/docs/pricing"
@@ -113,7 +113,9 @@ BUILTIN_PRICES: Final[tuple[ModelPrice, ...]] = (
     _gpt_6_2("gpt-6.2-sol", 2.00, 0.10, 10.00),
     _gpt_6_2("gpt-6.2-astra", 8.00, 0.40, 40.00),
     ModelPrice("gemini-4-neon", "google", GEMINI_NEON_PRICING, (PriceRate(3.00, 15.00, cached_input=0.15),)),
-    # Paid-tier rates; the free tier is not billed. Gemini 4 caching is implicit only.
+    # Paid-tier rates; the free tier is not billed. Gemini 4 caching is implicit only. From 2027-01-12 Google
+    # bills cache writes at 1.25x the input rate; ``usageMetadata`` does not count them, so they are not priced.
+    ModelPrice("gemini-helium", "google", GEMINI_PRICING, (PriceRate(1.50, 7.50, cached_input=0.075),)),
     ModelPrice("gemini-4-hydrogen", "google", GEMINI_PRICING, (PriceRate(1.50, 7.50, cached_input=0.075),)),
     # Introductory price through 2026-11-30, list price from 2026-12-01.
     ModelPrice(

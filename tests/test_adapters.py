@@ -174,7 +174,7 @@ def test_required_provider_secret_rejects_blank_value(monkeypatch: MonkeyPatch) 
 def test_gemini_adapter_default_uses_latest_flash_stack(monkeypatch: MonkeyPatch) -> None:
     """The Gemini default stays on 3.8 Flash until the adapter declares tools natively.
 
-    Google recommends ``gemini-4-hydrogen`` as the upgrade, but its migration guide warns that raw-text
+    Google recommends ``gemini-helium`` as the upgrade, but its migration guide warns that raw-text
     tool calls with no declared tools (this adapter's protocol) can fail with ``MALFORMED_FUNCTION_CALL``.
     See ``docs/CONFIGURATION.md#gemini-default`` before changing this default.
     """
@@ -390,13 +390,22 @@ def test_completion_budget_rejects_invalid_values(monkeypatch: MonkeyPatch, valu
 
 
 @pytest.mark.parametrize(
-    "model", ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"]
+    "model",
+    [
+        "gemini-3.8-flash",
+        "gemini-helium",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-argon",
+    ],
 )
 def test_gemini_payload_sends_no_sampling_parameters(monkeypatch: MonkeyPatch, model: str) -> None:
     """Gemini 4 and 3.x ignore temperature/topP/topK, so the adapter sends no ``generationConfig`` at all.
 
-    Without a ``thinkingConfig`` each model keeps its own default thinking level (``high`` on Hydrogen and Neon,
-    ``medium`` on Carbon, Argon, and 3.8 Flash), and the ``minimal`` level that Gemini 4 rejects is never sent.
+    Without a ``thinkingConfig`` each model keeps its own default thinking level (``high`` on Helium, Hydrogen, and
+    Neon, ``medium`` on Carbon, Argon, and 3.8 Flash), and the ``minimal`` level that Helium accepts but the
+    ``gemini-4-*`` models reject is never sent.
     No low ``maxOutputTokens`` cap cuts thinking short either (Neon defaults to 65,536 output tokens per
     request). The model ID goes into the URL path unchanged.
     """
