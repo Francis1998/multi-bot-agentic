@@ -58,7 +58,7 @@ What this repository adds on top of them, because its runs are durable and resum
 - Nothing else for the offline quickstart: the fake provider reports deterministic usage (about four characters
   per token) and costs $0. `MULTIBOT_FAKE_MODEL=gpt-6.2-sol` prices that usage as GPT-6.2 Sol, so cost limits can be
   rehearsed offline.
-- For real models: an API key for OpenAI (GPT-6.2 Sol or GPT-6.3 Astra), Gemini (Gemini 4 Neon, Hydrogen, or Carbon),
+- For real models: an API key for OpenAI (GPT-6.2 Sol or GPT-6.3 Astra), Gemini (Gemini Helium, 4 Neon, or 4 Carbon),
   or Kimi (Kimi K3.1 Pro), or the Claude Code CLI with `--output-format json` (Claude Opus 5.6 or Sonnet 5.6).
   See [Configuration](../CONFIGURATION.md#provider-commands) for model selection and Opus retention requirements.
 
@@ -385,7 +385,7 @@ and the CLI may omit unfinished [background work](https://code.claude.com/docs/e
 
 ## Price table
 
-USD per 1M tokens at the Standard tier, verified on 2026-12-06. Only model ids the adapters document are listed:
+USD per 1M tokens at the Standard tier, verified on 2026-12-24. Only model ids the adapters document are listed:
 
 | Model | Input | Cached input | Output | Notes | Source |
 | --- | --- | --- | --- | --- | --- |
@@ -393,7 +393,8 @@ USD per 1M tokens at the Standard tier, verified on 2026-12-06. Only model ids t
 | `gpt-6.3-astra` | $8.00 | $0.40 | $40.00 | Same long-context rule (>272K input: 2x/1.5x) | [OpenAI pricing](https://developers.openai.com/api/docs/pricing) |
 | `gpt-6.2-astra` | $8.00 | $0.40 | $40.00 | Same long-context rule | [OpenAI pricing](https://developers.openai.com/api/docs/pricing) |
 | `gemini-4-neon` | $3.00 | $0.15 | $15.00 | Paid tier only | [Gemini 4 Neon](https://aistudio.google.com/docs/models/gemini-4-neon) |
-| `gemini-4-hydrogen` | $1.50 | $0.075 | $7.50 | Paid-tier rates (the free tier is not billed); implicit caching only | [Gemini pricing](https://aistudio.google.com/docs/pricing) |
+| `gemini-helium` | $1.50 | $0.075 | $7.50 | Paid-tier rates (the free tier is not billed); thinking tokens are output; implicit caching only | [Gemini pricing](https://aistudio.google.com/docs/pricing) |
+| `gemini-4-hydrogen` | $1.50 | $0.075 | $7.50 | Succeeded by `gemini-helium` at the same rates; still served | [Gemini pricing](https://aistudio.google.com/docs/pricing) |
 | `gemini-4-carbon` | $2.00, then $4.00 | n/a, then $0.20 | $10.00, then $20.00 | Introductory price through 2026-11-30; list price from 2026-12-01 (by the call's UTC day) | [Gemini pricing](https://aistudio.google.com/docs/pricing) |
 | `gemini-4-argon` | $4.00 from 2026-12-01 | $0.20 | $20.00 | Deprecated 2026-12-01; from 2026-12-15 Google serves it with `gemini-4-carbon` at the same rates. Every priced call carries that note in `cost.notes`; calls before 2026-12-01 are unpriced | [Gemini changelog](https://aistudio.google.com/docs/changelog) |
 | `kimi-k3.1-pro` | $2.00 | $0.20 | $10.00 | Cache hits; new cache writes cost the input rate (5-minute TTL) | [Kimi K3.1 Pro pricing](https://www.kimi.ai/resources/kimi-k3-1-pro-pricing) |
@@ -405,6 +406,27 @@ USD per 1M tokens at the Standard tier, verified on 2026-12-06. Only model ids t
 - **Claude models** are not in the table: Claude Code reports its own `total_cost_usd` in JSON mode, which is used as
   is (`cost.source: provider`). Claude Code calls that estimate client-side and can differ from the bill.
 - **Batch, Flex, Priority, and background-mode discounts** are not modeled: the adapters send Standard requests.
+
+### Gemini 4 cache writes from 2027-01-12
+
+Gemini keeps the start of a prompt in a cache on its own and bills a later request that repeats it at the cached-input
+rate. Storing those tokens (a cache write) is free today. From 2027-01-12 Google bills it at 1.25 times the input rate
+on all Gemini 4 models, Helium included, for example $1.875 instead of $1.50 per 1M tokens on `gemini-helium`
+([announcement](https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes)). Prices for cache hits and
+output do not change.
+
+The price table can hold a rate that starts on a date, but this charge depends on how many tokens a call wrote to the
+cache, and Gemini's `usageMetadata` reports only the tokens it read (`cachedContentTokenCount`; checked in the
+[v1beta schema](https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta) on 2026-12-24). The built-in
+prices therefore stay as they are, and from that day `cost.usd` for a Gemini 4 call can be lower than the bill by up to
+25% of its uncached input cost. To keep `--max-cost-usd` on the safe side from then on, price all uncached input at the
+write rate in a price file, which gives an upper bound:
+
+```json
+{"models": {"gemini-helium": {"input": 1.875, "output": 7.5, "cached_input": 0.075, "source": "1.25x input for cache writes"}}}
+```
+
+The adapter does not send Google's opt-out (`cacheControl` with mode `OFF`).
 
 ### Custom prices: `MULTIBOT_PRICES_FILE`
 

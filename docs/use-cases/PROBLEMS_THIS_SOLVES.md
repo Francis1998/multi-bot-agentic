@@ -28,7 +28,7 @@ Provider-specific SDKs and response shapes make agent code hard to port. A proto
 
 - `OpenAIAdapter` for GPT-6.2 (`gpt-6.2-sol` by default; `gpt-6.2-astra` is OpenAI's flagship) and OpenAI-compatible chat completions.
 - `ClaudeCodeCLIAdapter` for local Claude Code CLI workflows with `claude-opus-5-5`, `claude-fable-5-2`, or `claude-sonnet-5-5`.
-- `GeminiAdapter` for Gemini `generateContent` (`gemini-3.8-flash` by default; `gemini-4-hydrogen` is Google's recommended upgrade, `gemini-4-neon` its frontier-level model for complex tasks, and `gemini-4-carbon` its strongest reasoning model).
+- `GeminiAdapter` for Gemini `generateContent` (`gemini-3.8-flash` by default; `gemini-helium` is Google's recommended upgrade, `gemini-4-neon` its frontier-level model for complex tasks, and `gemini-4-carbon` its strongest reasoning model).
 - `KimiAdapter` for Moonshot/Kimi K3.1 chat completions (`kimi-k3.1-pro` by default).
 - `FakeLLMAdapter` for deterministic CI and demos.
 
