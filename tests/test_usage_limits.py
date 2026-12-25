@@ -255,6 +255,21 @@ def test_a_cost_limit_stays_enforceable_for_the_deprecated_gemini_4_argon(
     assert result.usage is not None and result.usage.unpriced_requests == 0
 
 
+def test_a_cost_limit_can_be_enforced_for_gemini_helium(event_log: SQLiteEventLog) -> None:
+    """A run within its cost limit finishes; without a price it stopped after its first, already billed call."""
+
+    provider = FakeLLMAdapter(model="gemini-helium")
+    result = _runner(event_log, limits=UsageLimits(max_cost_usd=1.0), provider=provider).run(GOAL, run_id="r")
+
+    assert result.state is RunState.SUCCEEDED, result.usage_limit and result.usage_limit.message
+    assert result.usage is not None and result.usage.unpriced_requests == 0
+
+    capped = _runner(event_log, limits=UsageLimits(max_cost_usd=0.0001), provider=provider).run(GOAL, run_id="capped")
+
+    assert capped.state is RunState.USAGE_LIMIT_EXCEEDED
+    assert capped.usage is not None and capped.usage.cost_usd is not None and capped.usage.cost_usd > 0.0001
+
+
 def test_zero_token_budget_blocks_the_first_call(event_log: SQLiteEventLog) -> None:
     result = _runner(event_log, limits=UsageLimits(max_total_tokens=0)).run(GOAL, run_id="r")
 

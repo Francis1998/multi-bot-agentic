@@ -4,6 +4,11 @@
 
 ### Added
 
+- Gemini Helium (`gemini-helium`, released 2026-12-18, successor of `gemini-4-hydrogen`) has a built-in price: $1.50
+  input / $0.075 cached / $7.50 output per 1M tokens, thinking tokens included in the output. Before, a run with
+  `--max-cost-usd` on Helium stopped after its first billed call because the call had no price. The docs recommend it
+  for everyday and sub-agent work. All built-in prices were checked again on 2026-12-24. The Usage Limits guide
+  explains why the Gemini 4 cache-write charge that starts on 2027-01-12 is not priced and how to bound it.
 - [Compare recorded runs](docs/guides/COMPARE_RUNS_GUIDE.md): `compare` aligns decisions by step, highlights
   the first divergence and changed fields, and supports `--format json` and `--fail-on-change` for CI.
 - Model stack refresh (verified 2026-12-13): added OpenAI `gpt-6.3-astra` ($8.00 input / $0.40 cached / $40.00 output per 1M, 2x/1.5x above 272K input tokens) to `BUILTIN_PRICES` in `src/multi_bot_agentic/pricing.py` (`PRICES_VERIFIED = "2026-12-13"`), updated docs and `.env.example`, and added adapter & pricing contract tests.
