@@ -10,7 +10,8 @@ The [rollback rehearsal](use-cases/USE-CASE-gated-rollback.md) needs no environm
 - `fake`: deterministic provider used by tests and demos.
 - `openai`: calls the OpenAI chat completions API using `OPENAI_API_KEY`. `OPENAI_BASE_URL` must be a Chat
   Completions endpoint (default `https://api.openai.com/v1/chat/completions`); the adapter doesn't call the
-  Responses API.
+  Responses API. Give the final `http://` or `https://` URL: redirects are refused so that the API key stays with that
+  host. The same holds for `KIMI_BASE_URL`.
 - `claude_code`: invokes the local Claude Code CLI configured by `CLAUDE_CODE_COMMAND` (default `claude -p`). The
   prompt is written to the command's stdin, so the command must run Claude Code in print mode (`-p`/`--print`, its
   non-interactive mode); plain `claude` starts an interactive session.

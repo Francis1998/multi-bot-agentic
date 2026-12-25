@@ -9,6 +9,7 @@
   files with `read_skill_file`; nothing is executed and `allowed-tools` grants nothing. `skill_load` events hold the exact
   text with its SHA-256, and `resume` and `fork` reuse it. `skills list` and `skills validate` check folders (exit 1 when
   a skill is invalid). Example: `examples/skills/release-notes`.
+- Security Scan workflow: `pip-audit` and `bandit -r src -ll` on every pull request to `main`, on `main`, and every Monday.
 - Gemini Helium (`gemini-helium`, released 2026-12-18, successor of `gemini-4-hydrogen`) has a built-in price: $1.50
   input / $0.075 cached / $7.50 output per 1M tokens, thinking tokens included in the output. Before, a run with
   `--max-cost-usd` on Helium stopped after its first billed call because the call had no price. The docs recommend it
@@ -227,6 +228,13 @@
 
 ### Fixed
 
+- Provider calls refuse redirects and URLs that are not `http`/`https`. Before, an endpoint set with
+  `OPENAI_BASE_URL` or `KIMI_BASE_URL` that answered with a redirect could send the API key to another host, because
+  Python's `urlopen` repeats the `Authorization` header there; a `file://` URL was read as a model answer.
+- `xml_parse` refuses documents with NUL characters. The parser reads such text as UTF-16, so a `DOCTYPE` with entity
+  declarations written that way passed the check that refuses them, and its entities were expanded.
+- `xml_parse` no longer fails a run with `maximum recursion depth exceeded` on a document that nests about 1,000 levels
+  deep. It returns the depth-limited summary, as for other deep documents.
 - Usage limits stay in force through a correction round of a run with `--output-schema`. The checkpoint written after an
   invalid final answer left the limits out, so `fork --at-step` at that step, or `resume` after the process died while
   the model was correcting its answer, continued without `--max-cost-usd` and the other `--max-*` limits. Event logs

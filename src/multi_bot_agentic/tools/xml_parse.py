@@ -60,6 +60,15 @@ class XmlParseTool:
                 metadata={"chars": len(document)},
             )
 
+        if "\0" in document:
+            # Not legal in XML, and the parser takes it for UTF-16, which would hide a DOCTYPE from the checks below.
+            return ToolResult(
+                tool_name=self.name,
+                ok=False,
+                content="document contains a NUL character, which XML does not allow",
+                metadata={"chars": len(document)},
+            )
+
         for pattern in _DANGEROUS_MARKERS:
             if pattern.search(document):
                 return ToolResult(
@@ -70,7 +79,8 @@ class XmlParseTool:
                 )
 
         try:
-            root = ET.fromstring(document)
+            # Entity expansion needs a DTD, which is refused above; size is capped.
+            root = ET.fromstring(document)  # nosec B314
         except ET.ParseError as error:
             return ToolResult(
                 tool_name=self.name,
@@ -191,13 +201,12 @@ def _count_tag_paths(root: ET.Element) -> dict[str, int]:
     """
 
     counts: Counter[str] = Counter()
-
-    def walk(element: ET.Element, prefix: str) -> None:
+    # Not recursive: a small document can nest deeper than Python's recursion limit.
+    pending = [(root, "")]
+    while pending:
+        element, prefix = pending.pop()
         name = _local_name(element.tag)
         path = f"{prefix}/{name}" if prefix else name
         counts[path] += 1
-        for child in element:
-            walk(child, path)
-
-    walk(root, "")
+        pending.extend((child, path) for child in element)
     return dict(sorted(counts.items()))

@@ -67,4 +67,5 @@ return `ok=False` structured failures instead of being evaluated.
 
 Listed in `SafetyPolicy.allowed_tools` as `xml_parse`. No network, no code
 execution, and no constructor hooks. DOCTYPE/ENTITY declarations are rejected
-before parse. See `docs/SAFETY.md`.
+before parse, and so is any NUL character: the parser would read such text as
+UTF-16, which could hide a declaration from that check. See `docs/SAFETY.md`.
