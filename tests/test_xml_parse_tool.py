@@ -97,6 +97,18 @@ def test_xml_parse_truncates_deep_trees() -> None:
     assert result.metadata["truncated_depth"] is True
 
 
+def test_xml_parse_survives_nesting_beyond_the_recursion_limit() -> None:
+    """A document within the size cap can nest deeper than Python recurses; it is truncated, not a crash."""
+
+    result = XmlParseTool().execute(
+        ToolInvocation(tool_name="xml_parse", arguments={"text": "<a>" * 2_800 + "</a>" * 2_800})
+    )
+
+    assert result.ok is True
+    assert "[depth limit]" in result.content
+    assert result.metadata["path_count"] == 2_800
+
+
 def test_xml_parse_truncates_large_element_counts() -> None:
     """Trees with more than the element cap include an element-limit marker."""
 
