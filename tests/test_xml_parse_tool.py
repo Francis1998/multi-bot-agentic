@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from multi_bot_agentic.models import ToolInvocation
 from multi_bot_agentic.runner import build_default_tools
 from multi_bot_agentic.safety import SafetyPolicy
@@ -57,6 +59,18 @@ def test_xml_parse_rejects_entity() -> None:
 
     assert ok is False
     assert "ENTITY" in content or "disallowed" in content
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_xml_parse_rejects_declarations_hidden_as_utf_16(encoding: str) -> None:
+    """The parser detects UTF-16 by its NUL characters, so ``<!DOCTYPE`` spelled that way must not get through."""
+
+    document = '<!DOCTYPE a [<!ENTITY x "expanded"><!ENTITY y "&x;&x;">]><a>&y;</a>'
+
+    ok, content = _run(document.encode(encoding).decode("latin-1"))
+
+    assert ok is False, content
+    assert "NUL" in content
 
 
 def test_xml_parse_rejects_empty_document() -> None:

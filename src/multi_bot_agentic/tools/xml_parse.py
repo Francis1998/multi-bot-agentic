@@ -60,6 +60,15 @@ class XmlParseTool:
                 metadata={"chars": len(document)},
             )
 
+        if "\0" in document:
+            # Not legal in XML, and the parser takes it for UTF-16, which would hide a DOCTYPE from the checks below.
+            return ToolResult(
+                tool_name=self.name,
+                ok=False,
+                content="document contains a NUL character, which XML does not allow",
+                metadata={"chars": len(document)},
+            )
+
         for pattern in _DANGEROUS_MARKERS:
             if pattern.search(document):
                 return ToolResult(
