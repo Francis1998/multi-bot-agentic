@@ -20,8 +20,9 @@ from typing import Any, Final
 from multi_bot_agentic.skills.format import SkillDocument, SkillFormatError, has_control_characters, parse_skill_md
 
 SKILL_FILE: Final[str] = "SKILL.md"
-MAX_FILE_BYTES: Final[int] = 64 * 1024
-MAX_FILES_PER_SKILL: Final[int] = 200
+# Published skills reach 115 KB in SKILL.md and 312 files (anthropics/skills and openai/skills, 2026-12-24).
+MAX_FILE_BYTES: Final[int] = 128 * 1024
+MAX_FILES_PER_SKILL: Final[int] = 500
 MAX_SKILLS: Final[int] = 100
 
 TEXT: Final[str] = "text"

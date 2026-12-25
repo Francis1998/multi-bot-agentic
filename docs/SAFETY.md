@@ -260,7 +260,7 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
   description before the run starts.
 - **No execution, no new permissions.** Bundled scripts are never run, and `allowed-tools` is shown but grants nothing.
 - **Confined reads.** Absolute paths, `..`, symlinks that leave the skill's folder, hidden files, binary files, and files
-  over 64 KiB are refused, and so is a file that changed after discovery.
+  over 128 KiB are refused, and so is a file that changed after discovery.
 - **Retention.** The event log keeps the loaded text. See the [Agent Skills Guide](guides/AGENT_SKILLS_GUIDE.md#permissions-and-safety).
 
 ## Long-Term Memory

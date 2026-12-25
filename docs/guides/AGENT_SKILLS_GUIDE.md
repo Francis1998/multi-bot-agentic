@@ -84,6 +84,10 @@ The lines between the two `---` are YAML front matter. These are the fields of t
 | `metadata` | no | One level of string values. `metadata.version` is shown and recorded as the skill's version |
 | `allowed-tools` | no | Tool names separated by spaces. Shown and recorded here, but it [grants nothing](#permissions-and-safety) |
 
+On 2026-12-24, `skills validate` accepted 18 of the 19 skills in
+[anthropics/skills](https://github.com/anthropics/skills) and all 44 in the curated and system folders of
+[openai/skills](https://github.com/openai/skills). The one refused, `claude-api`, has a description of 1,068 characters.
+
 This project has no YAML dependency, so it reads a small part of YAML and refuses the rest: plain, single-quoted, and
 double-quoted values, `|` and `>` blocks, comments, and one level under `metadata`. Lists, `{}` and `[]`, anchors,
 tags, duplicate keys, and unknown fields are errors that name the line or field. The most common one is an unquoted
@@ -161,7 +165,7 @@ context and can try to steer the model. These rules limit what that can do:
   front matter. A blocked text is withheld from the model and from the event log. The same guardrails check every
   description before the run starts, because the model sees descriptions without a tool call.
 - **Reads stay inside the skill's folder.** Absolute paths, `..`, backslashes, and symlinks that lead outside are refused.
-  So are files that are not in the list made at discovery, that changed since then, that are larger than 64 KiB, or that
+  So are files that are not in the list made at discovery, that changed since then, that are larger than 128 KiB, or that
   are not UTF-8 text. Hidden files such as `.env` are never listed.
 
 The event log keeps the loaded text. If a skill contains something private, so does the log.
@@ -249,7 +253,8 @@ is strict instead, because a run should not depend on a guess about a file.
 ## Limits
 
 - Names are ASCII only. The reference validator also accepts lowercase letters of other scripts.
-- `SKILL.md` and every file a bot reads: 64 KiB. Files per skill: 200. Skills per run: 100.
+- `SKILL.md` and every file a bot reads: 128 KiB. Files per skill: 500, of which `load_skill` names the first 100. Skills
+  per run: 100. A `max_chars` [guardrail](GUARDRAILS_GUIDE.md) sets a lower limit for the text a model may load.
 - Every description is part of every model call. A hundred long descriptions cost tokens each time.
 - A user cannot force a skill with a command such as `/release-notes`. Name the skill in the goal, and the model decides.
 - Skill text is not protected from anything that shortens the context later. The runner itself sends all observations.

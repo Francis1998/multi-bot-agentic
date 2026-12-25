@@ -46,6 +46,9 @@ SKILL_TOOL_NAMES: Final[tuple[str, ...]] = (LOAD_SKILL, READ_SKILL_FILE)
 # Key of the skill catalog in run_created and run_forked events.
 SKILLS_KEY: Final[str] = "skills"
 
+# Bundled files named in a load_skill result; the others can be read too.
+MAX_LISTED_FILES: Final[int] = 100
+
 FROM_DISK: Final[str] = "disk"
 FROM_RECORD: Final[str] = "recorded"
 
@@ -340,7 +343,9 @@ class SkillSession:
         if files:
             request = json.dumps({"skill": entry.name, "path": "<path>"})
             lines.append(f"Bundled files (read one with {READ_SKILL_FILE} {request}; nothing is executed):")
-            lines += [_file_line(item) for item in files]
+            lines += [_file_line(item) for item in files[:MAX_LISTED_FILES]]
+            if len(files) > MAX_LISTED_FILES:
+                lines.append(f"  - and {len(files) - MAX_LISTED_FILES} more, not listed here")
         content = "\n".join([*lines, "", document.body or "(this skill has no instructions)"])
         return _succeeded(LOAD_SKILL, event, content, guarded=f"{content}\n{document.front_matter}")
 

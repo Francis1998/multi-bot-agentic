@@ -9,6 +9,7 @@ import pytest
 
 from multi_bot_agentic.skills import (
     MAX_FILE_BYTES,
+    MAX_FILES_PER_SKILL,
     SkillError,
     SkillFormatError,
     SkillLibrary,
@@ -148,9 +149,15 @@ def test_limits_are_enforced(tmp_path: Path) -> None:
     (_skill(tmp_path / "binary") / "SKILL.md").write_bytes(b"---\nname: notes\x00")
     assert "not UTF-8 text" in _reason(tmp_path / "binary")
     many = _skill(tmp_path / "many")
-    for index in range(201):
+    for index in range(MAX_FILES_PER_SKILL + 1):
         (many / f"{index}.txt").touch()
-    assert "more than 200 files" in _reason(tmp_path / "many")
+    assert f"more than {MAX_FILES_PER_SKILL} files" in _reason(tmp_path / "many")
+
+    (many / "0.txt").unlink()
+    toolkit = SkillToolkit(SkillLibrary.discover([tmp_path / "many"]))
+    listing = toolkit.call("load_skill", {"name": "notes"}).content
+    assert (listing.count(".txt ("), "and 400 more" in listing) == (100, True)
+    assert toolkit.call("read_skill_file", {"skill": "notes", "path": "99.txt"}).ok
 
 
 def _toolkit(tmp_path: Path) -> tuple[SkillToolkit, Path]:
