@@ -47,6 +47,7 @@ class EventType(str, Enum):
     USAGE_LIMIT_EXCEEDED = "usage_limit_exceeded"
     MEMORY_READ = "memory_read"
     MEMORY_WRITE = "memory_write"
+    SKILL_LOAD = "skill_load"
     GUARDRAIL_RESULT = "guardrail_result"
     SUBAGENT_DELEGATED = "subagent_delegated"
     SUBAGENT_COMPLETED = "subagent_completed"

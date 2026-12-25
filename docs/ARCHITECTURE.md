@@ -55,7 +55,7 @@ fail, or cancel. A tool request may first pause for approval. The LLM never invo
 
 ## Durable Event Log
 
-The sqlite event log stores every lifecycle transition, observation, decision, action request, action result, model call's usage and cost (`llm_usage`), usage-limit stop, human-approval interrupt and decision, output-schema validation (`output_validation_failed`, `final_output`), long-term memory read and write (`memory_read`, `memory_write`), guardrail check (`guardrail_result`), and failure with a per-run sequence number. A run can be replayed without calling a provider. Its `run_leases` table holds the lease of the process currently continuing each run (see [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts)); it is operational state, not part of the replayed history.
+The sqlite event log stores every lifecycle transition, observation, decision, action request, action result, model call's usage and cost (`llm_usage`), usage-limit stop, human-approval interrupt and decision, output-schema validation (`output_validation_failed`, `final_output`), long-term memory read and write (`memory_read`, `memory_write`), skill load (`skill_load`), guardrail check (`guardrail_result`), and failure with a per-run sequence number. A run can be replayed without calling a provider. Its `run_leases` table holds the lease of the process currently continuing each run (see [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts)); it is operational state, not part of the replayed history.
 
 `run` creates the log file and its directory when they are missing. Commands that read a log (`replay`, `report`, `resume`, `history`, `trace`, and `fork`) never create one: a missing `--event-log` fails with `error: event log not found: <path>` and exit code 2, so a mistyped path is not mistaken for a run that recorded nothing.
 
@@ -287,6 +287,21 @@ TOOL:memory_*:<args> -> decision engine (allowlist) -> approval gate -> runner._
   spans and `ok (search: N hits, live|recorded)` to Mermaid replies.
 
 See `docs/guides/LONG_TERM_MEMORY_GUIDE.md`.
+
+## Agent Skills
+
+- `skills/format.py` parses `SKILL.md` (a strict subset of YAML front matter, then Markdown) and checks it against the
+  [specification](https://agentskills.io/specification).
+- `skills/library.py` finds skills in the directories it is given, hashes their files, and reads a file only inside its
+  skill's folder.
+- `skills/tools.py` (`SkillToolkit`, `SkillSession`) turns `load_skill` and `read_skill_file` calls into tool results and
+  `skill_load` events. The catalog is the description of the `load_skill` tool, so a bot scope without it hides the skills.
+- `skills/cli.py` adds `--skills` and the `skills` commands.
+- Determinism: a run records its catalog in `run_created` (a fork in `run_forked`), and `AgentRunner` rebuilds a
+  `SkillSession` from it on `resume` and `fork`. A call is answered from the `skill_load` events of the run and the runs
+  it was forked from, and only otherwise from disk, where the digests must match the catalog.
+
+See `docs/guides/AGENT_SKILLS_GUIDE.md`.
 
 ## Guardrails
 

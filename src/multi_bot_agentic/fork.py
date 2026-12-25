@@ -1022,7 +1022,16 @@ def _outcome(payload: Mapping[str, Any], used_names: Mapping[str, frozenset[str]
                 return f"{directive} {target}" if target in used_names.get(directive, frozenset()) else directive
         return "reply"
     if kind == "tool":
-        return f"{payload.get('tool')} {'ok' if payload.get('ok') else 'error'}"
+        result = f"{payload.get('tool')} {'ok' if payload.get('ok') else 'error'}"
+        metadata = payload.get("metadata")
+        skill = metadata.get("skill") if isinstance(metadata, dict) else None
+        if isinstance(skill, dict) and not payload.get("ok"):
+            result += f" ({skill.get('status')})"
+        elif isinstance(skill, dict):
+            # The digest makes two runs that loaded different versions of a skill compare as different.
+            path = f"/{skill['path']}" if skill.get("path") else ""
+            result += f" ({skill.get('skill')}{path} {str(skill.get('sha256'))[:12]})"
+        return result
     if kind == "handoff":
         return f"handoff to {payload.get('to_bot')}"
     return str(kind)

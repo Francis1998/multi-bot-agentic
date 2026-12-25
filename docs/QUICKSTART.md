@@ -157,6 +157,18 @@ multi-bot-agentic replay --event-log data/runs.sqlite --run-id mem-2 --event-typ
 
 See the [Long-Term Memory Guide](guides/LONG_TERM_MEMORY_GUIDE.md).
 
+## Load a Skill
+
+```bash
+# Check the example skill, then let the fake provider load it and read the file its instructions name
+multi-bot-agentic skills validate examples/skills
+MULTIBOT_FAKE_TOOL=load_skill multi-bot-agentic run --provider fake --event-log data/runs.sqlite \
+  --skills examples/skills --run-id skill-1 --goal "Write the release notes for 2.4"
+multi-bot-agentic replay --event-log data/runs.sqlite --run-id skill-1 --event-type skill_load --format text
+```
+
+See the [Agent Skills Guide](guides/AGENT_SKILLS_GUIDE.md).
+
 ## Add Guardrails
 
 ```bash

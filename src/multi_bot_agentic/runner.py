@@ -26,7 +26,7 @@ from multi_bot_agentic.bots import BotSpec
 from multi_bot_agentic.checkpoint import CheckpointSnapshot, load_latest_checkpoint, save_checkpoint
 from multi_bot_agentic.decision import DeterministicDecisionEngine
 from multi_bot_agentic.event_log import EventRecord, RunLease, SQLiteEventLog
-from multi_bot_agentic.fork import ForkPlan, parse_lineage, plan_fork
+from multi_bot_agentic.fork import ForkError, ForkPlan, parse_lineage, plan_fork
 from multi_bot_agentic.guardrails import (
     GUARDRAILS_KEY,
     INPUT,
@@ -63,6 +63,17 @@ from multi_bot_agentic.models import (
 )
 from multi_bot_agentic.pricing import PriceTable, price_call
 from multi_bot_agentic.safety import SafetyError, SafetyPolicy
+from multi_bot_agentic.skills.library import SkillError
+from multi_bot_agentic.skills.tools import (
+    LOAD_SKILL,
+    SKILL_TOOL_NAMES,
+    SKILLS_KEY,
+    SkillContinuationError,
+    SkillSession,
+    SkillTool,
+    SkillToolkit,
+    recorded_skills,
+)
 from multi_bot_agentic.structured_output import (
     CONTRACT_KEY,
     CORRECTION_SOURCE,
@@ -172,6 +183,24 @@ _TERMINAL_EVENT_STATES: dict[str, RunState] = {
 }
 
 
+def skill_history(event_log: SQLiteEventLog, run_id: str) -> list[EventRecord]:
+    """Return the ``skill_load`` events of a run, then those of the runs it was forked from (nearest first).
+
+    A fork can reuse a text its source loaded after the fork point, and so can a later resume of that fork.
+    """
+
+    history: list[EventRecord] = []
+    seen: set[str] = set()
+    current: str | None = run_id
+    while current is not None and current not in seen:
+        seen.add(current)
+        events = event_log.list_events(current)
+        history += (event for event in events if event.event_type == EventType.SKILL_LOAD.value)
+        lineage = parse_lineage(events[0]) if events else None
+        current = lineage.parent_run_id if lineage is not None else None
+    return history
+
+
 def recorded_outcome(event_log: SQLiteEventLog, run_id: str) -> RunResult | None:
     """Return the recorded outcome of a run that already reached a terminal state.
 
@@ -253,6 +282,7 @@ class AgentRunner:
         tool_specs: Sequence[ToolSpec] = (),
         price_table: PriceTable | None = None,
         memory: MemoryToolkit | None = None,
+        skills: SkillToolkit | None = None,
     ) -> None:
         """Initialize the runner.
 
@@ -271,6 +301,10 @@ class AgentRunner:
                 ``safety_policy``, for example with ``MemoryToolkit.allow``), and the run records its store
                 and namespace scope. Every memory tool call is recorded as a ``memory_read`` or
                 ``memory_write`` event next to its ``action_result``.
+            skills: Agent Skills: the ``load_skill`` and ``read_skill_file`` tools are registered and advertised
+                (allow them in ``safety_policy``, for example with ``SkillToolkit.allow``), and the run records
+                its skill catalog. Every call is recorded as a ``skill_load`` event with the text it returned.
+                Defaults to the toolkit of a skill tool in ``tools`` (a delegated specialist's).
         """
 
         self.provider = provider
@@ -291,6 +325,18 @@ class AgentRunner:
             self.tools = {**tools, **memory.adapters()}
             advertised = {spec.name for spec in self.tool_specs}
             self.tool_specs += tuple(spec for spec in memory.specs() if spec.name not in advertised)
+        if skills is None:
+            skills = next((tool.toolkit for tool in tools.values() if isinstance(tool, SkillTool)), None)
+        self.skills = skills
+        if skills is not None:
+            clashes = sorted(
+                name for name in skills.tool_names if name in tools and not isinstance(tools[name], SkillTool)
+            )
+            if clashes:
+                raise ValueError(f"skill tool names collide with registered tools: {', '.join(clashes)}")
+            self.tools = {**self.tools, **skills.adapters()}
+        # The current run's skills: its recorded catalog and the texts it loaded (set by run, resume, and fork).
+        self._skills: SkillSession | None = None
         # Reads a fork reuses from its source run instead of the live memory store (None: live).
         self._recorded_reads: RecordedReads | None = None
         # The allowlist before any bot scope; forks never run with tools outside it.
@@ -348,6 +394,7 @@ class AgentRunner:
 
         Raises:
             RunExistsError: If the event log already holds events for ``run_id``.
+            SkillError: If a tool-result guardrail blocks a skill's description; nothing was written.
             RunBusyError: If another live process holds ``run_id``'s lease; nothing was written.
         """
 
@@ -374,6 +421,10 @@ class AgentRunner:
             if self.memory is not None:
                 created["memory"] = self.memory.describe()
             self._guardrails = self._initial_guardrails
+            self._skills = self.skills.session() if self.skills is not None else None
+            if self._skills is not None:
+                self._check_catalog(selected_run_id, self._skills)
+                created[SKILLS_KEY] = self._skills.describe()
             if self._guardrails:
                 created[GUARDRAILS_KEY] = self._guardrails.to_record()
             self._usage = UsageTotals()
@@ -421,6 +472,10 @@ class AgentRunner:
         (built-in types only: custom checks are never imported from an event log). A run that tripped a
         guardrail is finished, so ``resume`` returns its recorded outcome.
 
+        The skill catalog the run recorded stays in force too. Skill texts the run loaded come from the event
+        log; one it did not load comes from this runner's ``skills`` directories, and only while its digest
+        still matches the recorded catalog (otherwise the call fails with a message that says what changed).
+
         Args:
             run_id: Existing run identifier.
             reset_usage_limits: Drop the recorded usage limits, so only this runner's apply.
@@ -436,8 +491,8 @@ class AgentRunner:
                 approved tool is not registered or allowed in this resume. Nothing was written.
             ResumeError: If an unfinished run has no usable checkpoint, the
                 checkpoint's active bot is not registered on this runner, the run's recorded
-                output contract is unusable, or this runner's guardrails differ from the recorded ones
-                (or the recorded ones cannot be rebuilt).
+                output contract is unusable, this runner's guardrails differ from the recorded ones
+                (or the recorded ones cannot be rebuilt), or only one of the run and this runner has skills.
         """
 
         recorded = recorded_outcome(self.event_log, run_id)
@@ -478,6 +533,15 @@ class AgentRunner:
             self._guardrails = continued_guardrails(events, self._initial_guardrails, run_id=run_id)
         except GuardrailConfigError as error:
             raise ResumeError(f"cannot resume run {run_id}: {error}") from error
+        try:
+            self._skills = self._continued_skills(run_id, events)
+        except SkillContinuationError as error:
+            raise ResumeError(f"cannot resume run {run_id}: {error}") from error
+        if self._skills is None and self.skills is not None:
+            raise ResumeError(
+                f"cannot resume run {run_id}: it started without skills, and a resume never adds any; "
+                "fork the run with skills to continue it with them"
+            )
         unchecked = self._unchecked_goal(events, snapshot)
         if unchecked is not None:
             # The run (a fork that died before its starting state was written) never checked its goal.
@@ -554,6 +618,8 @@ class AgentRunner:
         each replaced by a limit this runner sets. The fork runs under this runner's guardrails, or,
         when it has none, under the source's recorded ones; either way they are recorded in the
         ``run_forked`` event, and the fork's goal is checked by its input guardrails before its first step.
+        A source's skill catalog stays in force the same way, and every skill text the source loaded, before or
+        after the fork point, is reused from the event log; only a source without skills gets this runner's.
 
         Every check in :func:`multi_bot_agentic.fork.plan_fork` runs under the destination lease
         before any events are written, so the new run id stays available until the fork starts.
@@ -594,6 +660,15 @@ class AgentRunner:
                 output_retries=output_retries,
                 guardrails=self._initial_guardrails,
             )
+            try:
+                self._skills = self._continued_skills(source_run_id, plan.point.prefix)
+                if self._skills is None and self.skills is not None:
+                    self._skills = self.skills.session()
+                self._guardrails = plan.guardrails
+                if self._skills is not None:
+                    self._check_catalog(new_run_id, self._skills)
+            except (SkillContinuationError, SkillError) as error:
+                raise ForkError(f"cannot fork run {source_run_id}: {error}") from error
             return self._start_fork(new_run_id, plan, reset_usage_limits=reset_usage_limits)
 
     def _start_fork(self, new_run_id: str, plan: ForkPlan, *, reset_usage_limits: bool) -> RunResult:
@@ -604,6 +679,11 @@ class AgentRunner:
             lineage["memory"] = self.memory.describe()
         # The fork reuses the memory reads its source recorded after the fork point (it sees what the source saw).
         source_events = self.event_log.list_events(plan.point.run_id)
+        if self._skills is not None:
+            lineage[SKILLS_KEY] = self._skills.describe()
+            if recorded_skills(source_events) is None:
+                added = {SKILLS_KEY: {"sha256": lineage[SKILLS_KEY]["sha256"]}}
+                lineage["overrides"] = {**lineage.get("overrides", {}), **added}
         self._recorded_reads = RecordedReads(
             plan.point.run_id, (event for event in source_events if event.seq > plan.point.event.seq)
         )
@@ -772,6 +852,41 @@ class AgentRunner:
 
         return self._fail(run_id, state_machine, self.safety_policy.max_steps, "step budget exhausted")
 
+    def _check_catalog(self, run_id: str, session: SkillSession) -> None:
+        """Refuse a skill whose name or description a tool-result guardrail blocks: the model sees both up front.
+
+        Raises:
+            SkillError: If one is blocked. It is raised before the catalog is written to the event log.
+        """
+
+        for entry in session.catalog.values():
+            text = f"{entry.name}: {entry.description}"
+            evaluation = self._evaluate(TOOL_RESULT, run_id, 0, text, tool=LOAD_SKILL, ok=True, metadata={})
+            trip = GuardrailTrip.from_evaluation(evaluation) if evaluation is not None else None
+            if trip is not None:
+                raise SkillError(f"guardrail {trip.guardrail} blocks the description of skill {entry.name}")
+
+    def _continued_skills(self, run_id: str, own_events: Sequence[EventRecord]) -> SkillSession | None:
+        """Return the skills ``run_id`` recorded, with the texts it and the runs it was forked from loaded.
+
+        Args:
+            run_id: Run to continue (resume) or to branch from (fork).
+            own_events: Events the continuation starts from; the skills loaded there count as loaded.
+
+        Raises:
+            SkillContinuationError: If the run recorded skills and this runner has none, or the record is damaged.
+        """
+
+        events = self.event_log.list_events(run_id)
+        record = recorded_skills(events)
+        if record is None:
+            return None
+        if self.skills is None:
+            raise SkillContinuationError(
+                "it recorded skills and this runner has none; pass skills=SkillToolkit.from_events(events)"
+            )
+        return self.skills.continued(record, skill_history(self.event_log, run_id), own_events)
+
     @contextmanager
     def _sole_owner(self, run_id: str) -> Iterator[None]:
         """Hold ``run_id``'s lease while continuing it, so no other process continues it at the same time.
@@ -937,6 +1052,11 @@ class AgentRunner:
                 f"cannot run approved interrupt {record.interrupt_id}: {error}; "
                 "resume with the same tools as the run (for example the same --mcp-config)"
             ) from error
+        if self._skills is not None and decision.target in SKILL_TOOL_NAMES:
+            blocked = self._skills.blocked(decision.target, decision.payload)
+            if blocked is not None:
+                # Refused before the approval is used up, so the call can still run once the skill is back.
+                raise ApprovalError(f"cannot run approved interrupt {record.interrupt_id}: {blocked}")
         checks: list[tuple[RunState, EventType, dict[str, Any]]] = []
         if record.decision.args_edited:
             # The approver's arguments were never checked: the tool-call guardrails see them before they run.
@@ -1384,6 +1504,8 @@ class AgentRunner:
                 event_seq=requested_seq,
             )
             return self._record_memory_call(run_id, state, tool, decision, context, step, interrupt_id)
+        if isinstance(tool, SkillTool) and self._skills is not None:
+            return self._record_skill_call(run_id, state, tool, self._skills, decision, step, interrupt_id)
         result = tool.execute(ToolInvocation(tool_name=str(decision.target), arguments=decision.payload))
         payload: dict[str, Any] = {
             "kind": "tool",
@@ -1484,6 +1606,62 @@ class AgentRunner:
         self.event_log.append_guarded(run_id, entries)
         return result.to_observation()
 
+    def _record_skill_call(
+        self,
+        run_id: str,
+        state: RunState,
+        tool: SkillTool,
+        session: SkillSession,
+        decision: Decision,
+        step: int,
+        interrupt_id: str | None,
+    ) -> Observation:
+        """Run a skill tool call and record its ``skill_load`` event with its result, in one transaction.
+
+        The event holds the exact text the call returned, so a resume or fork never reads it from disk again.
+        """
+
+        outcome = session.call(tool.name, decision.payload, bot=self.active_bot_id, step=step + 1)
+        result = outcome.result
+        payload: dict[str, Any] = {
+            "kind": "tool",
+            "tool": result.tool_name,
+            "ok": result.ok,
+            "content": result.content,
+            "metadata": result.metadata,
+        }
+        if interrupt_id is not None:
+            payload["interrupt_id"] = interrupt_id
+        # The guardrails check everything the skill event persists, the front matter included.
+        evaluation = self._evaluate(
+            TOOL_RESULT,
+            run_id,
+            step + 1,
+            outcome.guarded,
+            tool=tool.name,
+            ok=result.ok,
+            metadata=result.metadata,
+        )
+        skill_event = outcome.event
+        trip = GuardrailTrip.from_evaluation(evaluation) if evaluation is not None else None
+        if trip is not None:
+            payload["content"] = withheld_content(trip)
+            payload["metadata"] = {}
+            payload["withheld"] = {
+                "guardrail": trip.guardrail,
+                "content_sha256": content_digest(result.content),
+                "content_chars": len(result.content),
+            }
+            skill_event = {name: value for name, value in skill_event.items() if name not in {"content", "error"}}
+            skill_event["withheld"] = dict(payload["withheld"])
+        entries = [(state, EventType.SKILL_LOAD, skill_event), (state, EventType.ACTION_RESULT, payload)]
+        if evaluation is not None:
+            entries.append((state, EventType.GUARDRAIL_RESULT, evaluation.to_payload()))
+        if trip is not None and evaluation is not None:
+            raise _TripwireError(evaluation, entries)
+        session.note(self.event_log.append_guarded(run_id, entries)[0])
+        return result.to_observation()
+
     def _visible_tool_specs(self) -> tuple[ToolSpec, ...]:
         """Return advertised tool specs that are registered and currently allowed.
 
@@ -1492,7 +1670,8 @@ class AgentRunner:
         """
 
         allowed = self.safety_policy.allowed_tools
-        return tuple(spec for spec in self.tool_specs if spec.name in allowed and spec.name in self.tools)
+        specs = self.tool_specs if self._skills is None else (*self.tool_specs, *self._skills.specs())
+        return tuple(spec for spec in specs if spec.name in allowed and spec.name in self.tools)
 
     def _transition(
         self,

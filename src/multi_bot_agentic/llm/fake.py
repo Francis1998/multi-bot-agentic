@@ -6,6 +6,14 @@ import json
 
 from multi_bot_agentic.memory.tools import MEMORY_TOOL_NAMES, READ_TOOLS, hit_texts
 from multi_bot_agentic.models import ModelOutput, ModelRequest, Observation
+from multi_bot_agentic.skills.tools import (
+    LOAD_SKILL,
+    READ_SKILL_FILE,
+    SKILL_TOOL_NAMES,
+    best_skill,
+    first_file,
+    first_step,
+)
 from multi_bot_agentic.structured_output import CORRECTION_SOURCE, OutputSchema, example_instance
 from multi_bot_agentic.usage import estimate_usage
 
@@ -47,7 +55,9 @@ class FakeLLMAdapter:
             ignores the format), so every fake run shows one correction round: after the validation
             errors it answers with a JSON document built from the schema, the goal, and the latest
             tool result. After a long-term memory tool it answers from that result: what it recalled
-            (``memory_search``/``memory_get``) or what it stored or deleted.
+            (``memory_search``/``memory_get``) or what it stored or deleted. With ``tool_name="load_skill"``
+            it loads the skill whose description shares the most words with the goal, reads the first
+            bundled file those instructions name, and answers with the skill, its digest, and its first step.
         """
 
         latest = request.observations[-1] if request.observations else None
@@ -72,10 +82,12 @@ class FakeLLMAdapter:
             text = f"DONE: re-planned without {tool} after guardrail {guardrail} rejected the call"
             mode = "deterministic-replan-after-guardrail"
         elif not [observation for observation in request.observations if observation.source.startswith("tool:")]:
-            text = f"TOOL:{self.tool_name}:{request.goal[:120]}"
+            text = f"TOOL:{self.tool_name}:{self._first_argument(request)}"
             mode = "deterministic-checklist-request" if self.tool_name == "checklist" else "deterministic-tool-request"
         elif latest is not None and latest.source.removeprefix("tool:") in MEMORY_TOOL_NAMES:
             text, mode = f"DONE: {_memory_answer(latest)}", "deterministic-memory-answer"
+        elif latest is not None and latest.source.removeprefix("tool:") in SKILL_TOOL_NAMES:
+            text, mode = _skill_turn(request.observations), "deterministic-skill-answer"
         else:
             text = f"DONE: synthesized plan from {len(request.observations)} observations"
             mode = "deterministic-final"
@@ -86,6 +98,36 @@ class FakeLLMAdapter:
             usage=estimate_usage(request, text),
             model=self.model,
         )
+
+    def _first_argument(self, request: ModelRequest) -> str:
+        """Return the first tool call's argument: the goal, or the skill that fits it best."""
+
+        catalog = next((spec for spec in request.tools if spec.name == LOAD_SKILL), None)
+        if self.tool_name == LOAD_SKILL and catalog is not None:
+            return best_skill(catalog, request.goal) or request.goal[:120]
+        return request.goal[:120]
+
+
+def _skill_turn(observations: tuple[Observation, ...]) -> str:
+    """Follow the latest skill result: read the first file its instructions name, or finish with what was used."""
+
+    latest = observations[-1]
+    skill = latest.metadata.get("skill")
+    if not isinstance(skill, dict) or skill.get("status") != "ok":
+        return f"DONE: {latest.content.splitlines()[0][:300]}"
+    instructions = latest.content
+    if latest.source == f"tool:{READ_SKILL_FILE}":
+        loads = [item for item in observations if item.source == f"tool:{LOAD_SKILL}" and "skill" in item.metadata]
+        instructions = loads[-1].content if loads else ""
+        used = f" and {skill.get('path')}"
+    else:
+        used = ""
+        path = first_file(instructions)
+        if path is not None:
+            return f"TOOL:{READ_SKILL_FILE}:{json.dumps({'skill': skill.get('skill'), 'path': path})}"
+    step = first_step(instructions)
+    answer = f"DONE: followed skill {skill.get('skill')}{used}"
+    return f"{answer}; first step: {step}" if step else answer
 
 
 def _memory_answer(observation: Observation) -> str:

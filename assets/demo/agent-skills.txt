@@ -1,0 +1,27 @@
+$ multi-bot-agentic skills validate skills
+ok      release-notes: 1 bundled file
+1 valid, 0 invalid
+$ multi-bot-agentic run --provider fake --skills skills --run-id notes --event-log runs.sqlite --goal "Write the release notes for 2.4" | jq -r .answer
+followed skill release-notes and references/style.md; first step: Group the changes under Added, Changed, Fixed, and Security, and leave out empty groups.
+$ multi-bot-agentic replay --event-log runs.sqlite --run-id notes --event-type skill_load --format text
+018 acting     skill_load op=load skill=release-notes status=ok source=disk bytes=568 sha256=75d931dff891
+041 acting     skill_load op=read_file skill=release-notes path="references/style.md" status=ok source=disk bytes=280 sha256=2ddc54e62180
+$ echo "5. Thank the contributors." >> skills/release-notes/SKILL.md
+$ multi-bot-agentic fork --provider fake --run-id notes --at-step 0 --new-run-id again --event-log runs.sqlite | jq -r .answer
+note: forked run notes after step 0 into again (1 event inherited)
+followed skill release-notes and references/style.md; first step: Group the changes under Added, Changed, Fixed, and Security, and leave out empty groups.
+$ multi-bot-agentic replay --event-log runs.sqlite --run-id again --event-type skill_load --format text
+020 acting     skill_load op=load skill=release-notes status=ok source=recorded from=notes#18 bytes=568 sha256=75d931dff891
+043 acting     skill_load op=read_file skill=release-notes path="references/style.md" status=ok source=recorded from=notes#41 bytes=280 sha256=2ddc54e62180
+$ multi-bot-agentic run --provider fake --skills skills --run-id edited --event-log runs.sqlite --goal "Write the release notes for 2.4" | jq -r .state
+succeeded
+$ multi-bot-agentic compare --event-log runs.sqlite --left notes --right again
+left: notes (succeeded)
+right: again (succeeded) from notes after step 0
+No differences
+$ multi-bot-agentic compare --event-log runs.sqlite --left notes --right edited
+left: notes (succeeded)
+right: edited (succeeded)
+First divergence: step 2
+step  field    left                                        right
+2     outcome  load_skill ok (release-notes 75d931dff891)  load_skill ok (release-notes 3ef4d3a1557a)
