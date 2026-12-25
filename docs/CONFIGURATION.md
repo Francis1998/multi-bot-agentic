@@ -332,6 +332,13 @@ records the store and effective scope in `run_created` (a fork in `run_forked`).
 2,048 bytes of metadata, 1,000 live items per namespace, 20 search results. Without FTS5 in the Python's SQLite build,
 search falls back to `LIKE` matching. See the [Long-Term Memory Guide](guides/LONG_TERM_MEMORY_GUIDE.md).
 
+## Agent Skills
+
+`run --skills DIR` (repeatable) offers the skills in `DIR` to the model and allows the `load_skill` and
+`read_skill_file` tools. There is no environment variable and no default directory. `resume` and `fork` keep the skills a
+run recorded and need `--skills DIR` only for text it has not loaded yet. See the
+[Agent Skills Guide](guides/AGENT_SKILLS_GUIDE.md).
+
 ## Guardrails
 
 Did a tool disappear after a bot switch? [Run the offline handoff drill](guides/BOT_HANDOFF_GUIDE.md#diagnose-a-skipped-tool-after-handoff)

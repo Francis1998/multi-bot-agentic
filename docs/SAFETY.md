@@ -251,6 +251,18 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
 - `llm_usage` events hold token counts, model ids, and prices only: no prompts, outputs, or credentials. See the
   [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md#safety-and-limitations).
 
+## Agent Skills
+
+- **Off by default.** Skills are read only from directories given with `--skills`, never from the working, parent, or home
+  directory. An invalid skill stops the run before it starts.
+- **Untrusted text.** `load_skill` and `read_skill_file` obey the allowlist, bot scopes, `--require-approval`, and
+  `tool_result` guardrails, which see everything a `skill_load` event would store. The guardrails also check each
+  description before the run starts.
+- **No execution, no new permissions.** Bundled scripts are never run, and `allowed-tools` is shown but grants nothing.
+- **Confined reads.** Absolute paths, `..`, symlinks that leave the skill's folder, hidden files, binary files, and files
+  over 64 KiB are refused, and so is a file that changed after discovery.
+- **Retention.** The event log keeps the loaded text. See the [Agent Skills Guide](guides/AGENT_SKILLS_GUIDE.md#permissions-and-safety).
+
 ## Long-Term Memory
 
 - **Off by default.** Without `--memory-db` (or `MULTIBOT_MEMORY_DB`) no memory tools exist and nothing is stored.
