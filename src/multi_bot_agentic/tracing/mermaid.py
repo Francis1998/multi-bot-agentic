@@ -28,6 +28,8 @@ from multi_bot_agentic.tracing.spans import (
     memory_operation,
     model_directive,
     run_error_type,
+    skill_label,
+    skill_operation,
     tool_arguments,
     tool_error_type,
 )
@@ -256,11 +258,13 @@ class _MermaidRenderer:
             request += f": {self._snippet(_compact(tool_arguments(call)))}"
         lines = [self._arrow("O", "->>", participant, request)]
         error_type = tool_error_type(call)
-        memory = memory_operation(call)
+        memory, skill = memory_operation(call), skill_operation(call)
         if call.ok and call.withheld:
             lines.append(self._arrow(participant, "-->>", "O", "ok (withheld by a guardrail)"))
         elif call.ok:
             reply = "ok" if memory is None else f"ok ({memory_label(memory)})"
+            if skill is not None:
+                reply = f"ok ({skill_label(skill)})"
             if self.include_content and call.content is not None:
                 reply += f": {self._snippet(call.content)}"
             lines.append(self._arrow(participant, "-->>", "O", reply))

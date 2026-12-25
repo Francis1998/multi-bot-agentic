@@ -304,6 +304,9 @@ def tool_error_type(call: ToolCall) -> str | None:
     memory = memory_operation(call)
     if memory is not None and isinstance(memory.get("status"), str):
         return f"memory_{memory['status']}"
+    skill = skill_operation(call)
+    if skill is not None and isinstance(skill.get("status"), str):
+        return f"skill_{skill['status']}"
     error_kind = call.metadata.get("error_kind")
     return error_kind if isinstance(error_kind, str) and error_kind else "tool_error"
 
@@ -337,6 +340,20 @@ def memory_label(memory: Mapping[str, Any]) -> str:
     label = f"{memory.get('op')}: {memory.get('status')}"
     version = memory.get("version")
     return label + (f" v{version}" if isinstance(version, int) and not isinstance(version, bool) else "")
+
+
+def skill_operation(call: ToolCall) -> Mapping[str, Any] | None:
+    """Return the summary a skill tool call recorded (``op``, ``skill``, ``sha256``, ...), or ``None``."""
+
+    skill = call.metadata.get("skill")
+    return skill if isinstance(skill, dict) and isinstance(skill.get("op"), str) else None
+
+
+def skill_label(skill: Mapping[str, Any]) -> str:
+    """Describe a skill load without its content: ``release-notes 1a2b3c4d5e6f, disk``."""
+
+    path = f"/{skill['path']}" if skill.get("path") else ""
+    return f"{skill.get('skill')}{path} {str(skill.get('sha256'))[:12]}, {skill.get('source')}"
 
 
 def run_error_type(timeline: RunTimeline) -> str | None:
@@ -644,6 +661,19 @@ class _TraceBuilder:
                     attributes[f"{NAMESPACE}.memory.{name}"] = redact_text(value)
                 elif isinstance(value, (str, int)) and not isinstance(value, bool):
                     attributes[f"{NAMESPACE}.memory.{name}"] = value
+        skill = skill_operation(call)
+        if skill is not None:
+            attributes[f"{NAMESPACE}.skill.operation"] = skill["op"]
+            for name, key in (
+                ("name", "skill"),
+                ("version", "version"),
+                ("path", "path"),
+                ("status", "status"),
+                ("source", "source"),
+                ("sha256", "sha256"),
+            ):
+                if isinstance(skill.get(key), str):
+                    attributes[f"{NAMESPACE}.skill.{name}"] = skill[key]
         if call.ok is not None:
             attributes[f"{NAMESPACE}.tool.ok"] = call.ok
             if call.withheld:

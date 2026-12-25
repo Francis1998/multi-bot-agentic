@@ -75,6 +75,21 @@ from multi_bot_agentic.runner import (
     recorded_outcome,
 )
 from multi_bot_agentic.safety import SafetyPolicy, parse_approval_patterns
+from multi_bot_agentic.skills.cli import (
+    CONTINUED_SKILLS_HELP,
+    add_skills_flag,
+    add_skills_parser,
+    continue_skills,
+    open_skills,
+    skills_command,
+)
+from multi_bot_agentic.skills.library import SkillError
+from multi_bot_agentic.skills.tools import (
+    SkillContinuationError,
+    SkillToolkit,
+    skill_event_detail,
+    skill_summary,
+)
 from multi_bot_agentic.structured_output import (
     DEFAULT_OUTPUT_RETRIES,
     MAX_OUTPUT_RETRIES,
@@ -178,6 +193,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return decide_command(args, ApprovalDecision.REJECTED)
     if args.command == "memory":
         return memory_command(args)
+    if args.command == "skills":
+        return skills_command(args)
     parser.print_help()
     return 1
 
@@ -206,6 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--guardrails", type=Path, default=None, metavar="FILE", help=GUARDRAILS_HELP)
     add_usage_limit_flags(run_parser)
     add_memory_flags(run_parser)
+    add_skills_flag(run_parser)
 
     replay_parser = subparsers.add_parser("replay", help="print durable event log")
     replay_parser.add_argument("--event-log", type=Path, required=True, help="sqlite event log path")
@@ -249,6 +267,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--reset-usage-limits", action="store_true", help=RESET_LIMITS_HELP.format(where="in the run")
     )
     add_memory_flags(resume_parser)
+    add_skills_flag(resume_parser, CONTINUED_SKILLS_HELP)
     eval_parser = subparsers.add_parser("eval", help="run offline golden-path evaluation fixtures")
     eval_parser.add_argument("--fixtures", type=Path, default=None, help="fixture directory")
     eval_parser.add_argument(
@@ -371,6 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--reset-usage-limits", action="store_true", help=RESET_LIMITS_HELP.format(where="at the fork point")
     )
     add_memory_flags(fork_parser)
+    add_skills_flag(fork_parser, CONTINUED_SKILLS_HELP + "; a source without skills gets these")
 
     approvals_parser = subparsers.add_parser("approvals", help="inspect human-approval interrupts and overdue waits")
     approvals_sub = approvals_parser.add_subparsers(dest="approvals_command", required=True)
@@ -420,6 +440,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "--reason", required=True, help="why; recorded and shown to the model so it can re-plan"
             )
     add_memory_parser(subparsers)
+    add_skills_parser(subparsers)
     return parser
 
 
@@ -563,6 +584,7 @@ def run_command(args: argparse.Namespace) -> int:
         approvals = approval_flag_values(args.require_approval)
         contract = output_contract_from_args(args)
         guardrails = load_guardrails_flag(args.guardrails)
+        skills = open_skills(args)
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -600,7 +622,7 @@ def run_command(args: argparse.Namespace) -> int:
             memory = open_memory(args, config.event_log)
             if memory is not None:
                 cleanup.callback(memory.store.close)
-            tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory)
+            tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory, skills)
             check_approval_policy(safety_policy, tools)
             check_guardrail_tools(safety_policy.guardrails, tools)
         except ValueError as error:
@@ -616,12 +638,16 @@ def run_command(args: argparse.Namespace) -> int:
             tool_specs=tool_specs,
             price_table=prices,
             memory=memory,
+            skills=skills,
         )
         try:
             result = runner.run(goal=args.goal, run_id=args.run_id, output_contract=contract)
         except RunExistsError:
             diagnostics.truncate(0)
             return _report_existing_run(config.event_log, args.run_id)
+        except SkillError as error:
+            print(f"error: {error}", file=diagnostics)
+            return 2
         except RunBusyError as error:
             print(f"error: {error}", file=diagnostics)
             return EXIT_RUN_BUSY
@@ -974,9 +1000,10 @@ def resume_command(args: argparse.Namespace) -> int:
     if prices is None:
         return 2
     try:
+        skills = continue_skills(args, config.event_log, args.run_id)
         bots = load_bot_registry(args.bots) if args.bots is not None else {}
         toolset = start_mcp_toolset(args.mcp_config)
-    except (BotRegistryError, McpConfigError, McpStartupError) as error:
+    except (BotRegistryError, McpConfigError, McpStartupError, SkillError, SkillContinuationError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     with ExitStack() as cleanup:
@@ -986,7 +1013,7 @@ def resume_command(args: argparse.Namespace) -> int:
             memory = open_memory(args, config.event_log)
             if memory is not None:
                 cleanup.callback(memory.store.close)
-            tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory)
+            tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory, skills)
             check_approval_policy(safety_policy, tools)
             for bot in bots.values():
                 outside = sorted(bot.allowed_tools - safety_policy.allowed_tools)
@@ -1009,6 +1036,7 @@ def resume_command(args: argparse.Namespace) -> int:
             tool_specs=tool_specs,
             price_table=prices,
             memory=memory,
+            skills=skills,
         )
         try:
             result = runner.resume(run_id=args.run_id, reset_usage_limits=args.reset_usage_limits)
@@ -1267,6 +1295,8 @@ def format_event_text(event: EventRecord) -> str:
         detail = _usage_detail(event.payload)
     elif event.event_type in {"memory_read", "memory_write"}:
         detail = memory_event_detail(event.payload, event.event_type)
+    elif event.event_type == "skill_load":
+        detail = skill_event_detail(event.payload)
     elif event.event_type == "usage_limit_exceeded":
         payload = event.payload
         detail = (
@@ -1324,7 +1354,8 @@ def build_run_report(events: list[EventRecord], forks: Iterable[EventRecord] = (
     Every run gets a ``usage`` entry (its own model calls' tokens and cost, per bot and per model;
     a fork's inherited calls are listed separately), and ``usage_totals`` sums the runs' own calls,
     so a call a fork inherited is counted once. A run with guardrails gets a ``guardrails`` entry
-    (see :func:`guardrail_report`).
+    (see :func:`guardrail_report`), and a run with skills a ``skills`` entry: the skills it was offered and
+    every text it loaded, with digests.
 
     Args:
         events: Event records.
@@ -1390,6 +1421,9 @@ def build_run_report(events: list[EventRecord], forks: Iterable[EventRecord] = (
         memory = memory_summary(run_events, inherited_through_seq=inherited_through)
         if memory is not None:
             report["memory"] = memory
+        skills = skill_summary(run_events, inherited_through_seq=inherited_through)
+        if skills is not None:
+            report["skills"] = skills
         own_usage = own_usage.merge(
             UsageTotals.from_events(event for event in run_events if event.seq > inherited_through)
         )
@@ -1653,6 +1687,7 @@ def fork_command(args: argparse.Namespace) -> int:
         check_output_not_memory(args.output_file, args)
         output_schema = OutputSchema.load(args.output_schema) if args.output_schema is not None else None
         prices = config.price_table()
+        skills = continue_skills(args, path, args.run_id)
     except (BotRegistryError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -1670,7 +1705,7 @@ def fork_command(args: argparse.Namespace) -> int:
             memory = open_memory(args, path, dry_run=args.dry_run)
             if memory is not None:
                 cleanup.callback(memory.store.close)
-            tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory)
+            tools, safety_policy, tool_specs = build_runtime_tools(config.safety, toolset, memory, skills)
             check_approval_policy(safety_policy, tools)
             check_guardrail_tools(safety_policy.guardrails, tools)
             plan = plan_fork(
@@ -1697,6 +1732,8 @@ def fork_command(args: argparse.Namespace) -> int:
             inherited, limits = fork_usage(plan, safety_policy.usage_limits, reset=args.reset_usage_limits)
             if inherited.requests or limits.active:
                 dry_run["usage"] = {"inherited": inherited.to_dict(), "limits": limits.to_dict()}
+            if skills is not None:
+                dry_run["skills"] = list(skills.session().catalog)
             print(json.dumps(dry_run, indent=2))
             return 0
         runner = AgentRunner(
@@ -1708,6 +1745,7 @@ def fork_command(args: argparse.Namespace) -> int:
             tool_specs=tool_specs,
             price_table=prices,
             memory=memory,
+            skills=skills,
         )
         try:
             result = runner.fork(
@@ -2156,6 +2194,7 @@ def build_runtime_tools(
     policy: SafetyPolicy,
     toolset: McpToolset | None,
     memory: MemoryToolkit | None = None,
+    skills: SkillToolkit | None = None,
 ) -> tuple[dict[str, ToolAdapter], SafetyPolicy, tuple[ToolSpec, ...]]:
     """Merge built-in tools with MCP and memory tools and allowlist those for the run.
 
@@ -2163,10 +2202,11 @@ def build_runtime_tools(
         policy: Safety policy from configuration.
         toolset: Started MCP toolset, if any.
         memory: Long-term memory (``--memory-db``), if any: its ``memory_*`` tools are registered and allowed.
+        skills: Agent Skills (``--skills``), if any: ``load_skill`` and ``read_skill_file`` are registered and allowed.
 
     Returns:
         Tool registry, safety policy, and the MCP tool catalog advertised to the model (the runner adds the
-        memory tools' catalog).
+        memory and skill tools' catalogs).
 
     Raises:
         ValueError: If an MCP tool name collides with a registered tool.
@@ -2176,6 +2216,9 @@ def build_runtime_tools(
     if memory is not None:
         tools.update(memory.adapters())
         policy = memory.allow(policy)
+    if skills is not None:
+        tools.update(skills.adapters())
+        policy = skills.allow(policy)
     if toolset is None:
         return tools, policy, ()
     mcp_tools = toolset.tools
