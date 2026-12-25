@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from multi_bot_agentic.models import ToolInvocation
 from multi_bot_agentic.runner import build_default_tools
 from multi_bot_agentic.safety import SafetyPolicy
@@ -59,6 +61,18 @@ def test_xml_parse_rejects_entity() -> None:
     assert "ENTITY" in content or "disallowed" in content
 
 
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_xml_parse_rejects_declarations_hidden_as_utf_16(encoding: str) -> None:
+    """The parser detects UTF-16 by its NUL characters, so ``<!DOCTYPE`` spelled that way must not get through."""
+
+    document = '<!DOCTYPE a [<!ENTITY x "expanded"><!ENTITY y "&x;&x;">]><a>&y;</a>'
+
+    ok, content = _run(document.encode(encoding).decode("latin-1"))
+
+    assert ok is False, content
+    assert "NUL" in content
+
+
 def test_xml_parse_rejects_empty_document() -> None:
     """An empty document is reported as a failure."""
 
@@ -95,6 +109,18 @@ def test_xml_parse_truncates_deep_trees() -> None:
     assert result.ok is True
     assert "[depth limit]" in result.content
     assert result.metadata["truncated_depth"] is True
+
+
+def test_xml_parse_survives_nesting_beyond_the_recursion_limit() -> None:
+    """A document within the size cap can nest deeper than Python recurses; it is truncated, not a crash."""
+
+    result = XmlParseTool().execute(
+        ToolInvocation(tool_name="xml_parse", arguments={"text": "<a>" * 2_800 + "</a>" * 2_800})
+    )
+
+    assert result.ok is True
+    assert "[depth limit]" in result.content
+    assert result.metadata["path_count"] == 2_800
 
 
 def test_xml_parse_truncates_large_element_counts() -> None:

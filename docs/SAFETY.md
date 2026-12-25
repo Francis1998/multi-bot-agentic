@@ -12,6 +12,8 @@
   (exit code 5); a limit the run cannot measure (no tokens reported, unpriced model) counts as breached. See
   [Usage Limits](#usage-limits).
 - **Timeouts**: each provider call has a timeout.
+- **Provider endpoints (fail closed)**: HTTP provider calls go only to `http://` or `https://` URLs and do not follow
+  redirects, so an API key is never sent to a host other than the configured one.
 - **Cancellation**: a cancellation file can stop a run before the next action.
 - **Tool allowlist**: tools must be registered and allowed by policy.
 - **Scoped, redacted long-term memory (opt-in)**: `--memory-db` adds memory tools that obey the allowlist, bot scopes,
@@ -176,7 +178,7 @@ Tools implement `ToolAdapter`. The default registry includes:
 - `uuid4`: generates random version-4 UUID identifier(s) (optional `count` 1..16, default 1); opaque ids only — not cryptographic secrets; never executes code or makes network requests.
 - `uuid5`: computes a deterministic version-5 UUID from a name and namespace (dns|url|oid|x500|custom UUID; default dns).
 - `xml_escape`: escapes or unescapes XML special characters via stdlib `xml.sax.saxutils` (`mode`: `escape` default or `unescape`; max 20_000 chars); rejects empty/oversized/unsupported-mode input; never executes code or makes network requests.
-- `xml_parse`: parses XML via stdlib `xml.etree.ElementTree` into a compact indented text tree (tags, `@attr=value`, text nodes); rejects empty/oversized input, DOCTYPE/ENTITY declarations (XXE hardening), and malformed XML; depth- and element-capped rendering; never executes code.
+- `xml_parse`: parses XML via stdlib `xml.etree.ElementTree` into a compact indented text tree (tags, `@attr=value`, text nodes); rejects empty/oversized input, DOCTYPE/ENTITY declarations (XXE hardening, also when hidden as UTF-16), and malformed XML; depth- and element-capped rendering that also holds for very deep nesting; never executes code.
 
 Unknown tools are rejected by `SafetyPolicy.validate_tool()`.
 
@@ -327,6 +329,13 @@ bots receive a replaced tool allowlist; tools outside that frozenset remain
 blocked. Unknown bot ids fail closed. A handoff lasts only for its own run:
 every `run()` starts with the runner's constructor bot and allowlist, so a
 reused runner never hands one run's bot scope to the next.
+
+## Automated Security Scan
+
+The [Security Scan workflow](../.github/workflows/security.yml) runs on every pull request to `main`, on every push to
+`main`, and every Monday: `pip-audit` checks the installed packages against published vulnerabilities, and
+`bandit -r src -ll` checks the source for insecure patterns of medium severity and higher. A finding fails the check.
+The few accepted false positives are marked in the code with `# nosec`, one rule id, and the reason.
 
 ## Known Limits
 

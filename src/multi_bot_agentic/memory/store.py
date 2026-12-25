@@ -651,7 +651,9 @@ class MemoryStore:
         validate_namespace(namespace)
         validate_key(key, check_sensitive=False)
         row = self._connection.execute(
-            f"SELECT {_ITEM_COLUMNS} FROM memory_items WHERE namespace = ? AND key = ?", (namespace, key)
+            f"SELECT {_ITEM_COLUMNS} FROM memory_items "  # nosec B608  # constant column list; values are bound
+            "WHERE namespace = ? AND key = ?",
+            (namespace, key),
         ).fetchone()
         if row is None:
             return None
@@ -706,7 +708,7 @@ class MemoryStore:
         """Return the items under ``namespace_prefix`` (``""``: all), ordered by namespace and key."""
 
         prefix = validate_prefix(namespace_prefix)
-        sql = f"SELECT {_ITEM_COLUMNS} FROM memory_items WHERE {_PREFIX_SQL}"
+        sql = f"SELECT {_ITEM_COLUMNS} FROM memory_items WHERE {_PREFIX_SQL}"  # nosec B608  # constants, bound values
         params: list[Any] = _prefix_params(prefix)
         if not include_expired:
             sql += " AND (expires_at IS NULL OR expires_at > ?)"
@@ -810,8 +812,8 @@ class MemoryStore:
         try:
             now = _iso(self.now())
             rows = self._connection.execute(
-                f"SELECT id, {_ITEM_COLUMNS} FROM memory_items WHERE expires_at IS NOT NULL AND expires_at <= ? "
-                "ORDER BY namespace, key",
+                f"SELECT id, {_ITEM_COLUMNS} FROM memory_items "  # nosec B608  # constant column list; values are bound
+                "WHERE expires_at IS NOT NULL AND expires_at <= ? ORDER BY namespace, key",
                 (now,),
             ).fetchall()
             items = [_item(row[1:]) for row in rows]
@@ -977,7 +979,8 @@ class MemoryStore:
         """
 
         row = self._connection.execute(
-            f"SELECT id, {_ITEM_COLUMNS} FROM memory_items WHERE namespace = ? AND key = ?",
+            f"SELECT id, {_ITEM_COLUMNS} FROM memory_items "  # nosec B608  # constant column list; values are bound
+            "WHERE namespace = ? AND key = ?",
             (entry.namespace, entry.key),
         ).fetchone()
         current = _item(row[1:]) if row is not None else None
@@ -1029,7 +1032,8 @@ class MemoryStore:
             created_at, status = stamp, "created"
             expires_at = _iso(expires) if expires is not None else None
             cursor = self._connection.execute(
-                f"INSERT INTO memory_items ({_ITEM_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT INTO memory_items ({_ITEM_COLUMNS}) "  # nosec B608  # constant column list; values are bound
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     entry.namespace,
                     entry.key,
@@ -1066,7 +1070,7 @@ class MemoryStore:
         match = " OR ".join('"' + word.replace('"', '""') + '"' for word in words)
         columns = ", ".join(f"i.{name.strip()}" for name in _ITEM_COLUMNS.split(","))
         sql = (
-            f"SELECT {columns}, bm25(memory_fts) AS relevance FROM memory_fts "
+            f"SELECT {columns}, bm25(memory_fts) AS relevance FROM memory_fts "  # nosec B608  # constants, bound values
             "JOIN memory_items AS i ON i.id = memory_fts.rowid "
             f"WHERE memory_fts MATCH ? AND {_PREFIX_SQL.replace('namespace', 'i.namespace')}"
         )
@@ -1088,7 +1092,8 @@ class MemoryStore:
 
         stems = list(dict.fromkeys(_light_stem(word) for word in words))
         matches = " OR ".join("(lower(key) || ' ' || lower(text)) LIKE ? ESCAPE '\\'" for _ in stems)
-        sql = f"SELECT {_ITEM_COLUMNS} FROM memory_items WHERE {_PREFIX_SQL} AND ({matches})"
+        # ``matches`` repeats one constant condition per word; the words themselves are bound.
+        sql = f"SELECT {_ITEM_COLUMNS} FROM memory_items WHERE {_PREFIX_SQL} AND ({matches})"  # nosec B608
         params: list[Any] = [*_prefix_params(prefix), *(_like_pattern(stem) for stem in stems)]
         if not include_expired:
             sql += " AND (expires_at IS NULL OR expires_at > ?)"
@@ -1310,7 +1315,8 @@ class MemoryStore:
             # FTS5 must still be able to open the table to drop it later: keep its text-free averages (id 1)
             # and structure (id 10) records, and erase the segments that hold the indexed words.
             where = " WHERE id NOT IN (1, 10)" if name == "memory_fts_data" else ""
-            self._connection.execute(f"DELETE FROM {name}{where}")
+            # ``name`` is one of _FTS_SHADOW_TABLES and ``where`` a literal; SQL cannot bind a table name.
+            self._connection.execute(f"DELETE FROM {name}{where}")  # nosec B608
         self._mark_index_stale()
 
 
