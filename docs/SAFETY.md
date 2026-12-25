@@ -178,7 +178,7 @@ Tools implement `ToolAdapter`. The default registry includes:
 - `uuid4`: generates random version-4 UUID identifier(s) (optional `count` 1..16, default 1); opaque ids only — not cryptographic secrets; never executes code or makes network requests.
 - `uuid5`: computes a deterministic version-5 UUID from a name and namespace (dns|url|oid|x500|custom UUID; default dns).
 - `xml_escape`: escapes or unescapes XML special characters via stdlib `xml.sax.saxutils` (`mode`: `escape` default or `unescape`; max 20_000 chars); rejects empty/oversized/unsupported-mode input; never executes code or makes network requests.
-- `xml_parse`: parses XML via stdlib `xml.etree.ElementTree` into a compact indented text tree (tags, `@attr=value`, text nodes); rejects empty/oversized input, DOCTYPE/ENTITY declarations (XXE hardening), and malformed XML; depth- and element-capped rendering that also holds for very deep nesting; never executes code.
+- `xml_parse`: parses XML via stdlib `xml.etree.ElementTree` into a compact indented text tree (tags, `@attr=value`, text nodes); rejects empty/oversized input, DOCTYPE/ENTITY declarations (XXE hardening, also when hidden as UTF-16), and malformed XML; depth- and element-capped rendering that also holds for very deep nesting; never executes code.
 
 Unknown tools are rejected by `SafetyPolicy.validate_tool()`.
 
@@ -332,10 +332,10 @@ reused runner never hands one run's bot scope to the next.
 
 ## Automated Security Scan
 
-The [Security Scan workflow](../.github/workflows/security.yml) runs on every pull request, on every push to `main`, and
-every Monday: `pip-audit` checks the installed packages against published vulnerabilities, and `bandit -r src -ll` checks
-the source for insecure patterns of medium severity and higher. A finding fails the check. The few accepted false
-positives are marked in the code with `# nosec`, one rule id, and the reason.
+The [Security Scan workflow](../.github/workflows/security.yml) runs on every pull request to `main`, on every push to
+`main`, and every Monday: `pip-audit` checks the installed packages against published vulnerabilities, and
+`bandit -r src -ll` checks the source for insecure patterns of medium severity and higher. A finding fails the check.
+The few accepted false positives are marked in the code with `# nosec`, one rule id, and the reason.
 
 ## Known Limits
 

@@ -218,9 +218,10 @@ pytest (including the [actual demo script](tests/test_portfolio_agentic_contract
 smokes for replay, trace, fork, approval, schema correction, usage limits, long-term memory (recall across runs
 and a fork that reuses a recorded read), and guardrails. No live LLM calls.
 
-The [security scan](.github/workflows/security.yml) runs on every pull request, on `main`, and every Monday. It checks
-the installed packages for known vulnerabilities with `pip-audit` and the source with `bandit -r src -ll` (medium
-severity and higher). To run the source check locally: `pip install bandit && bandit -r src -ll`.
+The [security scan](.github/workflows/security.yml) runs on every pull request to `main`, on `main` itself, and every
+Monday. It checks the installed packages for known vulnerabilities with `pip-audit` and the source with
+`bandit -r src -ll` (medium severity and higher). To run the source check locally:
+`pip install bandit && bandit -r src -ll`.
 
 ## Contributing
 
