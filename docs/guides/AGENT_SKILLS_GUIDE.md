@@ -82,7 +82,7 @@ The lines between the two `---` are YAML front matter. These are the fields of t
 | `license` | no | A license name or file |
 | `compatibility` | no | 1-500 characters about the environment the skill expects |
 | `metadata` | no | One level of string values. `metadata.version` is shown and recorded as the skill's version |
-| `allowed-tools` | no | Tool names separated by spaces. Shown and recorded here, but it [grants nothing](#permissions-and-safety) |
+| `allowed-tools` | no | Up to 100 tool names separated by spaces. Shown and recorded here, but it [grants nothing](#permissions-and-safety) |
 
 On 2026-12-29, `skills validate` accepted 18 of the 19 skills in
 [anthropics/skills](https://github.com/anthropics/skills) and all 44 in the curated and system folders of
@@ -93,8 +93,9 @@ double-quoted values, `|` and `>` blocks, comments, and one level under `metadat
 tags, an unquoted `null`, duplicate keys, and unknown fields are errors that name the line or field. The most common one
 is an unquoted value with a colon in it, which is invalid YAML too: write `description: "Use when: ..."`.
 
-Control characters and characters that are not displayed (such as Unicode tag characters) are refused in the front
-matter, because they can hide text from the person who reviews the skill. The body is not checked for them.
+Control characters and characters that are not displayed (such as direction marks, soft hyphens, and Unicode tag
+characters) are refused in the front matter and in file names, because they can hide text from the person who reviews the
+skill. This includes comments. The two joiners that emoji and some scripts need are allowed. The body is not checked.
 
 `skills validate` lists every problem, one line per skill, and exits with 1:
 
@@ -123,6 +124,8 @@ skill. A run with an invalid skill does not start.
 **Plain files only.** A skill with a symlink in it is invalid, whatever the link points to, and so is a skill folder that
 is a symlink. The directory you name with `--skills` may be a symlink itself: if an installer linked
 `~/.claude/skills/pdf` to another place, pass that path. Hidden files and folders (names that start with `.`) are left out.
+A file whose name `read_skill_file` would refuse, such as `~draft.md`, `c:plan.md`, or a name with a backslash, makes the
+skill invalid too.
 
 ## Resume and fork
 
@@ -137,8 +140,9 @@ digest over the bundled files. That catalog stays in force for the life of the r
 | did not load it, and the files are gone or `--skills` is missing | Nothing. The call fails with status `missing` |
 
 A failed call is a tool result like any other: the model sees the message and can go on without the skill. `resume` and
-`fork` also print a note for each affected skill before they continue. A skill that is no longer valid counts as changed:
-it does not stop a recorded run. A skill in `--skills DIR` that the run did not record is not offered, and gets a note too.
+`fork` also print a note for each affected skill; `fork` does so once its guardrails accepted the skills. A skill that is no
+longer valid counts as changed: it does not stop a recorded run. Skills in `--skills DIR` that the run did not record are
+not offered, and a note says how many there are.
 
 If the paused call of a run waiting for approval is such a load, `resume` refuses before it uses up the approval:
 
@@ -172,11 +176,15 @@ context and can try to steer the model. These rules limit what that can do:
   The run's allowlist and the active bot's scope decide every call, before and after a skill is loaded.
 - **The two tools obey the usual controls.** `--skills` allows `load_skill` and `read_skill_file` for the run. A bot scope
   that does not list them does not see the skills. `--require-approval load_skill` asks a human first.
-- **Guardrails check the text.** `tool_result` guardrails see everything a `skill_load` event would store, including the
-  front matter and every file name. When one blocks a text, the event keeps only the skill's name, its status, sizes, and
-  digests, so there is nothing else for a trace or diagram to show. The same guardrails check the name, description,
-  version, and declared tools of every skill before the run starts: a `block` stops the run before anything is written,
-  and every other check is recorded as a `guardrail_result` event with a `skill` field.
+- **Guardrails check the text.** `tool_result` guardrails see the result the model would get, the original file, and
+  everything else a `skill_load` event would store, including every file name. Each of these texts is checked on its
+  own, so an anchored pattern such as `^secret\.txt$` matches a file name, and a `max_chars` limit applies to each text
+  and not to their sum. A custom guardrail therefore runs once per text, so once per bundled file as well. When one
+  blocks a text, the event keeps only the skill's name, its status, sizes, and digests, so there is nothing else for a
+  trace or diagram to show. The same guardrails check the name, description, version, and declared tools of every skill
+  before a run or fork starts, and in `fork --dry-run`. A `block` stops it before anything is written. The message gives
+  the skill's position in `skills list`, not its name, because the name can be what was blocked. Every other check is
+  recorded as a `guardrail_result` event with a `skill` field.
 - **Reads stay inside the skill's folder.** Absolute paths, `..`, backslashes, and symlinks are refused. So are files that
   are not in the list made at discovery, that changed since then, that are larger than 128 KiB, or that are not UTF-8
   text. Hidden files such as `.env` are never listed.
@@ -283,6 +291,8 @@ is strict instead, because a run should not depend on a guess about a file.
 - Every description is part of every model call. A hundred long descriptions cost tokens each time.
 - A user cannot force a skill with a command such as `/release-notes`. Name the skill in the goal, and the model decides.
 - Skill text is not protected from anything that shortens the context later. The runner itself sends all observations.
+- The catalog is checked once, for the bot that is active when the run or fork starts. A custom guardrail that decides by
+  bot does not check it again after a handoff or on `resume`.
 - `skills list` shows what a skill says, not whether its advice is good or safe.
 - The files are checked against each other by digest, not by signature. Nothing here tells you who wrote a skill.
 
@@ -292,6 +302,7 @@ is strict instead, because a run should not depend on a guess about a file.
 | --- | --- |
 | `no skills in DIR: ...` | Point `--skills` at the skill folder or at its parent. Deeper folders are not searched |
 | `name 'x' must match its folder name 'y'` | Rename one of them |
+| `guardrail x blocks the front matter of skill 2 of 5 ...` | Run `skills list` on the same directories; the second skill holds the blocked text |
 | `... is a symlink ...` | Replace the link with a copy of the file. For a linked skill folder, name it with `--skills` directly |
 | `unknown field(s) model ...` | The field belongs to one product, not to the format. Move it under `metadata` or remove it |
 | `skill 'x' was already found in ...` | Two directories hold a skill with this name. Pass only one |

@@ -23,7 +23,13 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Final
 
-from multi_bot_agentic.skills.format import SkillDocument, SkillFormatError, has_control_characters, parse_skill_md
+from multi_bot_agentic.skills.format import (
+    NAME_PATTERN,
+    SkillDocument,
+    SkillFormatError,
+    has_control_characters,
+    parse_skill_md,
+)
 
 SKILL_FILE: Final[str] = "SKILL.md"
 # Published skills reach 115 KB in SKILL.md and 312 files (anthropics/skills and openai/skills, 2026-12-24).
@@ -191,36 +197,52 @@ class SkillLibrary:
                 raise SkillError(_TOO_MANY_SKILLS)
         return cls(roots, dict(sorted(found.items())), tuple(invalid), tuple(ignored))
 
-    def reread(self, name: str) -> Skill | InvalidSkill | None:
-        """Read one skill as it is on disk now, or return ``None`` when no directory holds it any more."""
+    def reread(self, name: str) -> Iterator[Skill | InvalidSkill]:
+        """Read the copies of one skill as they are on disk now, one at a time, in the order of the directories."""
 
         for root in self.directories:
             try:
                 items = _search(root, only=name)
             except SkillError:
                 continue
-            for item in items:
-                if not isinstance(item, Path):
-                    return item
-        return None
+            yield from (item for item in items if not isinstance(item, Path))
 
-    def read_file(self, name: str, path: str) -> bytes:
+    def read_file(self, name: str, path: str, *, sha256: str | None = None) -> bytes:
         """Read one bundled file of a skill as it is on disk now.
 
+        Args:
+            name: Skill name.
+            path: Path relative to the skill's folder.
+            sha256: Digest of the wanted text, for when several directories hold the skill: the first copy that
+                has it is returned. Without one, or when no copy has it, the first copy is.
+
         Raises:
-            SkillError: If the file is a symlink, is reached through one, is hidden, is not a regular file, or
-                is too large.
+            SkillError: If the name or path is not allowed, or the file is a symlink, is reached through one, is
+                hidden, is not a regular file, or is too large.
             FileNotFoundError: If no directory holds the skill or the file.
             OSError: If it cannot be read.
         """
 
+        if NAME_PATTERN.fullmatch(name) is None:
+            raise SkillPathError(f"{json.dumps(name[:200])} is not a skill name")
+        path = check_relative_path(path)
+        first: bytes | None = None
+        problem: Exception = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
         for root in self.directories:
             try:
                 with _open_skill(root, name) as folder:
-                    return _read_beneath(folder, path)
+                    data = _read_beneath(folder, path)
             except FileNotFoundError:
                 continue
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+            except (SkillError, OSError) as error:
+                problem = error if isinstance(problem, FileNotFoundError) else problem
+                continue
+            if sha256 is None or sha256_hex(data) == sha256:
+                return data
+            first = data if first is None else first
+        if first is None:
+            raise problem
+        return first
 
     def require_valid(self) -> SkillLibrary:
         """Return this library, or raise when any skill in it is invalid.
@@ -240,7 +262,7 @@ def check_relative_path(path: str) -> str:
     """Return a requested file path in normal form (``references/style.md``).
 
     Raises:
-        SkillPathError: If it is empty, absolute, uses ``..`` or backslashes, or holds control characters.
+        SkillPathError: If it names no file, is absolute, uses ``..`` or backslashes, or holds control characters.
     """
 
     if not path.strip():
@@ -254,6 +276,8 @@ def check_relative_path(path: str) -> str:
         raise SkillPathError(f"{shown} uses backslashes; separate folders with '/'")
     if ".." in PurePosixPath(path).parts:
         raise SkillPathError(f"{shown} leaves the skill folder")
+    if not PurePosixPath(path).parts:
+        raise SkillPathError(f"{shown} names no file")
     return PurePosixPath(path).as_posix()
 
 
@@ -365,7 +389,7 @@ def _bundled_files(folder: int) -> tuple[SkillFile, ...]:
 
     Raises:
         SkillError: If there are too many, or one is a symlink, is not a regular file, or has a name with
-            control characters.
+            control characters or one that ``read_skill_file`` would refuse.
     """
 
     found: list[SkillFile] = []
@@ -388,6 +412,10 @@ def _bundled_files(folder: int) -> tuple[SkillFile, ...]:
                 with _open_folder(name, parent=current) as inner:
                     visit(inner, f"{path}/", depth + 1)
                 continue
+            try:
+                check_relative_path(path)
+            except SkillPathError as error:
+                raise SkillError(f"a bot could not ask for this file: {error}; rename it") from error
             data, size = _read_file(current, name, path)
             if len(data) > MAX_FILE_BYTES:
                 found.append(SkillFile(path, size, OVERSIZED, None))
@@ -401,16 +429,26 @@ def _bundled_files(folder: int) -> tuple[SkillFile, ...]:
 
 @contextmanager
 def _open_skill(root: Path, name: str) -> Iterator[int]:
-    """Open the folder of one skill in a named directory (or that directory itself, when it is the skill)."""
+    """Open the folder of one skill in a named directory (or that directory itself, when it is the skill).
 
+    Raises:
+        FileNotFoundError: If the directory holds no such skill. Like discovery, this skips an entry with the
+            skill's name that is not a folder with a ``SKILL.md``.
+    """
+
+    missing = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), name)
     with _open_folder(root) as top:
-        if not _has_instructions(os.listdir(top)):
-            with _open_folder(name, parent=top) as folder:
-                yield folder
-        elif _given_name(root) == name:
+        if _has_instructions(os.listdir(top)):
+            if _given_name(root) != name:
+                raise missing
             yield top
-        else:
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), name)
+            return
+        if not stat.S_ISDIR(os.stat(name, dir_fd=top, follow_symlinks=False).st_mode):
+            raise missing
+        with _open_folder(name, parent=top) as folder:
+            if not _has_instructions(os.listdir(folder)):
+                raise missing
+            yield folder
 
 
 @contextmanager

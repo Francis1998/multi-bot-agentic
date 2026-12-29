@@ -257,6 +257,12 @@ class GuardrailCheck:
         )
 
 
+def _severity(check: GuardrailCheck) -> int:
+    """Return the rank of a verdict: the most severe failure first, a pass last."""
+
+    return len(ACTIONS) if check.passed else ACTIONS.index(check.action)
+
+
 @dataclass(frozen=True)
 class GuardrailEvaluation:
     """Every applicable guardrail's verdict at one stage: one ``guardrail_result`` event.
@@ -272,6 +278,19 @@ class GuardrailEvaluation:
     step: int
     target: str | None
     checks: tuple[GuardrailCheck, ...]
+
+    @classmethod
+    def merge(cls, evaluations: Iterable[GuardrailEvaluation | None]) -> GuardrailEvaluation | None:
+        """Combine evaluations of several texts by the same guardrails into one: each guardrail's worst verdict."""
+
+        merged: GuardrailEvaluation | None = None
+        for evaluation in evaluations:
+            if merged is None or evaluation is None:
+                merged = merged or evaluation
+                continue
+            pairs = zip(merged.checks, evaluation.checks, strict=True)
+            merged = replace(merged, checks=tuple(min(pair, key=_severity) for pair in pairs))
+        return merged
 
     @property
     def triggered(self) -> GuardrailCheck | None:
