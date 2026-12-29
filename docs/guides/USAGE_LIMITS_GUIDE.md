@@ -398,6 +398,7 @@ USD per 1M tokens at the Standard tier, verified on 2026-12-24. Only model ids t
 | `gemini-4-carbon` | $2.00, then $4.00 | n/a, then $0.20 | $10.00, then $20.00 | Introductory price through 2026-11-30; list price from 2026-12-01 (by the call's UTC day) | [Gemini pricing](https://aistudio.google.com/docs/pricing) |
 | `gemini-4-argon` | $4.00 from 2026-12-01 | $0.20 | $20.00 | Deprecated 2026-12-01; from 2026-12-15 Google serves it with `gemini-4-carbon` at the same rates. Every priced call carries that note in `cost.notes`; calls before 2026-12-01 are unpriced | [Gemini changelog](https://aistudio.google.com/docs/changelog) |
 | `kimi-k3.1-pro` | $2.00 | $0.20 | $10.00 | Cache hits; new cache writes cost the input rate (5-minute TTL) | [Kimi K3.1 Pro pricing](https://www.kimi.ai/resources/kimi-k3-1-pro-pricing) |
+| `kimi-k3.2-flash` | $0.30 | $0.006 | $1.20 | Cache hits; new cache writes cost the input rate (5-minute TTL). Verified 2026-12-29 | [Kimi pricing](https://platform.kimi.ai/docs/pricing/chat) |
 | `fake` | $0 | $0 | $0 | The offline fake provider is never billed | |
 
 - **Unpriced models** (for example the Gemini default `gemini-3.8-flash`, `gpt-6.1-terra`, `gpt-6-luna`,

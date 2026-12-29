@@ -5,6 +5,9 @@
 ### Added
 
 - Security Scan workflow: `pip-audit` and `bandit -r src -ll` on every pull request to `main`, on `main`, and every Monday.
+- Kimi K3.2 Flash (`kimi-k3.2-flash`, on Moonshot's API since December 2026) has a built-in price: $0.30 input / $0.006
+  cached / $1.20 output per 1M tokens, verified 2026-12-29. Before, a run with `--max-cost-usd` on it stopped after its
+  first billed call because the call had no price. The Kimi default stays `kimi-k3.1-pro`.
 - Gemini Helium (`gemini-helium`, released 2026-12-18, successor of `gemini-4-hydrogen`) has a built-in price: $1.50
   input / $0.075 cached / $7.50 output per 1M tokens, thinking tokens included in the output. Before, a run with
   `--max-cost-usd` on Helium stopped after its first billed call because the call had no price. The docs recommend it

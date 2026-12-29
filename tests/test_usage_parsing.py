@@ -255,6 +255,7 @@ def test_gemini_4_carbon_price_is_effective_dated() -> None:
         ("gemini-helium", 1.50, 0.075),
         ("gemini-4-hydrogen", 1.50, 0.075),
         ("kimi-k3.1-pro", 2.00, 0.20),
+        ("kimi-k3.2-flash", 0.30, 0.006),
     ],
 )
 def test_cache_hits_are_priced_at_the_published_cached_input_rate(

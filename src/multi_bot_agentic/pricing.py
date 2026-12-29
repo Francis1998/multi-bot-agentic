@@ -27,10 +27,12 @@ from typing import Any, Final
 from multi_bot_agentic.models import Usage
 
 PRICES_VERIFIED: Final[str] = "2026-12-24"
+KIMI_FLASH_VERIFIED: Final[str] = "2026-12-29"
 OPENAI_PRICING: Final[str] = "https://developers.openai.com/api/docs/pricing"
 GEMINI_NEON_PRICING: Final[str] = "https://aistudio.google.com/docs/models/gemini-4-neon"
 GEMINI_PRICING: Final[str] = "https://aistudio.google.com/docs/pricing"
 KIMI_PRICING: Final[str] = "https://www.kimi.ai/resources/kimi-k3-1-pro-pricing"
+KIMI_API_PRICING: Final[str] = "https://platform.kimi.ai/docs/pricing/chat"
 # GPT-6.2 requests with more than 272K input tokens pay 2x input and cached rates and 1.5x output.
 GPT_6_2_LONG_CONTEXT_ABOVE: Final[int] = 272_000
 _PER_MILLION: Final[float] = 1_000_000.0
@@ -135,6 +137,14 @@ BUILTIN_PRICES: Final[tuple[ModelPrice, ...]] = (
         "at the same rates",
     ),
     ModelPrice("kimi-k3.1-pro", "moonshot", KIMI_PRICING, (PriceRate(2.00, 10.00, cached_input=0.20),)),
+    # Cache writes cost the input rate for the default 5-minute lifetime, the only one the adapter uses.
+    ModelPrice(
+        "kimi-k3.2-flash",
+        "moonshot",
+        KIMI_API_PRICING,
+        (PriceRate(0.30, 1.20, cached_input=0.006),),
+        verified=KIMI_FLASH_VERIFIED,
+    ),
     # The offline fake provider is never billed.
     ModelPrice("fake", "multi-bot-agentic", "offline fake provider", (PriceRate(0.0, 0.0, cached_input=0.0),)),
 )
