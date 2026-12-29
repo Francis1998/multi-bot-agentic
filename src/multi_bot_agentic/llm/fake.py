@@ -9,10 +9,10 @@ from multi_bot_agentic.models import ModelOutput, ModelRequest, Observation
 from multi_bot_agentic.skills.tools import (
     LOAD_SKILL,
     READ_SKILL_FILE,
-    SKILL_TOOL_NAMES,
     best_skill,
     first_file,
     first_step,
+    skill_call,
 )
 from multi_bot_agentic.structured_output import CORRECTION_SOURCE, OutputSchema, example_instance
 from multi_bot_agentic.usage import estimate_usage
@@ -86,7 +86,7 @@ class FakeLLMAdapter:
             mode = "deterministic-checklist-request" if self.tool_name == "checklist" else "deterministic-tool-request"
         elif latest is not None and latest.source.removeprefix("tool:") in MEMORY_TOOL_NAMES:
             text, mode = f"DONE: {_memory_answer(latest)}", "deterministic-memory-answer"
-        elif latest is not None and latest.source.removeprefix("tool:") in SKILL_TOOL_NAMES:
+        elif latest is not None and skill_call(latest.metadata) is not None:
             text, mode = _skill_turn(request.observations), "deterministic-skill-answer"
         else:
             text = f"DONE: synthesized plan from {len(request.observations)} observations"
@@ -112,12 +112,12 @@ def _skill_turn(observations: tuple[Observation, ...]) -> str:
     """Follow the latest skill result: read the first file its instructions name, or finish with what was used."""
 
     latest = observations[-1]
-    skill = latest.metadata.get("skill")
-    if not isinstance(skill, dict) or skill.get("status") != "ok":
-        return f"DONE: {latest.content.splitlines()[0][:300]}"
+    skill = skill_call(latest.metadata) or {}
+    if skill.get("status") != "ok":
+        return f"DONE: {latest.content.partition(chr(10))[0][:300]}"
     instructions = latest.content
-    if latest.source == f"tool:{READ_SKILL_FILE}":
-        loads = [item for item in observations if item.source == f"tool:{LOAD_SKILL}" and "skill" in item.metadata]
+    if skill["op"] == "read_file":
+        loads = [item for item in observations if (skill_call(item.metadata) or {}).get("op") == "load"]
         instructions = loads[-1].content if loads else ""
         used = f" and {skill.get('path')}"
     else:

@@ -269,9 +269,9 @@ class _MermaidRenderer:
                 reply += f": {self._snippet(call.content)}"
             lines.append(self._arrow(participant, "-->>", "O", reply))
         elif error_type is not None:
-            lines.append(
-                self._arrow(participant, "--x", "O", self._error_label(error_type, call.content or call.failure))
-            )
+            # A failed skill call names the skill's files, which count as content.
+            message = None if skill is not None and not self.include_content else call.content or call.failure
+            lines.append(self._arrow(participant, "--x", "O", self._error_label(error_type, message)))
         else:
             lines.append(self._note("no result recorded", over=participant))
         return lines

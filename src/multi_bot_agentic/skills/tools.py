@@ -28,6 +28,7 @@ from multi_bot_agentic.skills.library import (
     MAX_FILE_BYTES,
     OVERSIZED,
     TEXT,
+    InvalidSkill,
     Skill,
     SkillError,
     SkillFile,
@@ -36,7 +37,6 @@ from multi_bot_agentic.skills.library import (
     check_relative_path,
     decode_text,
     files_digest,
-    read_inside,
     sha256_hex,
 )
 
@@ -63,6 +63,23 @@ _READ_SCHEMA: Final[dict[str, Any]] = {
     },
     "required": ["skill", "path"],
 }
+# What a skill_load event keeps when a guardrail blocks its text. The skill's name passed the catalog check.
+_AUDIT_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "tool",
+        "op",
+        "bot",
+        "step",
+        "skill",
+        "status",
+        "source",
+        "recorded_from",
+        "bytes",
+        "sha256",
+        "skill_sha256",
+        "files_sha256",
+    }
+)
 _OPERATIONS: Final[dict[str, str]] = {LOAD_SKILL: "load", READ_SKILL_FILE: "read_file"}
 _WORD: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]{3,}")
 _READABLE_FILE: Final[re.Pattern[str]] = re.compile(r"  - .+ \(\d+ bytes\)")
@@ -154,7 +171,7 @@ class SkillOutcome:
     Attributes:
         result: What the model sees, with a compact ``metadata["skill"]`` summary.
         event: Payload of the ``skill_load`` event: the request, its status, digests, and the exact text.
-        guarded: Text the tool-result guardrails check (everything the event persists).
+        guarded: Text the tool-result guardrails check: what the model sees, and what only the event stores.
     """
 
     result: ToolResult
@@ -179,6 +196,7 @@ class SkillSession:
         self.directories = tuple(directories)
         self._loaded: set[str] = set()
         self._recorded: dict[tuple[str, str | None], EventRecord] = {}
+        self._prepared: tuple[str, dict[str, Any], SkillOutcome] | None = None
 
     def describe(self) -> dict[str, Any]:
         """Return the catalog a run records in its ``run_created`` (or ``run_forked``) event."""
@@ -224,6 +242,8 @@ class SkillSession:
             digest = sha256_hex(content.encode("utf-8", "surrogatepass"))
             if digest != payload.get("sha256") or payload.get("skill_sha256") != entry.sha256:
                 continue
+            if not isinstance(path, str) and digest != entry.sha256:
+                continue
             if payload.get("files_sha256") != entry.files_sha256:
                 continue
             self._recorded.setdefault((entry.name, path if isinstance(path, str) else None), event)
@@ -253,16 +273,24 @@ class SkillSession:
         entry = self.catalog[name]
         if (name, None) in self._recorded:
             return FROM_RECORD
-        skill = self.library.skills.get(name) if self.library is not None else None
-        if skill is None:
-            return "missing"
-        return FROM_DISK if _difference(entry, skill) is None else "changed"
+        found = self._on_disk(entry)
+        return FROM_DISK if isinstance(found, Skill) else found[0]
 
-    def blocked(self, tool: str, arguments: Mapping[str, Any]) -> str | None:
-        """Return why a call cannot return text because the skill changed or is gone, or ``None``."""
+    def prepare(self, tool: str, arguments: Mapping[str, Any]) -> str | None:
+        """Read now what the next :meth:`call` with these arguments returns, whatever happens on disk in between.
 
+        An approved call is prepared before its approval is used up, so it cannot fail for a file edited later.
+
+        Returns:
+            Why there is no text to return because the skill changed or is gone, or ``None``.
+        """
+
+        self._prepared = None
         outcome = self.call(tool, arguments)
-        return outcome.result.content if outcome.event.get("status") in {"changed", "missing"} else None
+        if outcome.event.get("status") in {"changed", "missing"}:
+            return outcome.result.content
+        self._prepared = (tool, dict(arguments), outcome)
+        return None
 
     def call(
         self,
@@ -287,6 +315,9 @@ class SkillSession:
         base: dict[str, Any] = {"tool": tool, "op": _OPERATIONS[tool], "bot": bot}
         if step is not None:
             base["step"] = step
+        prepared, self._prepared = self._prepared, None
+        if prepared is not None and prepared[:2] == (tool, dict(arguments)):
+            return replace(prepared[2], event=prepared[2].event | base)
         schema = next(spec.input_schema for spec in self.specs() if spec.name == tool)
         try:
             args = _parse_arguments(arguments, schema)
@@ -314,12 +345,9 @@ class SkillSession:
             files = _recorded_files(recorded.payload)
             base |= {"source": FROM_RECORD, "recorded_from": {"run_id": recorded.run_id, "seq": recorded.seq}}
         else:
-            skill = self.library.skills.get(entry.name) if self.library is not None else None
-            if skill is None:
-                return _failed(LOAD_SKILL, base, "missing", self._missing(f"skill {entry.name}"))
-            difference = _difference(entry, skill)
-            if difference is not None:
-                return _failed(LOAD_SKILL, base, "changed", _changed(entry.name, difference))
+            skill = self._on_disk(entry)
+            if not isinstance(skill, Skill):
+                return _failed(LOAD_SKILL, base, *skill)
             text, files = skill.text, skill.files
             base["source"] = FROM_DISK
         try:
@@ -347,7 +375,7 @@ class SkillSession:
             if len(files) > MAX_LISTED_FILES:
                 lines.append(f"  - and {len(files) - MAX_LISTED_FILES} more, not listed here")
         content = "\n".join([*lines, "", document.body or "(this skill has no instructions)"])
-        return _succeeded(LOAD_SKILL, event, content, guarded=f"{content}\n{document.front_matter}")
+        return _succeeded(LOAD_SKILL, event, content, document.front_matter)
 
     def _read(self, entry: SkillEntry, requested: str, base: dict[str, Any]) -> SkillOutcome:
         """Return one bundled file of a skill this run loaded."""
@@ -366,6 +394,7 @@ class SkillSession:
         if item is None:
             known = ", ".join(sorted(listed)[:20]) or "none"
             return _failed(READ_SKILL_FILE, base, "refused", f"skill {entry.name} has no file {path[:200]}: {known}")
+        base["path"] = path
         if item.kind != TEXT:
             reason = f"is larger than {MAX_FILE_BYTES} bytes" if item.kind == OVERSIZED else "is not UTF-8 text"
             return _failed(READ_SKILL_FILE, base, "refused", f"{path} {reason}")
@@ -374,16 +403,16 @@ class SkillSession:
             text = str(recorded.payload["content"])
             base |= {"source": FROM_RECORD, "recorded_from": {"run_id": recorded.run_id, "seq": recorded.seq}}
         else:
-            skill = self.library.skills.get(entry.name) if self.library is not None else None
-            if skill is None:
+            if self.library is None:
                 return _failed(READ_SKILL_FILE, base, "missing", self._missing(f"file {path} of skill {entry.name}"))
             try:
-                data = read_inside(skill.folder, path)
-            except SkillError as error:
-                return _failed(READ_SKILL_FILE, base, "refused", str(error))
-            except OSError as error:
-                reason = f"cannot read {path} of skill {entry.name}: {error.strerror or error}"
-                return _failed(READ_SKILL_FILE, base, "missing", reason)
+                data = self.library.read_file(entry.name, path)
+            except FileNotFoundError:
+                return _failed(READ_SKILL_FILE, base, "missing", self._missing(f"file {path} of skill {entry.name}"))
+            except (SkillError, OSError) as error:
+                # It was a readable text file when the run recorded it, so this is a change like any other.
+                reason = str(error) if isinstance(error, SkillError) else f"cannot read {path}: {error.strerror}"
+                return _failed(READ_SKILL_FILE, base, "changed", _changed(entry.name, reason))
             found = sha256_hex(data)
             decoded = decode_text(data)
             if found != item.sha256 or decoded is None:
@@ -394,6 +423,17 @@ class SkillSession:
         event = base | {"status": "ok", "sha256": item.sha256, "bytes": item.size, "content": text}
         header = f"{READ_SKILL_FILE} {entry.name}/{path} (sha256 {str(item.sha256)[:12]})"
         return _succeeded(READ_SKILL_FILE, event, f"{header}\n{INSTRUCTIONS_NOTE}\n\n{text}")
+
+    def _on_disk(self, entry: SkillEntry) -> Skill | tuple[str, str]:
+        """Return the skill on disk when it is still the recorded one, else the status and the reason."""
+
+        found = self.library.reread(entry.name) if self.library is not None else None
+        if isinstance(found, InvalidSkill):
+            return "changed", _changed(entry.name, f"it is no longer valid: {found.reason}")
+        if found is not None:
+            difference = _difference(entry, found)
+            return found if difference is None else ("changed", _changed(entry.name, difference))
+        return "missing", self._missing(f"skill {entry.name}")
 
     def _missing(self, what: str) -> str:
         """Explain that a text was never recorded and is not on disk."""
@@ -409,12 +449,13 @@ class SkillToolkit:
 
     Args:
         library: Discovered skills. Invalid skills are refused, so a run never starts with a partial catalog.
+            (:meth:`from_events` accepts them: a recorded run keeps its catalog, whatever is on disk.)
     """
 
     tool_names: Final[frozenset[str]] = frozenset(SKILL_TOOL_NAMES)
 
     def __init__(self, library: SkillLibrary | None = None, *, _recorded: Mapping[str, Any] | None = None) -> None:
-        self.library = library.require_valid() if library is not None else None
+        self.library = library.require_valid() if library is not None and _recorded is None else library
         if _recorded is not None:
             self._catalog, self._directories = _recorded_catalog(_recorded)
         elif self.library is not None and self.library.skills:
@@ -422,7 +463,8 @@ class SkillToolkit:
             self._directories = tuple(str(path) for path in self.library.directories)
         else:
             raise SkillError("a skill toolkit needs at least one skill")
-        self._default_session = self.session()
+        self._recorded = _recorded is not None
+        self._default_session = SkillSession(self._catalog, self.library, self._directories)
 
     @classmethod
     def from_events(cls, events: Iterable[EventRecord], library: SkillLibrary | None = None) -> SkillToolkit | None:
@@ -442,9 +484,17 @@ class SkillToolkit:
         return cls(library, _recorded=record)
 
     def session(self) -> SkillSession:
-        """Return the state of a new run with this catalog."""
+        """Return the state of a new run, with the skills as they are on disk now.
 
-        return SkillSession(self._catalog, self.library, self._directories)
+        Raises:
+            SkillError: If a directory can no longer be used or holds an invalid skill.
+        """
+
+        if self.library is None or self._recorded:
+            return SkillSession(self._catalog, self.library, self._directories)
+        library = SkillLibrary.discover(self.library.directories).require_valid()
+        catalog = [SkillEntry.from_skill(skill) for skill in library.skills.values()]
+        return SkillSession(catalog, library, self._directories)
 
     def continued(
         self, record: Mapping[str, Any], history: Iterable[EventRecord], own: Iterable[EventRecord]
@@ -515,6 +565,12 @@ def catalog_digest(entries: Sequence[Mapping[str, Any]]) -> str:
     return sha256_hex(canonical.encode("utf-8"))
 
 
+def withheld_event(event: Mapping[str, Any], withheld: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a ``skill_load`` event without any text the skill's author wrote, for a result a guardrail blocked."""
+
+    return {name: value for name, value in event.items() if name in _AUDIT_FIELDS} | {"withheld": dict(withheld)}
+
+
 def skill_summary(events: Sequence[EventRecord], *, inherited_through_seq: int = 0) -> dict[str, Any] | None:
     """Summarize a run's skills for ``report``, or return ``None`` when it ran without skills.
 
@@ -553,6 +609,13 @@ def skill_summary(events: Sequence[EventRecord], *, inherited_through_seq: int =
     }
 
 
+def skill_call(metadata: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Return the summary a skill tool put in its result's metadata, or ``None`` for any other tool's result."""
+
+    skill = metadata.get("skill")
+    return skill if isinstance(skill, dict) and skill.get("op") in _OPERATIONS.values() else None
+
+
 def skill_event_detail(payload: Mapping[str, Any]) -> str:
     """Summarize a ``skill_load`` event for ``replay --format text``."""
 
@@ -577,14 +640,20 @@ def skill_event_detail(payload: Mapping[str, Any]) -> str:
 def best_skill(spec: ToolSpec, goal: str) -> str | None:
     """Return the advertised skill whose name and description share the most words with ``goal``.
 
-    The offline fake provider uses this in place of a model's judgment; ties go to the first name.
+    The offline fake provider uses this in place of a model's judgment; ties go to the first name. Returns
+    ``None`` when nothing fits, or when the tool only shares its name with ``load_skill``.
     """
 
     wanted = set(_WORD.findall(goal.lower()))
     best, score = None, 0
+    properties = spec.input_schema.get("properties")
+    argument = properties.get("name") if isinstance(properties, dict) else None
+    offered = argument.get("enum") if isinstance(argument, dict) else None
+    if not isinstance(offered, list):
+        return None
     for line in spec.description.splitlines():
-        name, separator, description = line.removeprefix("  - ").partition(": ")
-        if not line.startswith("  - ") or not separator:
+        name, _, description = line.removeprefix("  - ").partition(": ")
+        if name not in offered:
             continue
         shared = len(wanted & set(_WORD.findall(f"{name} {description}".lower())))
         if shared > score:
@@ -670,15 +739,20 @@ def _parse_arguments(arguments: Mapping[str, Any], schema: Mapping[str, Any]) ->
     for name, value in args.items():
         if not isinstance(value, str) or not value.strip():
             raise SkillError(f"argument {name} must be a non-empty string")
-    return {name: str(value).strip() for name, value in args.items()}
+    # A file name may start or end with a space; a skill name never does.
+    return {name: str(value) if name == "path" else str(value).strip() for name, value in args.items()}
 
 
-def _succeeded(tool: str, event: dict[str, Any], content: str, *, guarded: str | None = None) -> SkillOutcome:
-    """Return a successful call."""
+def _succeeded(tool: str, event: dict[str, Any], content: str, *stored: str) -> SkillOutcome:
+    """Return a successful call; ``stored`` is text that only the event holds."""
 
     shown = ("op", "skill", "path", "version", "status", "source", "sha256")
     summary = {name: event[name] for name in shown if event.get(name) is not None}
-    return SkillOutcome(ToolResult(tool, True, content, {"skill": summary}), event, guarded or content)
+    if event.get("files"):
+        summary["files_sha256"] = event["files_sha256"]
+    return SkillOutcome(
+        ToolResult(tool, True, content, {"skill": summary}), event, _guarded_text(content, event, *stored)
+    )
 
 
 def _failed(tool: str, base: dict[str, Any], status: str, message: str) -> SkillOutcome:
@@ -687,9 +761,16 @@ def _failed(tool: str, base: dict[str, Any], status: str, message: str) -> Skill
     shown = ("op", "skill", "version")
     summary = {name: base[name] for name in shown if base.get(name) is not None} | {"status": status}
     content = f"{tool} {status}: {message}"
-    return SkillOutcome(
-        ToolResult(tool, False, content, {"skill": summary}), base | {"status": status, "error": message}, content
-    )
+    event = base | {"status": status, "error": message}
+    return SkillOutcome(ToolResult(tool, False, content, {"skill": summary}), event, _guarded_text(content, event))
+
+
+def _guarded_text(content: str, event: Mapping[str, Any], *stored: str) -> str:
+    """Return a result with every other text its event stores, so the guardrails check all of it."""
+
+    files = [str(item["path"]) for item in event.get("files") or ()]
+    texts = [event.get("path"), event.get("version"), " ".join(event.get("allowed_tools") or ()), *files, *stored]
+    return "\n".join([content, *(text for text in texts if text and text not in content)])
 
 
 def _is_withheld(event: EventRecord) -> bool:

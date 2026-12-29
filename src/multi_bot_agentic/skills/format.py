@@ -30,6 +30,10 @@ _BLOCK: Final[re.Pattern[str]] = re.compile(r"([|>])[+-]?(?:[ \t]+#.*)?")
 _COMMENT: Final[re.Pattern[str]] = re.compile(r"(?:^|[ \t])#.*")
 # Characters that hide or reorder text where a human reviews it.
 _BIDI_CONTROLS: Final[frozenset[str]] = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_INVISIBLE: Final[frozenset[str]] = frozenset("\u200b\u2060\u2061\u2062\u2063\u2064\ufeff")
+# Tag characters and extra variation selectors: they are not displayed, and a model can still read text spelled in them.
+_FIRST_TAG, _LAST_TAG = "\U000e0000", "\U000e0fff"
+_NULLS: Final[frozenset[str]] = frozenset({"null", "Null", "NULL", "~"})
 
 
 class SkillFormatError(ValueError):
@@ -100,10 +104,16 @@ def parse_skill_md(text: str, folder: str) -> SkillDocument:
 
 
 def has_control_characters(text: str, *, allowed: str = "") -> bool:
-    """Return whether ``text`` holds control or text-direction characters that could disguise what it says."""
+    """Return whether ``text`` holds control, text-direction, or invisible characters that could disguise it."""
 
     return any(
-        char not in allowed and (unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} or char in _BIDI_CONTROLS)
+        char not in allowed
+        and (
+            unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"}
+            or char in _BIDI_CONTROLS
+            or char in _INVISIBLE
+            or _FIRST_TAG <= char <= _LAST_TAG
+        )
         for char in text
     )
 
@@ -111,7 +121,8 @@ def has_control_characters(text: str, *, allowed: str = "") -> bool:
 def _split(text: str) -> tuple[str, str]:
     """Return the front matter and the body."""
 
-    lines = text.replace("\r\n", "\n").split("\n")
+    # A byte order mark at the start is part of the encoding, not of the text.
+    lines = text.removeprefix("\ufeff").replace("\r\n", "\n").split("\n")
     if lines[0].rstrip() != "---":
         raise SkillFormatError("SKILL.md must start with a '---' line (YAML front matter)")
     for number, line in enumerate(lines[1:], start=1):
@@ -184,23 +195,35 @@ def _parse_value(value: str, nested: list[str], number: int) -> str:
     block = _BLOCK.fullmatch(value)
     if block is not None:
         return _parse_block(nested, folded=block.group(1) == ">", first=number + 1)
-    continued = [line.strip() for line in nested if line.strip()]
+    continued = [line for line in nested if line.strip() and not line.lstrip().startswith("#")]
     if value[:1] in {'"', "'"}:
         quoted = (_DOUBLE_QUOTED if value[0] == '"' else _SINGLE_QUOTED).fullmatch(value)
         if quoted is None or continued:
             raise SkillFormatError(f"line {number}: a quoted value must close on the same line")
         if value[0] == "'":
-            return quoted.group(1).replace("''", "'").strip()
+            return quoted.group(1).replace("''", "'")
         try:
             decoded = str(json.loads(f'"{quoted.group(1)}"', strict=False))
         except json.JSONDecodeError as error:
             raise SkillFormatError(f"line {number}: unsupported escape in a double-quoted value") from error
-        return decoded.strip()
-    parts = [_plain(value, number)]
-    for offset, line in enumerate(nested, start=1):
-        if line.strip():
-            parts.append(_plain(line.strip(), number + offset))
-    return " ".join(part for part in parts if part)
+        return decoded
+    parts: list[str] = []
+    commented = interrupted = False
+    for offset, line in enumerate([value, *nested]):
+        part = _plain(line.strip(), number + offset)
+        if part and commented:
+            raise SkillFormatError(f"line {number + offset}: a comment ends the value; quote it or use '|'")
+        if part and interrupted:
+            raise SkillFormatError(f"line {number + offset}: a value with blank lines in it must use '|' or '>'")
+        if part:
+            parts.append(part)
+        # Blank lines and comments count only between two lines of text.
+        commented = commented or (bool(parts) and _COMMENT.search(line) is not None)
+        interrupted = interrupted or (bool(parts) and not line.strip())
+    plain = " ".join(parts)
+    if plain in _NULLS:
+        raise SkillFormatError(f"line {number}: {plain} means 'no value' in YAML; quote it if it is text")
+    return plain
 
 
 def _plain(value: str, number: int) -> str:
@@ -271,7 +294,7 @@ def _problems(fields: Mapping[str, str | dict[str, str]], folder: str) -> list[s
     elif name != folder:
         problems.append(f"name {name!r} must match its folder name {folder!r}")
     description = fields.get("description")
-    if not description:
+    if not isinstance(description, str) or not description.strip():
         problems.append("description is required")
     elif len(description) > MAX_DESCRIPTION_CHARS:
         problems.append(f"description has {len(description)} characters (limit {MAX_DESCRIPTION_CHARS})")
@@ -281,7 +304,8 @@ def _problems(fields: Mapping[str, str | dict[str, str]], folder: str) -> list[s
         )
     for key, value in fields.items():
         texts = value.values() if isinstance(value, dict) else (value,)
-        if any(has_control_characters(text, allowed="\n\t") for text in texts):
+        # A metadata value such as the version is printed inside a line, so it may not hold line breaks.
+        if any(has_control_characters(text, allowed="" if key == "metadata" else "\n\t") for text in texts):
             problems.append(f"{key} contains control characters")
     return problems
 

@@ -65,7 +65,8 @@ def continue_skills(args: argparse.Namespace, event_log_path: Path, run_id: str)
     Prints one note per skill that can no longer be loaded (changed or missing on disk) or is not in the catalog.
 
     Raises:
-        SkillError: If a ``--skills`` directory cannot be used or holds an invalid skill.
+        SkillError: If a ``--skills`` directory cannot be used, or it holds an invalid skill and the run
+            recorded no skills. (A recorded run continues: only loading the invalid skill is refused.)
         SkillContinuationError: If the recorded catalog is damaged.
     """
 
@@ -103,7 +104,7 @@ def skills_command(args: argparse.Namespace) -> int:
             print(f"invalid: {item}", file=sys.stderr)
     else:
         for skill in library.skills.values():
-            print(f"ok      {skill.folder.name}: {_quantity(len(skill.files), 'bundled file')}")
+            print(f"ok      {skill.name}: {_quantity(len(skill.files), 'bundled file')}")
         for item in library.invalid:
             print(f"invalid {item}")
         for folder in library.ignored:

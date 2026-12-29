@@ -2,17 +2,23 @@
 
 :meth:`SkillLibrary.discover` looks only where it is told to: each directory is either one skill (it holds a
 ``SKILL.md``) or a folder of skills (its direct subfolders hold one). It never searches the working directory,
-parent directories, or the home directory. Every ``SKILL.md`` is read once, at discovery; bundled files are hashed
-then and read again only when a bot asks for one, and nothing in a skill is ever executed.
+parent directories, or the home directory. A skill is made of plain files and folders: a symlink in it, or a skill
+folder that is one, makes the skill invalid. Nothing in a skill is ever executed.
+
+Every folder and file below a named directory is opened relative to its already open parent, without following
+symlinks. Replacing a folder with a link while it is read therefore cannot lead a read anywhere else. This needs
+``openat`` and ``O_NOFOLLOW`` (Linux and macOS); on other systems skills cannot be read from disk.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import stat
 from collections.abc import Iterable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Final
@@ -23,11 +29,21 @@ SKILL_FILE: Final[str] = "SKILL.md"
 # Published skills reach 115 KB in SKILL.md and 312 files (anthropics/skills and openai/skills, 2026-12-24).
 MAX_FILE_BYTES: Final[int] = 128 * 1024
 MAX_FILES_PER_SKILL: Final[int] = 500
+MAX_FOLDER_DEPTH: Final[int] = 16
 MAX_SKILLS: Final[int] = 100
+MAX_REASON_CHARS: Final[int] = 500
 
 TEXT: Final[str] = "text"
 BINARY: Final[str] = "binary"
 OVERSIZED: Final[str] = "oversized"
+
+CONFINED_READS: Final[bool] = (
+    os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.listdir in os.supports_fd
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
 
 
 class SkillError(ValueError):
@@ -77,7 +93,7 @@ class Skill:
 
     Attributes:
         document: Parsed ``SKILL.md``.
-        folder: The skill's folder (symlinks resolved).
+        folder: The skill's folder.
         text: The exact text of ``SKILL.md``.
         sha256: SHA-256 of the bytes of ``SKILL.md`` (what ``shasum -a 256 SKILL.md`` prints).
         files: Bundled files, sorted by path.
@@ -158,24 +174,53 @@ class SkillLibrary:
         invalid: list[InvalidSkill] = []
         ignored: list[Path] = []
         for root in roots:
-            candidates, skipped = _candidates(root)
-            if not candidates:
+            items = _search(root)
+            if all(isinstance(item, Path) for item in items):
                 raise SkillError(f"no skills in {root}: neither it nor a direct subfolder holds a {SKILL_FILE}")
-            ignored += skipped
-            for folder, boundary in candidates:
-                try:
-                    skill = load_skill_folder(folder, boundary=boundary)
-                except (SkillError, SkillFormatError, OSError) as error:
-                    invalid.append(InvalidSkill(folder, _one_line(error)))
-                    continue
-                earlier = found.get(skill.name)
-                if earlier is not None:
-                    invalid.append(InvalidSkill(folder, f"skill {skill.name!r} was already found in {earlier.folder}"))
-                    continue
-                found[skill.name] = skill
-        if len(found) > MAX_SKILLS:
-            raise SkillError(f"{len(found)} skills found (limit {MAX_SKILLS}); name fewer directories")
+            for item in items:
+                if isinstance(item, Path):
+                    ignored.append(item)
+                elif isinstance(item, InvalidSkill):
+                    invalid.append(item)
+                elif item.name in found:
+                    earlier = shown_path(found[item.name].folder)
+                    invalid.append(InvalidSkill(item.folder, f"skill {item.name!r} was already found in {earlier}"))
+                else:
+                    found[item.name] = item
+            if len(found) > MAX_SKILLS:
+                raise SkillError(_TOO_MANY_SKILLS)
         return cls(roots, dict(sorted(found.items())), tuple(invalid), tuple(ignored))
+
+    def reread(self, name: str) -> Skill | InvalidSkill | None:
+        """Read one skill as it is on disk now, or return ``None`` when no directory holds it any more."""
+
+        for root in self.directories:
+            try:
+                items = _search(root, only=name)
+            except SkillError:
+                continue
+            for item in items:
+                if not isinstance(item, Path):
+                    return item
+        return None
+
+    def read_file(self, name: str, path: str) -> bytes:
+        """Read one bundled file of a skill as it is on disk now.
+
+        Raises:
+            SkillError: If the file is a symlink, is reached through one, is hidden, is not a regular file, or
+                is too large.
+            FileNotFoundError: If no directory holds the skill or the file.
+            OSError: If it cannot be read.
+        """
+
+        for root in self.directories:
+            try:
+                with _open_skill(root, name) as folder:
+                    return _read_beneath(folder, path)
+            except FileNotFoundError:
+                continue
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
 
     def require_valid(self) -> SkillLibrary:
         """Return this library, or raise when any skill in it is invalid.
@@ -189,64 +234,6 @@ class SkillLibrary:
             lines = "\n".join(f"  {item}" for item in self.invalid)
             raise SkillError(f"{count} invalid skill{'' if count == 1 else 's'}:\n{lines}")
         return self
-
-
-def load_skill_folder(folder: Path, *, boundary: Path | None = None) -> Skill:
-    """Read and validate one skill folder.
-
-    Args:
-        folder: Folder that holds a ``SKILL.md``.
-        boundary: Directory the folder must stay inside once symlinks are resolved (``None``: no limit).
-
-    Returns:
-        The skill.
-
-    Raises:
-        SkillFormatError: If ``SKILL.md`` breaks the format.
-        SkillError: If a file is too large, not text, or a symlink that leaves the folder.
-        OSError: If a file cannot be read.
-    """
-
-    resolved = folder.resolve(strict=True)
-    if boundary is not None and not resolved.is_relative_to(boundary.resolve(strict=True)):
-        raise SkillError("the skill folder is a symlink that leaves the skills directory")
-    if SKILL_FILE not in os.listdir(resolved):
-        raise SkillError(f"the instructions file must be named exactly {SKILL_FILE}")
-    raw = read_inside(resolved, SKILL_FILE)
-    text = _decode(raw, SKILL_FILE)
-    # The name given by the caller, not a symlink target: that is the folder a user sees.
-    document = parse_skill_md(text, resolved.name if folder.name in {"", ".."} else folder.name)
-    return Skill(document, resolved, text, sha256_hex(raw), tuple(_bundled_files(resolved)))
-
-
-def read_inside(folder: Path, path: str) -> bytes:
-    """Read a regular file of at most :data:`MAX_FILE_BYTES` that lies inside ``folder``.
-
-    The path is resolved first, so a symlink (or a parent that is one) cannot lead outside, and the resolved
-    file is opened without following a link put there in between.
-
-    Raises:
-        SkillPathError: If the file lies outside the folder.
-        SkillError: If it is not a regular file or is too large.
-        OSError: If it does not exist or cannot be read.
-    """
-
-    root = folder.resolve(strict=True)
-    target = (root / path).resolve(strict=True)
-    if not target.is_relative_to(root):
-        raise SkillPathError(f"{path} is a symlink that leaves the skill folder")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    descriptor = os.open(target, flags)
-    try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise SkillError(f"{path} is not a regular file")
-        with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            data = stream.read(MAX_FILE_BYTES + 1)
-    finally:
-        os.close(descriptor)
-    if len(data) > MAX_FILE_BYTES:
-        raise SkillError(f"{path} is larger than {MAX_FILE_BYTES} bytes")
-    return data
 
 
 def check_relative_path(path: str) -> str:
@@ -301,78 +288,215 @@ def decode_text(data: bytes) -> str | None:
         return None
 
 
-def _decode(data: bytes, path: str) -> str:
-    """Return ``data`` as text or refuse it."""
-
-    text = decode_text(data)
-    if text is None:
-        raise SkillError(f"{path} is not UTF-8 text")
-    return text
+_TOO_MANY_SKILLS: Final[str] = f"more than {MAX_SKILLS} skills found; name fewer directories"
 
 
-def _candidates(root: Path) -> tuple[list[tuple[Path, Path | None]], list[Path]]:
-    """Return the skill folders of one given directory (with the directory they must stay in) and other subfolders."""
+def _search(root: Path, only: str | None = None) -> list[Skill | InvalidSkill | Path]:
+    """Read the skills of one named directory, or just the one called ``only``.
 
-    if not root.is_dir():
-        raise SkillError(f"skills directory not found: {root}")
-    try:
-        if _instructions_file(root):
-            return [(root, None)], []
-        children = sorted(child for child in root.iterdir() if child.is_dir() and not child.name.startswith("."))
-        found = [child for child in children if _instructions_file(child)]
-    except OSError as error:
-        raise SkillError(f"cannot list skills directory {root}: {error.strerror or error}") from error
-    return [(child, root) for child in found], [child for child in children if child not in found]
-
-
-def _instructions_file(folder: Path) -> bool:
-    """Return whether ``folder`` holds a ``SKILL.md`` in any capitalization (a wrong one is reported, not ignored)."""
-
-    return any(name.lower() == SKILL_FILE.lower() for name in os.listdir(folder))
-
-
-def _bundled_files(folder: Path) -> Iterator[SkillFile]:
-    """Yield the bundled files in path order; hidden files and folders are left out.
+    Returns:
+        Each skill, each invalid skill, and the path of each other subfolder, in name order.
 
     Raises:
-        SkillError: If there are too many files, or one is a symlink that leaves the folder, is not a regular
-            file, or has a name with control characters.
+        SkillError: If the directory cannot be read or holds too many skills.
     """
 
-    paths: list[str] = []
-    for current, folders, names in os.walk(folder, onerror=_raise):
-        folders[:] = sorted(name for name in folders if not name.startswith("."))
-        base = Path(current)
-        for name in [*(item for item in folders if (base / item).is_symlink()), *names]:
-            path = (base / name).relative_to(folder).as_posix()
+    if not CONFINED_READS:
+        raise SkillError("skills can only be read from disk on systems with openat and O_NOFOLLOW (Linux, macOS)")
+    if not root.is_dir():
+        raise SkillError(f"skills directory not found: {root}")
+    items: list[Skill | InvalidSkill | Path] = []
+    try:
+        with _open_folder(root) as top:
+            names = os.listdir(top)
+            if _has_instructions(names):
+                name = _given_name(root)
+                return [_read_skill(top, name, root)] if only in {None, name} else []
+            skills = 0
+            for name in sorted(names):
+                if name.startswith(".") or only not in {None, name} or not _is_folder(top, name):
+                    continue
+                item = _read_child(top, name, root / name)
+                items.append(item)
+                skills += not isinstance(item, Path)
+                if skills > MAX_SKILLS:
+                    raise SkillError(_TOO_MANY_SKILLS)
+    except OSError as error:
+        raise SkillError(f"cannot list skills directory {root}: {error.strerror or error}") from error
+    return items
+
+
+def _read_child(top: int, name: str, path: Path) -> Skill | InvalidSkill | Path:
+    """Read one subfolder of an open skills directory; one without a ``SKILL.md`` is returned as its path."""
+
+    try:
+        if stat.S_ISLNK(os.stat(name, dir_fd=top, follow_symlinks=False).st_mode):
+            # Only its file names are looked at, to tell a linked skill from any other linked folder.
+            with _open_folder(name, parent=top, follow=True) as linked:
+                if not _has_instructions(os.listdir(linked)):
+                    return path
+            return InvalidSkill(path, "the skill folder is a symlink; name the folder it points to with --skills")
+        with _open_folder(name, parent=top) as folder:
+            return _read_skill(folder, name, path) if _has_instructions(os.listdir(folder)) else path
+    except (SkillError, OSError) as error:
+        return InvalidSkill(path, _one_line(error))
+
+
+def _read_skill(folder: int, name: str, path: Path) -> Skill | InvalidSkill:
+    """Read and validate the skill in an open folder."""
+
+    try:
+        if SKILL_FILE not in os.listdir(folder):
+            raise SkillError(f"the instructions file must be named exactly {SKILL_FILE}")
+        raw, _ = _read_file(folder, SKILL_FILE, SKILL_FILE)
+        if len(raw) > MAX_FILE_BYTES:
+            raise SkillError(f"{SKILL_FILE} is larger than {MAX_FILE_BYTES} bytes")
+        text = decode_text(raw)
+        if text is None:
+            raise SkillError(f"{SKILL_FILE} is not UTF-8 text")
+        document = parse_skill_md(text, name)
+        return Skill(document, path.resolve(), text, sha256_hex(raw), _bundled_files(folder))
+    except (SkillError, SkillFormatError, OSError) as error:
+        return InvalidSkill(path, _one_line(error))
+
+
+def _bundled_files(folder: int) -> tuple[SkillFile, ...]:
+    """Return the bundled files of an open skill folder in path order; hidden files and folders are left out.
+
+    Raises:
+        SkillError: If there are too many, or one is a symlink, is not a regular file, or has a name with
+            control characters.
+    """
+
+    found: list[SkillFile] = []
+    entries = 0
+
+    def visit(current: int, base: str, depth: int) -> None:
+        nonlocal entries
+        for name in os.listdir(current):
+            path = f"{base}{name}"
             if name.startswith(".") or path == SKILL_FILE:
                 continue
+            entries += 1
+            if entries > MAX_FILES_PER_SKILL:
+                raise SkillError(f"the skill bundles more than {MAX_FILES_PER_SKILL} files and folders")
             if has_control_characters(path):
                 raise SkillError(f"the file name {json.dumps(path)[:200]} contains control characters")
-            target = (base / name).resolve()
-            if not target.is_relative_to(folder):
-                raise SkillError(f"{path} is a symlink that leaves the skill folder")
-            if not target.is_dir():
-                paths.append(path)
-        if len(paths) > MAX_FILES_PER_SKILL:
-            raise SkillError(f"the skill bundles more than {MAX_FILES_PER_SKILL} files")
-    for path in sorted(paths):
-        size = (folder / path).stat().st_size
-        if size > MAX_FILE_BYTES:
-            yield SkillFile(path, size, OVERSIZED, None)
-            continue
-        data = read_inside(folder, path)
-        yield SkillFile(path, len(data), BINARY if decode_text(data) is None else TEXT, sha256_hex(data))
+            if stat.S_ISDIR(os.stat(name, dir_fd=current, follow_symlinks=False).st_mode):
+                if depth == MAX_FOLDER_DEPTH:
+                    raise SkillError(f"the skill's folders are nested more than {MAX_FOLDER_DEPTH} deep")
+                with _open_folder(name, parent=current) as inner:
+                    visit(inner, f"{path}/", depth + 1)
+                continue
+            data, size = _read_file(current, name, path)
+            if len(data) > MAX_FILE_BYTES:
+                found.append(SkillFile(path, size, OVERSIZED, None))
+            else:
+                kind = BINARY if decode_text(data) is None else TEXT
+                found.append(SkillFile(path, len(data), kind, sha256_hex(data)))
+
+    visit(folder, "", 0)
+    return tuple(sorted(found, key=lambda item: item.path))
 
 
-def _raise(error: OSError) -> None:
-    raise error
+@contextmanager
+def _open_skill(root: Path, name: str) -> Iterator[int]:
+    """Open the folder of one skill in a named directory (or that directory itself, when it is the skill)."""
+
+    with _open_folder(root) as top:
+        if not _has_instructions(os.listdir(top)):
+            with _open_folder(name, parent=top) as folder:
+                yield folder
+        elif _given_name(root) == name:
+            yield top
+        else:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), name)
+
+
+@contextmanager
+def _open_folder(path: Path | str, *, parent: int | None = None, follow: bool = False) -> Iterator[int]:
+    """Open a folder; one below an open ``parent`` is refused when it is a symlink (unless ``follow``)."""
+
+    linked = parent is None or follow
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | (0 if linked else os.O_NOFOLLOW), dir_fd=parent)
+    except OSError as error:
+        if not linked and error.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise SkillPathError(f"{path} is a symlink or not a folder") from error
+        raise
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _read_beneath(folder: int, path: str) -> bytes:
+    """Read a file below an open folder, opening one part of its path at a time."""
+
+    *folders, name = PurePosixPath(path).parts
+    if any(part.startswith(".") for part in (*folders, name)):
+        raise SkillPathError(f"{path} is hidden or leaves the skill folder")
+    with ExitStack() as opened:
+        for part in folders:
+            folder = opened.enter_context(_open_folder(part, parent=folder))
+        data, _ = _read_file(folder, name, path)
+    if len(data) > MAX_FILE_BYTES:
+        raise SkillError(f"{path} is larger than {MAX_FILE_BYTES} bytes")
+    return data
+
+
+def _read_file(folder: int, name: str, path: str) -> tuple[bytes, int]:
+    """Read a regular file directly in an open folder: at most one byte more than the limit, and its size.
+
+    Args:
+        folder: Descriptor of the open folder.
+        name: File name in it.
+        path: Path to show in an error.
+    """
+
+    mode = os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode
+    if stat.S_ISLNK(mode):
+        raise SkillPathError(f"{path} is a symlink; a skill may only hold plain files and folders")
+    if not stat.S_ISREG(mode):
+        raise SkillError(f"{path} is not a regular file")
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise SkillPathError(f"{path} is a symlink; a skill may only hold plain files and folders") from error
+        raise
+    with os.fdopen(descriptor, "rb") as stream:
+        status = os.fstat(descriptor)
+        if not stat.S_ISREG(status.st_mode):
+            raise SkillError(f"{path} is not a regular file")
+        return stream.read(MAX_FILE_BYTES + 1), status.st_size
+
+
+def _is_folder(parent: int, name: str) -> bool:
+    """Return whether an entry of an open folder is a folder or a symlink to one."""
+
+    try:
+        return stat.S_ISDIR(os.stat(name, dir_fd=parent).st_mode)
+    except OSError:
+        return False
+
+
+def _has_instructions(names: Iterable[str]) -> bool:
+    """Return whether a folder holds a ``SKILL.md`` in any capitalization (a wrong one is reported, not ignored)."""
+
+    return any(name.lower() == SKILL_FILE.lower() for name in names)
+
+
+def _given_name(root: Path) -> str:
+    """Return a named directory's own name: the one the user sees, even when it is a symlink."""
+
+    return root.resolve().name if root.name in {"", ".."} else root.name
 
 
 def _one_line(error: Exception) -> str:
     """Return an error as one line."""
 
     if isinstance(error, OSError):
-        name = Path(str(error.filename)).name if error.filename else "the skill folder"
-        return f"cannot read {name}: {error.strerror or error}"
-    return " ".join(str(error).split())
+        name = Path(error.filename).name if isinstance(error.filename, str) else "the skill folder"
+        return f"cannot read {shown_path(Path(name))}: {error.strerror or error}"
+    return " ".join(str(error).split())[:MAX_REASON_CHARS]

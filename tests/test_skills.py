@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -43,10 +45,15 @@ def _reason(root: Path) -> str:
         ("description: >-\n  Folded into\n  one line.", "Folded into one line."),
         ("description: |\n  Keeps\n    its: lines", "Keeps\n  its: lines"),
         ("description:\n  Wrapped by\n  a formatter", "Wrapped by a formatter"),
+        ("description: '  spaces  kept '", "  spaces  kept "),
+        ("description: 'quoted'\n  # an indented comment", "quoted"),
     ],
 )
-def test_supported_front_matter_values(front: str, description: str) -> None:
-    text = f"---\r\nname: notes\n# comment\n{front}\nmetadata:\n  version: 1.0\n  a.b/c: 'x'\n---\nBody\n---\nmore"
+@pytest.mark.parametrize("mark", ["", "\ufeff"])
+def test_supported_front_matter_values(front: str, description: str, mark: str) -> None:
+    text = (
+        f"{mark}---\r\nname: notes\n# comment\n{front}\nmetadata:\n  version: 1.0\n  a.b/c: 'x'\n---\nBody\n---\nmore"
+    )
     document = parse_skill_md(text, "notes")
     assert document.description == description
     assert (document.version, document.metadata["a.b/c"]) == ("1.0", "x")
@@ -75,6 +82,13 @@ def test_supported_front_matter_values(front: str, description: str) -> None:
         ("name: notes\ndescription: x\nmetadata:\n  a:\n    b: c", "one level, same indent"),
         ('name: notes\ndescription: "\\u001b[31mred"', "description contains control characters"),
         ('name: notes\ndescription: "open', "must close on the same line"),
+        ("name: notes\ndescription: '  '", "description is required"),
+        ("name: notes\ndescription: null", "line 3: null means 'no value' in YAML"),
+        ("name: notes\ndescription: x\nmetadata:\n  version: ~", "line 5: ~ means 'no value' in YAML"),
+        ("name: notes\ndescription: one\n  # comment\n  two", "line 5: a comment ends the value"),
+        ("name: notes\ndescription: one\n\n  two", "line 5: a value with blank lines in it"),
+        ('name: notes\ndescription: x\nmetadata:\n  version: "1\\ninvalid x"', "metadata contains control characters"),
+        ("name: notes\ndescription: x\U000e0068\U000e0069", "description contains control characters"),
     ],
 )
 def test_front_matter_that_breaks_the_specification_is_reported(tmp_path: Path, front: str, reason: str) -> None:
@@ -123,8 +137,8 @@ def test_a_wrongly_capitalized_file_is_reported_not_ignored(tmp_path: Path) -> N
     assert "exactly SKILL.md" in _reason(tmp_path)
 
 
-@pytest.mark.parametrize("target", ["file", "folder", "SKILL.md", "skill"])
-def test_symlinks_that_leave_the_skill_are_rejected(tmp_path: Path, target: str) -> None:
+@pytest.mark.parametrize("target", ["file", "folder", "SKILL.md", "skill", "hidden", "sibling"])
+def test_a_symlink_makes_a_skill_invalid(tmp_path: Path, target: str) -> None:
     outside = _skill(tmp_path / "outside", "notes")
     (outside / "secret.txt").write_text("secret")
     root = tmp_path / "skills"
@@ -136,11 +150,60 @@ def test_symlinks_that_leave_the_skill_are_rejected(tmp_path: Path, target: str)
         if target == "SKILL.md":
             (folder / "SKILL.md").unlink()
             (folder / "SKILL.md").symlink_to(outside / "SKILL.md")
-        elif target == "file":
-            (folder / "link.txt").symlink_to(outside / "secret.txt")
+        elif target == "hidden":
+            (folder / ".env").write_text("TOKEN=1")
+            (folder / "public.txt").symlink_to(".env")
         else:
-            (folder / "link").symlink_to(outside)
-    assert "symlink that leaves" in _reason(root)
+            links = {"file": outside / "secret.txt", "folder": outside, "sibling": folder / "SKILL.md"}
+            (folder / "link").symlink_to(links[target])
+    assert "is a symlink" in _reason(root)
+
+
+@pytest.mark.parametrize("moment", ["references", "style.md"])
+def test_a_folder_swapped_while_it_is_read_cannot_lead_outside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str
+) -> None:
+    folder = _skill(tmp_path / "skills")
+    (folder / "references").mkdir()
+    (folder / "references" / "style.md").write_text("Be brief.")
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "style.md").write_text("secret")
+    real_open = os.open
+    swapped: list[str] = []
+
+    def open_after_swap(path: Any, *args: Any, **kwargs: Any) -> int:
+        if not swapped and Path(str(path)).name == moment:
+            swapped.append(moment)
+            (folder / "references").rename(tmp_path / "moved")
+            (folder / "references").symlink_to(tmp_path / "outside")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_after_swap)
+    library = SkillLibrary.discover([folder.parent])
+    assert swapped == [moment]
+    digests = {item.sha256 for skill in library.skills.values() for item in skill.files}
+    assert hashlib.sha256(b"secret").hexdigest() not in digests
+    monkeypatch.undo()
+    if library.skills:
+        toolkit = SkillToolkit(library)
+        toolkit.call("load_skill", {"name": "notes"})
+        assert (
+            "secret" not in toolkit.call("read_skill_file", {"skill": "notes", "path": "references/style.md"}).content
+        )
+
+
+def test_skills_are_refused_where_reads_cannot_be_confined(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _skill(tmp_path)
+    monkeypatch.setattr("multi_bot_agentic.skills.library.CONFINED_READS", False)
+    with pytest.raises(SkillError, match="Linux, macOS"):
+        SkillLibrary.discover([tmp_path])
+
+
+def test_a_named_directory_may_be_a_symlink(tmp_path: Path) -> None:
+    _skill(tmp_path / "store", "notes").rename(tmp_path / "store" / "v2")
+    (tmp_path / "notes").symlink_to(tmp_path / "store" / "v2")
+    toolkit = SkillToolkit(SkillLibrary.discover([tmp_path / "notes"]))
+    assert toolkit.call("load_skill", {"name": "notes"}).ok
 
 
 def test_limits_are_enforced(tmp_path: Path) -> None:
@@ -152,6 +215,8 @@ def test_limits_are_enforced(tmp_path: Path) -> None:
     for index in range(MAX_FILES_PER_SKILL + 1):
         (many / f"{index}.txt").touch()
     assert f"more than {MAX_FILES_PER_SKILL} files" in _reason(tmp_path / "many")
+    _skill(tmp_path / "deep").joinpath(*("d" * 20)).mkdir(parents=True)
+    assert "nested more than" in _reason(tmp_path / "deep")
 
     (many / "0.txt").unlink()
     toolkit = SkillToolkit(SkillLibrary.discover([tmp_path / "many"]))
@@ -227,12 +292,25 @@ def test_a_file_swapped_after_discovery_is_not_returned(tmp_path: Path) -> None:
     style.symlink_to(tmp_path / "outside.txt")
     request = {"skill": "notes", "path": "references/style.md"}
     linked = toolkit.call("read_skill_file", request)
-    assert "symlink that leaves the skill folder" in linked.content
+    assert "references/style.md is a symlink" in linked.content
     style.unlink()
     style.write_text("Be verbose.")
     changed = toolkit.call("read_skill_file", request)
     assert (changed.ok, changed.metadata["skill"]["status"]) == (False, "changed")
     assert "Be verbose." not in changed.content
+
+
+def test_a_file_name_is_used_exactly_as_listed(tmp_path: Path) -> None:
+    names = [" padded .txt", "/".join(["f" * 100] * 3) + ".txt"]
+    folder = _skill(tmp_path)
+    for name in names:
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(f"text of {name}")
+    toolkit = SkillToolkit(SkillLibrary.discover([tmp_path]))
+    toolkit.call("load_skill", {"name": "notes"})
+    for name in names:
+        read = toolkit.call("read_skill_file", {"skill": "notes", "path": name})
+        assert (read.ok, read.metadata["skill"].get("path")) == (True, name)
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
@@ -244,6 +322,10 @@ def test_a_named_pipe_cannot_block_discovery(tmp_path: Path) -> None:
 def test_a_folder_name_cannot_forge_a_line_of_the_report(tmp_path: Path) -> None:
     _skill(tmp_path, "bad\nok      good", front="name: bad\ndescription: x")
     (item,) = SkillLibrary.discover([tmp_path]).invalid
+    assert "\n" not in str(item)
+
+    first, second = _skill(tmp_path / "a\nok      b").parent, _skill(tmp_path / "c").parent
+    (item,) = SkillLibrary.discover([first, second]).invalid
     assert "\n" not in str(item)
 
 

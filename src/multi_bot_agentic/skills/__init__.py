@@ -11,7 +11,6 @@ from multi_bot_agentic.skills.library import (
     SkillFile,
     SkillLibrary,
     SkillPathError,
-    load_skill_folder,
 )
 from multi_bot_agentic.skills.tools import (
     LOAD_SKILL,
@@ -47,7 +46,6 @@ __all__ = [
     "SkillSession",
     "SkillTool",
     "SkillToolkit",
-    "load_skill_folder",
     "parse_skill_md",
     "recorded_skills",
 ]

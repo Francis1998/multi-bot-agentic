@@ -73,6 +73,7 @@ from multi_bot_agentic.skills.tools import (
     SkillTool,
     SkillToolkit,
     recorded_skills,
+    withheld_event,
 )
 from multi_bot_agentic.structured_output import (
     CONTRACT_KEY,
@@ -394,7 +395,8 @@ class AgentRunner:
 
         Raises:
             RunExistsError: If the event log already holds events for ``run_id``.
-            SkillError: If a tool-result guardrail blocks a skill's description; nothing was written.
+            SkillError: If a skill is no longer valid on disk or a tool-result guardrail blocks what the catalog
+                says about it; nothing was written.
             RunBusyError: If another live process holds ``run_id``'s lease; nothing was written.
         """
 
@@ -422,14 +424,16 @@ class AgentRunner:
                 created["memory"] = self.memory.describe()
             self._guardrails = self._initial_guardrails
             self._skills = self.skills.session() if self.skills is not None else None
+            catalog_checks = []
             if self._skills is not None:
-                self._check_catalog(selected_run_id, self._skills)
+                catalog_checks = self._check_catalog(selected_run_id, self._skills)
                 created[SKILLS_KEY] = self._skills.describe()
             if self._guardrails:
                 created[GUARDRAILS_KEY] = self._guardrails.to_record()
             self._usage = UsageTotals()
             self._recorded_reads = None
-            self.event_log.append(selected_run_id, state_machine.state, EventType.RUN_CREATED, created)
+            first = (state_machine.state, EventType.RUN_CREATED, created)
+            self.event_log.append_guarded(selected_run_id, [first, *catalog_checks])
             tripped = self._check_input(selected_run_id, state_machine, goal, step=0)
             if tripped is not None:
                 return tripped
@@ -660,18 +664,26 @@ class AgentRunner:
                 output_retries=output_retries,
                 guardrails=self._initial_guardrails,
             )
+            catalog_checks = []
             try:
                 self._skills = self._continued_skills(source_run_id, plan.point.prefix)
                 if self._skills is None and self.skills is not None:
                     self._skills = self.skills.session()
                 self._guardrails = plan.guardrails
                 if self._skills is not None:
-                    self._check_catalog(new_run_id, self._skills)
+                    catalog_checks = self._check_catalog(new_run_id, self._skills)
             except (SkillContinuationError, SkillError) as error:
                 raise ForkError(f"cannot fork run {source_run_id}: {error}") from error
-            return self._start_fork(new_run_id, plan, reset_usage_limits=reset_usage_limits)
+            return self._start_fork(new_run_id, plan, catalog_checks, reset_usage_limits=reset_usage_limits)
 
-    def _start_fork(self, new_run_id: str, plan: ForkPlan, *, reset_usage_limits: bool) -> RunResult:
+    def _start_fork(
+        self,
+        new_run_id: str,
+        plan: ForkPlan,
+        catalog_checks: Sequence[tuple[RunState, EventType, dict[str, Any]]],
+        *,
+        reset_usage_limits: bool,
+    ) -> RunResult:
         """Write a planned fork's first events and run it, while holding its lease."""
 
         lineage = dict(plan.lineage)
@@ -720,7 +732,9 @@ class AgentRunner:
         # The goal's check is written with the starting checkpoint, so the fork never resumes from its own
         # starting state without it (a resume also checks a fork whose starting state was never written).
         evaluation = self._evaluate(INPUT, new_run_id, plan.at_step, plan.goal)
-        checks = [] if evaluation is None else [(RunState.CREATED, EventType.GUARDRAIL_RESULT, evaluation.to_payload())]
+        checks = list(catalog_checks)
+        if evaluation is not None:
+            checks.append((RunState.CREATED, EventType.GUARDRAIL_RESULT, evaluation.to_payload()))
         if evaluation is not None and evaluation.outcome == TRIPPED:
             return self._trip(new_run_id, state_machine, checks, evaluation, steps=plan.at_step)
         self.event_log.append_guarded(
@@ -852,19 +866,27 @@ class AgentRunner:
 
         return self._fail(run_id, state_machine, self.safety_policy.max_steps, "step budget exhausted")
 
-    def _check_catalog(self, run_id: str, session: SkillSession) -> None:
-        """Refuse a skill whose name or description a tool-result guardrail blocks: the model sees both up front.
+    def _check_catalog(self, run_id: str, session: SkillSession) -> list[tuple[RunState, EventType, dict[str, Any]]]:
+        """Check the catalog with the tool-result guardrails: the model sees it, and the log stores it, up front.
+
+        Returns:
+            The ``guardrail_result`` events to write after the catalog.
 
         Raises:
-            SkillError: If one is blocked. It is raised before the catalog is written to the event log.
+            SkillError: If a skill is blocked. It is raised before the catalog is written to the event log.
         """
 
+        checks: list[tuple[RunState, EventType, dict[str, Any]]] = []
         for entry in session.catalog.values():
-            text = f"{entry.name}: {entry.description}"
+            text = f"{entry.name}: {entry.description}\n{entry.version or ''}\n{' '.join(entry.allowed_tools)}".strip()
             evaluation = self._evaluate(TOOL_RESULT, run_id, 0, text, tool=LOAD_SKILL, ok=True, metadata={})
             trip = GuardrailTrip.from_evaluation(evaluation) if evaluation is not None else None
             if trip is not None:
-                raise SkillError(f"guardrail {trip.guardrail} blocks the description of skill {entry.name}")
+                raise SkillError(f"guardrail {trip.guardrail} blocks the front matter of skill {entry.name}")
+            if evaluation is not None:
+                payload = evaluation.to_payload() | {"skill": entry.name}
+                checks.append((RunState.CREATED, EventType.GUARDRAIL_RESULT, payload))
+        return checks
 
     def _continued_skills(self, run_id: str, own_events: Sequence[EventRecord]) -> SkillSession | None:
         """Return the skills ``run_id`` recorded, with the texts it and the runs it was forked from loaded.
@@ -1053,9 +1075,10 @@ class AgentRunner:
                 "resume with the same tools as the run (for example the same --mcp-config)"
             ) from error
         if self._skills is not None and decision.target in SKILL_TOOL_NAMES:
-            blocked = self._skills.blocked(decision.target, decision.payload)
+            blocked = self._skills.prepare(decision.target, decision.payload)
             if blocked is not None:
                 # Refused before the approval is used up, so the call can still run once the skill is back.
+                # Otherwise the text is already read, and the call returns it even if the file changes now.
                 raise ApprovalError(f"cannot run approved interrupt {record.interrupt_id}: {blocked}")
         checks: list[tuple[RunState, EventType, dict[str, Any]]] = []
         if record.decision.args_edited:
@@ -1652,8 +1675,7 @@ class AgentRunner:
                 "content_sha256": content_digest(result.content),
                 "content_chars": len(result.content),
             }
-            skill_event = {name: value for name, value in skill_event.items() if name not in {"content", "error"}}
-            skill_event["withheld"] = dict(payload["withheld"])
+            skill_event = withheld_event(skill_event, payload["withheld"])
         entries = [(state, EventType.SKILL_LOAD, skill_event), (state, EventType.ACTION_RESULT, payload)]
         if evaluation is not None:
             entries.append((state, EventType.GUARDRAIL_RESULT, evaluation.to_payload()))
@@ -1670,7 +1692,11 @@ class AgentRunner:
         """
 
         allowed = self.safety_policy.allowed_tools
-        specs = self.tool_specs if self._skills is None else (*self.tool_specs, *self._skills.specs())
+        specs = self.tool_specs
+        if self._skills is not None:
+            # The run's own catalog replaces a spec passed in ``tool_specs`` under the same name.
+            others = (spec for spec in specs if spec.name not in SKILL_TOOL_NAMES)
+            specs = (*others, *self._skills.specs())
         return tuple(spec for spec in specs if spec.name in allowed and spec.name in self.tools)
 
     def _transition(
