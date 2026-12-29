@@ -142,7 +142,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | `input` | After `run_created` (or a fork's starting checkpoint), before the first step | The goal | `block`, `warn` |
 | `tool_call` | After a `call_tool` decision, before an approval interrupt and before the tool runs; again before an approved call runs when the approver edited its arguments | Every key and value of the arguments, one per line, keys sorted | `block`, `reject_call`, `warn` |
-| `tool_result` | After the tool returned, before its result is recorded or shown to the model | The tool result content (`ok` and `metadata` are in the context too) | `block`, `warn` |
+| `tool_result` | After the tool returned, before its result is recorded or shown to the model; also for each skill on offer before a run with [`--skills`](AGENT_SKILLS_GUIDE.md#permissions-and-safety) starts | The tool result content (`ok` and `metadata` are in the context too) | `block`, `warn` |
 | `output` | On a `finish` decision: after output-schema validation succeeded, before `final_output`/`run_completed` | The final answer (`value` holds the validated JSON document with `--output-schema`) | `block`, `warn` |
 
 **Evaluation.** At each stage the guardrails that apply (their `stages` include it and, at tool stages, their

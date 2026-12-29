@@ -23,5 +23,5 @@ $ multi-bot-agentic compare --event-log runs.sqlite --left notes --right edited
 left: notes (succeeded)
 right: edited (succeeded)
 First divergence: step 2
-step  field    left                                        right
-2     outcome  load_skill ok (release-notes 75d931dff891)  load_skill ok (release-notes 3ef4d3a1557a)
+step  field    left                                                            right
+2     outcome  load_skill ok (release-notes 75d931dff891, files 3342b73563d4)  load_skill ok (release-notes 3ef4d3a1557a, files 3342b73563d4)

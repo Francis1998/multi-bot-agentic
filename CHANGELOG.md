@@ -8,7 +8,8 @@
   `SKILL.md` format. The model sees names and descriptions, loads instructions with `load_skill`, and reads bundled text
   files with `read_skill_file`; nothing is executed and `allowed-tools` grants nothing. `skill_load` events hold the exact
   text with its SHA-256, and `resume` and `fork` reuse it. `skills list` and `skills validate` check folders (exit 1 when
-  a skill is invalid). Example: `examples/skills/release-notes`.
+  a skill is invalid). Symlinks inside a skill are refused, and skills are read from disk on Linux and macOS only.
+  Example: `examples/skills/release-notes`.
 - Security Scan workflow: `pip-audit` and `bandit -r src -ll` on every pull request to `main`, on `main`, and every Monday.
 - Gemini Helium (`gemini-helium`, released 2026-12-18, successor of `gemini-4-hydrogen`) has a built-in price: $1.50
   input / $0.075 cached / $7.50 output per 1M tokens, thinking tokens included in the output. Before, a run with

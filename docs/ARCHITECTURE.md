@@ -292,8 +292,8 @@ See `docs/guides/LONG_TERM_MEMORY_GUIDE.md`.
 
 - `skills/format.py` parses `SKILL.md` (a strict subset of YAML front matter, then Markdown) and checks it against the
   [specification](https://agentskills.io/specification).
-- `skills/library.py` finds skills in the directories it is given, hashes their files, and reads a file only inside its
-  skill's folder.
+- `skills/library.py` finds skills in the directories it is given, hashes their files, and reads each file relative to its
+  open folder without following symlinks, so a read stays inside the skill's folder.
 - `skills/tools.py` (`SkillToolkit`, `SkillSession`) turns `load_skill` and `read_skill_file` calls into tool results and
   `skill_load` events. The catalog is the description of the `load_skill` tool, so a bot scope without it hides the skills.
 - `skills/cli.py` adds `--skills` and the `skills` commands.

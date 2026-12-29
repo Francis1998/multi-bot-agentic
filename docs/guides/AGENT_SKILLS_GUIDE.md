@@ -84,14 +84,17 @@ The lines between the two `---` are YAML front matter. These are the fields of t
 | `metadata` | no | One level of string values. `metadata.version` is shown and recorded as the skill's version |
 | `allowed-tools` | no | Tool names separated by spaces. Shown and recorded here, but it [grants nothing](#permissions-and-safety) |
 
-On 2026-12-24, `skills validate` accepted 18 of the 19 skills in
+On 2026-12-29, `skills validate` accepted 18 of the 19 skills in
 [anthropics/skills](https://github.com/anthropics/skills) and all 44 in the curated and system folders of
 [openai/skills](https://github.com/openai/skills). The one refused, `claude-api`, has a description of 1,068 characters.
 
 This project has no YAML dependency, so it reads a small part of YAML and refuses the rest: plain, single-quoted, and
 double-quoted values, `|` and `>` blocks, comments, and one level under `metadata`. Lists, `{}` and `[]`, anchors,
-tags, duplicate keys, and unknown fields are errors that name the line or field. The most common one is an unquoted
-value with a colon in it, which is invalid YAML too: write `description: "Use when: ..."`.
+tags, an unquoted `null`, duplicate keys, and unknown fields are errors that name the line or field. The most common one
+is an unquoted value with a colon in it, which is invalid YAML too: write `description: "Use when: ..."`.
+
+Control characters and characters that are not displayed (such as Unicode tag characters) are refused in the front
+matter, because they can hide text from the person who reviews the skill. The body is not checked for them.
 
 `skills validate` lists every problem, one line per skill, and exits with 1:
 
@@ -117,21 +120,25 @@ subfolders are skills. Nothing is read from the working directory, a parent dire
 can be repeated. The same skill name in two directories is an error, so one folder can never silently replace another's
 skill. A run with an invalid skill does not start.
 
+**Plain files only.** A skill with a symlink in it is invalid, whatever the link points to, and so is a skill folder that
+is a symlink. The directory you name with `--skills` may be a symlink itself: if an installer linked
+`~/.claude/skills/pdf` to another place, pass that path. Hidden files and folders (names that start with `.`) are left out.
+
 ## Resume and fork
 
-A run records its catalog when it starts: name, description, version, the SHA-256 of `SKILL.md`, and one digest over the
-bundled files. That catalog stays in force for the life of the run and its forks.
+A run records its catalog when it starts: name, description, version, declared tools, the SHA-256 of `SKILL.md`, and one
+digest over the bundled files. That catalog stays in force for the life of the run and its forks.
 
 | The run (or a run it was forked from) ... | `resume` and `fork` use |
 | --- | --- |
 | loaded the text before | The recorded text. The disk is not read, and `--skills` is not needed |
 | did not load it, and the files are unchanged | The files in `--skills DIR` |
-| did not load it, and the files changed | Nothing. The call fails with status `changed` and both digests |
+| did not load it, and the files changed | Nothing. The call fails with status `changed` and says what changed |
 | did not load it, and the files are gone or `--skills` is missing | Nothing. The call fails with status `missing` |
 
 A failed call is a tool result like any other: the model sees the message and can go on without the skill. `resume` and
-`fork` also print a note for each affected skill before they continue. A skill in `--skills DIR` that the run did not
-record is not offered, and gets a note too.
+`fork` also print a note for each affected skill before they continue. A skill that is no longer valid counts as changed:
+it does not stop a recorded run. A skill in `--skills DIR` that the run did not record is not offered, and gets a note too.
 
 If the paused call of a run waiting for approval is such a load, `resume` refuses before it uses up the approval:
 
@@ -141,13 +148,17 @@ note: skill release-notes changed on disk since the run recorded it; loading it 
 error: cannot run approved interrupt int-5c17066d38b7: load_skill changed: skill release-notes changed after the run recorded it (SKILL.md was 75d931dff891, now 3ef4d3a1557a); restore the recorded version, or start a new run to use the new one
 ```
 
+When the check passes, the text it read is the text the approved call returns. An edit made in between changes nothing.
+
 To try an edited skill, start a new run. `compare` then shows the first step that loaded a different version:
 
 ```text
 First divergence: step 2
-step  field    left                                        right
-2     outcome  load_skill ok (release-notes 75d931dff891)  load_skill ok (release-notes 3ef4d3a1557a)
+step  field    left                                                            right
+2     outcome  load_skill ok (release-notes 75d931dff891, files 3342b73563d4)  load_skill ok (release-notes 3ef4d3a1557a, files 3342b73563d4)
 ```
+
+The second digest covers the bundled files, so a run that saw another list of files also counts as different.
 
 A run that started without skills cannot get any on `resume`. Fork it with `--skills DIR` instead.
 
@@ -162,11 +173,21 @@ context and can try to steer the model. These rules limit what that can do:
 - **The two tools obey the usual controls.** `--skills` allows `load_skill` and `read_skill_file` for the run. A bot scope
   that does not list them does not see the skills. `--require-approval load_skill` asks a human first.
 - **Guardrails check the text.** `tool_result` guardrails see everything a `skill_load` event would store, including the
-  front matter. A blocked text is withheld from the model and from the event log. The same guardrails check every
-  description before the run starts, because the model sees descriptions without a tool call.
-- **Reads stay inside the skill's folder.** Absolute paths, `..`, backslashes, and symlinks that lead outside are refused.
-  So are files that are not in the list made at discovery, that changed since then, that are larger than 128 KiB, or that
-  are not UTF-8 text. Hidden files such as `.env` are never listed.
+  front matter and every file name. When one blocks a text, the event keeps only the skill's name, its status, sizes, and
+  digests, so there is nothing else for a trace or diagram to show. The same guardrails check the name, description,
+  version, and declared tools of every skill before the run starts: a `block` stops the run before anything is written,
+  and every other check is recorded as a `guardrail_result` event with a `skill` field.
+- **Reads stay inside the skill's folder.** Absolute paths, `..`, backslashes, and symlinks are refused. So are files that
+  are not in the list made at discovery, that changed since then, that are larger than 128 KiB, or that are not UTF-8
+  text. Hidden files such as `.env` are never listed.
+- **A folder swapped during a read leads nowhere.** Each folder and file is opened relative to its parent, which is
+  already open, and is refused if it is a symlink (`openat` with `O_NOFOLLOW`). This needs Linux or macOS. On other
+  systems, such as Windows, `--skills` and the `skills` commands stop with an error; `resume` and `fork` still work with
+  recorded texts.
+
+What this does not cover: a hard link looks like any other file, so a skill can hold one to a file its author could
+already link to. Someone who can write to the skill's folder can change what a new run reads. Digests only show that a
+run got the same text again.
 
 The event log keeps the loaded text. If a skill contains something private, so does the log.
 
@@ -193,14 +214,16 @@ Every call to one of the two tools adds a `skill_load` event in the same transac
 | --- | --- |
 | `op` | `load` or `read_file` |
 | `skill`, `path`, `version` | What was asked for |
-| `status` | `ok`, `changed`, `missing`, `refused` (path or file not allowed), `unknown` (no such skill), or `invalid` (arguments) |
+| `status` | `ok`, `changed` (also: no longer valid or readable), `missing`, `refused` (path or file not allowed), `unknown` (no such skill), or `invalid` (arguments) |
 | `source` | `disk` or `recorded`. A recorded text names its origin in `recorded_from` (run id and sequence number) |
-| `sha256`, `bytes`, `content` | The exact text. `content` is replaced by `withheld` when a guardrail blocked it |
+| `sha256`, `bytes`, `content` | The exact text. When a guardrail blocked it, `withheld` replaces `content`, `path`, `version`, `files`, and `allowed_tools` |
 | `skill_sha256`, `files_sha256`, `files` | The version of the skill the text belongs to, and its bundled files |
 
 - `report` adds a `skills` entry with the skills on offer and every load.
-- `history` and `compare` show the skill and its digest as the outcome of the step.
-- `trace` adds `multi_bot_agentic.skill.*` attributes (name, version, path, status, source, digest), never the text.
+- `history` and `compare` show the skill and its digests as the outcome of the step.
+- `trace` adds `multi_bot_agentic.skill.*` attributes (name, version, status, source, digest). File names, and the messages
+  of failed calls that quote them, are exported only with `--include-content`. Names and versions are redacted like other
+  text.
 
 ## Python API
 
@@ -229,8 +252,9 @@ for event in event_log.list_events(result.run_id):
         print(event.payload["op"], event.payload["skill"], event.payload["sha256"][:12])
 ```
 
-`SkillLibrary.discover` returns valid and invalid skills. `SkillToolkit` refuses a library with an invalid one. To
-continue a recorded run without the original folders, pass `skills=SkillToolkit.from_events(event_log.list_events(run_id))`.
+`SkillLibrary.discover` returns valid and invalid skills. `SkillToolkit` refuses a library with an invalid one. Every
+`run` reads the directories again, so one toolkit can serve many runs. To continue a recorded run without the original
+folders, pass `skills=SkillToolkit.from_events(event_log.list_events(run_id))`.
 A [delegated specialist](SUBAGENT_DELEGATION_GUIDE.md) gets skills when `skills.adapters()` is in the tool registry and
 its `allowed_tools` names `load_skill`. Its loads are recorded in its own run.
 
@@ -252,9 +276,10 @@ is strict instead, because a run should not depend on a guess about a file.
 
 ## Limits
 
+- Skills are read from disk on Linux and macOS only, and a skill cannot contain symlinks.
 - Names are ASCII only. The reference validator also accepts lowercase letters of other scripts.
-- `SKILL.md` and every file a bot reads: 128 KiB. Files per skill: 500, of which `load_skill` names the first 100. Skills
-  per run: 100. A `max_chars` [guardrail](GUARDRAILS_GUIDE.md) sets a lower limit for the text a model may load.
+- `SKILL.md` and every file a bot reads: 128 KiB. Files and folders per skill: 500, at most 16 folders deep; `load_skill`
+  names the first 100 files. Skills per run: 100. A `max_chars` [guardrail](GUARDRAILS_GUIDE.md) sets a lower limit for the text a model may load.
 - Every description is part of every model call. A hundred long descriptions cost tokens each time.
 - A user cannot force a skill with a command such as `/release-notes`. Name the skill in the goal, and the model decides.
 - Skill text is not protected from anything that shortens the context later. The runner itself sends all observations.
@@ -267,6 +292,7 @@ is strict instead, because a run should not depend on a guess about a file.
 | --- | --- |
 | `no skills in DIR: ...` | Point `--skills` at the skill folder or at its parent. Deeper folders are not searched |
 | `name 'x' must match its folder name 'y'` | Rename one of them |
+| `... is a symlink ...` | Replace the link with a copy of the file. For a linked skill folder, name it with `--skills` directly |
 | `unknown field(s) model ...` | The field belongs to one product, not to the format. Move it under `metadata` or remove it |
 | `skill 'x' was already found in ...` | Two directories hold a skill with this name. Pass only one |
 | `requested tool is not allowlisted: load_skill` in a decision | The run has no `--skills`, or the active bot's scope does not list `load_skill` |
@@ -281,7 +307,7 @@ rendered from it:
 
 ```bash
 python scripts/render_terminal_gif.py assets/demo/agent-skills.txt assets/demo/agent-skills.gif \
-  --columns 112 --rows 32 --title "multi-bot-agentic: Agent Skills"
+  --columns 144 --rows 32 --title "multi-bot-agentic: Agent Skills"
 ```
 
 ## Related
