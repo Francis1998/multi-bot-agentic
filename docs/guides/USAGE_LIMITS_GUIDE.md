@@ -385,7 +385,7 @@ and the CLI may omit unfinished [background work](https://code.claude.com/docs/e
 
 ## Price table
 
-USD per 1M tokens at the Standard tier, verified on 2026-12-24. Only model ids the adapters document are listed:
+USD per 1M tokens at the Standard tier, verified on 2026-12-24 unless a row gives a later date. Only model ids the adapters document are listed:
 
 | Model | Input | Cached input | Output | Notes | Source |
 | --- | --- | --- | --- | --- | --- |
