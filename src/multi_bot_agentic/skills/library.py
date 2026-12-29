@@ -197,17 +197,15 @@ class SkillLibrary:
                 raise SkillError(_TOO_MANY_SKILLS)
         return cls(roots, dict(sorted(found.items())), tuple(invalid), tuple(ignored))
 
-    def reread(self, name: str) -> tuple[Skill | InvalidSkill, ...]:
-        """Read every copy of one skill as it is on disk now, in the order of the directories."""
+    def reread(self, name: str) -> Iterator[Skill | InvalidSkill]:
+        """Read the copies of one skill as they are on disk now, one at a time, in the order of the directories."""
 
-        copies: list[Skill | InvalidSkill] = []
         for root in self.directories:
             try:
                 items = _search(root, only=name)
             except SkillError:
                 continue
-            copies += (item for item in items if not isinstance(item, Path))
-        return tuple(copies)
+            yield from (item for item in items if not isinstance(item, Path))
 
     def read_file(self, name: str, path: str, *, sha256: str | None = None) -> bytes:
         """Read one bundled file of a skill as it is on disk now.

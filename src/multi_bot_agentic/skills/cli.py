@@ -59,10 +59,13 @@ def open_skills(args: argparse.Namespace) -> SkillToolkit | None:
     return SkillToolkit(SkillLibrary.discover(args.skills)) if args.skills else None
 
 
-def continue_skills(args: argparse.Namespace, event_log_path: Path, run_id: str) -> SkillToolkit | None:
+def continue_skills(
+    args: argparse.Namespace, event_log_path: Path, run_id: str
+) -> tuple[SkillToolkit | None, list[str]]:
     """Return the skills of a run that ``resume`` or ``fork`` continues: its recorded ones, else ``--skills``.
 
-    Prints one note per skill that can no longer be loaded (changed or missing on disk) or is not in the catalog.
+    Also returns the notes for the user (see :func:`skill_notes`). They hold skill names, so a fork, which can have
+    stricter guardrails than its source, prints them only after its guardrails accepted the catalog.
 
     Raises:
         SkillError: If a ``--skills`` directory cannot be used, or it holds an invalid skill and the run
@@ -76,10 +79,9 @@ def continue_skills(args: argparse.Namespace, event_log_path: Path, run_id: str)
         events = event_log.list_events(run_id)
         toolkit = SkillToolkit.from_events(events, library)
         record = recorded_skills(events)
-        if toolkit is not None and record is not None:
-            for note in skill_notes(toolkit.continued(record, skill_history(event_log, run_id), events)):
-                print(f"note: {note}", file=sys.stderr)
-        return toolkit
+        if toolkit is None or record is None:
+            return toolkit, []
+        return toolkit, skill_notes(toolkit.continued(record, skill_history(event_log, run_id), events))
     finally:
         event_log.close()
 
@@ -124,13 +126,16 @@ def library_to_dict(library: SkillLibrary) -> dict[str, Any]:
 
 
 def skill_notes(session: SkillSession) -> list[str]:
-    """Return what ``resume`` and ``fork`` tell the user: skills that can no longer be loaded, or that are new."""
+    """Return what ``resume`` and ``fork`` tell the user: recorded skills that can no longer be loaded, and new ones.
 
-    notes = [
-        f"skill {name} is not one of the skills the run recorded, so it is not offered (a new run can use it)"
-        for name in (session.library.skills if session.library is not None else ())
-        if name not in session.catalog
-    ]
+    New ones are only counted: no guardrail has checked their names.
+    """
+
+    found = session.library.skills if session.library is not None else {}
+    new = len(found.keys() - session.catalog.keys())
+    notes = []
+    if new:
+        notes.append(f"{_quantity(new, 'skill')} in --skills not recorded by the run and not offered (use a new run)")
     for name in session.catalog:
         source = session.text_source(name)
         if source == "changed":

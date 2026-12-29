@@ -344,6 +344,24 @@ def test_an_intact_skill_is_found_behind_another_entry_with_its_name(tmp_path: P
         session.note(EventRecord("r", number, "", "skill_load", "", outcome.event))
 
 
+def test_later_copies_of_a_skill_are_read_only_when_needed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    toolkit, folder = _toolkit(tmp_path)
+    later = _skill(tmp_path / "later").parent
+    library = SkillLibrary((folder.parent, later), {})
+    session = SkillSession(list(toolkit.session().catalog.values()), library)
+    listed: list[Any] = []
+    real_open = os.open
+
+    def recording_open(path: Any, *args: Any, **kwargs: Any) -> int:
+        listed.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    assert session.call("load_skill", {"name": "notes"}).result.ok
+    assert folder.parent in listed
+    assert later not in listed
+
+
 def test_a_file_swapped_after_discovery_is_not_returned(tmp_path: Path) -> None:
     toolkit, folder = _toolkit(tmp_path)
     toolkit.call("load_skill", {"name": "notes"})

@@ -1044,7 +1044,9 @@ def resume_command(args: argparse.Namespace) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
     try:
-        skills = continue_skills(args, config.event_log, args.run_id)
+        skills, skill_notes = continue_skills(args, config.event_log, args.run_id)
+        for note in skill_notes:
+            print(f"note: {note}", file=sys.stderr)
         bots = load_bot_registry(args.bots) if args.bots is not None else {}
         toolset = start_mcp_toolset(args.mcp_config)
     except (BotRegistryError, McpConfigError, McpStartupError, SkillError, SkillContinuationError) as error:
@@ -1750,7 +1752,7 @@ def fork_command(args: argparse.Namespace) -> int:
         check_output_not_memory(args.output_file, args)
         output_schema = OutputSchema.load(args.output_schema) if args.output_schema is not None else None
         prices = config.price_table()
-        skills = continue_skills(args, path, args.run_id)
+        skills, skill_notes = continue_skills(args, path, args.run_id)
     except (BotRegistryError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -1790,9 +1792,11 @@ def fork_command(args: argparse.Namespace) -> int:
                 raise ValueError(f"run {args.run_id} has no output schema, so --output-file needs --output-schema PATH")
             provider = build_llm_adapter(config.provider)
             fallbacks = build_fallback_adapters(config.provider, args.fallback_provider)
-            offered = skills.session() if skills is not None and args.dry_run else None
+            offered = skills.session() if skills is not None else None
             if offered is not None:
                 check_catalog(offered, plan.guardrails, run_id=args.new_run_id, bot=plan.bot)
+            for note in skill_notes:
+                print(f"note: {note}", file=diagnostics)
         except ValueError as error:
             return _report_fork_error(error, diagnostics)
         if args.dry_run:

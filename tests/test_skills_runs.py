@@ -185,7 +185,7 @@ def test_a_guardrail_checks_a_description_as_the_model_sees_it(log: SQLiteEventL
     text = '---\nname: notes\ndescription: "drop\\ttable"\n---\nBody\n'
     (skills_dir / "notes" / "SKILL.md").write_text(text)
     # The first pattern matches the collapsed line in the tool description, the second only the stored text.
-    for pattern in ("drop table", "drop\ttable"):
+    for pattern in ("drop table", "drop\ttable", "(?m)^  - notes: drop table$", "^drop\ttable$"):
         with pytest.raises(SkillError, match="guardrail deny blocks"):
             _runner(log, skills_dir, _Scripted(), guardrails=_deny(pattern)).run(GOAL, run_id="r")
     assert log.list_events("r") == []
@@ -197,6 +197,18 @@ def test_a_guardrail_checks_the_original_file_and_the_shown_text(log: SQLiteEven
         runner = _runner(log, skills_dir, _Scripted("TOOL:load_skill:notes"), guardrails=_deny(pattern))
         assert runner.run(GOAL, run_id=run_id).state is RunState.GUARDRAIL_TRIPPED
         assert "PRIVATE plan" not in json.dumps([event.payload for event in log.list_events(run_id)])
+
+
+def test_an_anchored_pattern_applies_to_each_stored_value(log: SQLiteEventLog, skills_dir: Path) -> None:
+    _write(skills_dir / "notes", BODY, front="metadata:\n  version: v7\nallowed-tools: echo shell\n")
+    (skills_dir / "notes" / "secret.txt").touch()
+    for pattern in ("^v7$", "^shell$"):
+        with pytest.raises(SkillError, match="guardrail deny blocks"):
+            _runner(log, skills_dir, _Scripted(), guardrails=_deny(pattern)).run(GOAL, run_id="r")
+    script = _Scripted("TOOL:load_skill:notes")
+    result = _runner(log, skills_dir, script, guardrails=_deny(r"^secret\.txt$")).run(GOAL, run_id="r")
+    assert result.state is RunState.GUARDRAIL_TRIPPED
+    assert "secret.txt" not in json.dumps([event.payload for event in log.list_events("r")[1:]])
 
 
 def test_a_length_limit_applies_to_each_text_of_a_load(log: SQLiteEventLog, skills_dir: Path) -> None:
@@ -592,7 +604,7 @@ def test_cli_run_replay_report_compare_and_fork(
     (skills_dir / "late").mkdir()
     _write(skills_dir / "late", "Added later.")
     code, _, err = _cli(capsys, *fork, "with-dir", "--skills", str(skills_dir))
-    assert (code, "note: skill late is not one of the skills the run recorded" in err) == (0, True)
+    assert (code, "note: 1 skill in --skills not recorded by the run" in err) == (0, True)
     shutil.rmtree(skills_dir / "late")
     _cli(capsys, *run, "--run-id", "two")
     assert compare_runs(path, "one", "forked").equal
@@ -615,6 +627,28 @@ def test_cli_fork_dry_run_checks_the_catalog(
     assert (code, out) == (2, "")
     assert "guardrail deny blocks the front matter of skill 1 of 1" in err
     assert "two" not in _cli(capsys, "report", *log)[1]
+
+
+def test_cli_fork_prints_no_skill_name_before_its_guardrails_accept_it(
+    tmp_path: Path, skills_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = ("--event-log", str(tmp_path / "cli.sqlite"))
+    config = tmp_path / "guardrails.json"
+    config.write_text(json.dumps({"guardrails": _guard("secrets").describe()}))
+    recorded, new = "sk-proj-" + "a" * 20, "sk-proj-" + "b" * 20
+    (skills_dir / recorded).mkdir()
+    _write(skills_dir / recorded, BODY)
+    run = ("run", "--goal", "Plan", "--provider", "fake", *log, "--run-id", "one", "--skills", str(skills_dir))
+    assert _cli(capsys, *run)[0] == 0
+    (skills_dir / recorded).rename(skills_dir / new)
+    _write(skills_dir / new, BODY)
+    fork = ("fork", *log, "--run-id", "one", "--at-step", "0", "--new-run-id", "two", "--provider", "fake")
+    for extra in ((), ("--dry-run",)):
+        code, out, err = _cli(capsys, *fork, "--skills", str(skills_dir), "--guardrails", str(config), *extra)
+        assert (code, out, "no-secrets blocks" in err) == (2, "", True)
+        assert not [name for name in (recorded, new) if name in err]
+    code, _, err = _cli(capsys, *fork, "--skills", str(skills_dir), "--dry-run")
+    assert (code, recorded in err, new in err) == (0, True, False)
 
 
 def test_cli_reports_invalid_skills_with_useful_exit_codes(

@@ -140,8 +140,9 @@ digest over the bundled files. That catalog stays in force for the life of the r
 | did not load it, and the files are gone or `--skills` is missing | Nothing. The call fails with status `missing` |
 
 A failed call is a tool result like any other: the model sees the message and can go on without the skill. `resume` and
-`fork` also print a note for each affected skill before they continue. A skill that is no longer valid counts as changed:
-it does not stop a recorded run. A skill in `--skills DIR` that the run did not record is not offered, and gets a note too.
+`fork` also print a note for each affected skill; `fork` does so once its guardrails accepted the skills. A skill that is no
+longer valid counts as changed: it does not stop a recorded run. Skills in `--skills DIR` that the run did not record are
+not offered, and a note says how many there are.
 
 If the paused call of a run waiting for approval is such a load, `resume` refuses before it uses up the approval:
 
@@ -176,12 +177,14 @@ context and can try to steer the model. These rules limit what that can do:
 - **The two tools obey the usual controls.** `--skills` allows `load_skill` and `read_skill_file` for the run. A bot scope
   that does not list them does not see the skills. `--require-approval load_skill` asks a human first.
 - **Guardrails check the text.** `tool_result` guardrails see the result the model would get, the original file, and
-  everything else a `skill_load` event would store, including every file name. Each of these texts is checked on its own,
-  so a `max_chars` limit applies to each and not to their sum. When one blocks a text, the event keeps only the skill's name, its status, sizes, and
-  digests, so there is nothing else for a trace or diagram to show. The same guardrails check the name, description,
-  version, and declared tools of every skill before a run or fork starts, and in `fork --dry-run`. A `block` stops it
-  before anything is written. The message gives the skill's position in `skills list`, not its name, because the name can
-  be what was blocked. Every other check is recorded as a `guardrail_result` event with a `skill` field.
+  everything else a `skill_load` event would store, including every file name. Each of these texts is checked on its
+  own, so an anchored pattern such as `^secret\.txt$` matches a file name, and a `max_chars` limit applies to each text
+  and not to their sum. A custom guardrail therefore runs once per text, so once per bundled file as well. When one
+  blocks a text, the event keeps only the skill's name, its status, sizes, and digests, so there is nothing else for a
+  trace or diagram to show. The same guardrails check the name, description, version, and declared tools of every skill
+  before a run or fork starts, and in `fork --dry-run`. A `block` stops it before anything is written. The message gives
+  the skill's position in `skills list`, not its name, because the name can be what was blocked. Every other check is
+  recorded as a `guardrail_result` event with a `skill` field.
 - **Reads stay inside the skill's folder.** Absolute paths, `..`, backslashes, and symlinks are refused. So are files that
   are not in the list made at discovery, that changed since then, that are larger than 128 KiB, or that are not UTF-8
   text. Hidden files such as `.env` are never listed.

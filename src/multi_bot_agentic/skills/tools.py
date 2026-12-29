@@ -128,16 +128,17 @@ class SkillEntry:
         )
 
     @property
-    def summary(self) -> str:
+    def line(self) -> str:
         """Return the line that tells the model about the skill."""
 
-        return f"{self.name}: {' '.join(self.description.split())}"
+        return f"  - {self.name}: {' '.join(self.description.split())}"
 
     @property
     def texts(self) -> tuple[str, ...]:
-        """Return what the guardrails check: the line the model sees, and the author's text the event log stores."""
+        """Return each text the guardrails check: the line the model sees, and every author's text the log stores."""
 
-        return self.summary, "\n".join([self.name, self.description, self.version or "", " ".join(self.allowed_tools)])
+        stored = (self.name, self.description, self.version, *self.allowed_tools)
+        return self.line, *(text for text in stored if text)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the entry as recorded in the event log."""
@@ -184,8 +185,8 @@ class SkillOutcome:
     Attributes:
         result: What the model sees, with a compact ``metadata["skill"]`` summary.
         event: Payload of the ``skill_load`` event: the request, its status, digests, and the exact text.
-        guarded: Texts the tool-result guardrails check, one by one: what the model sees, the original text the
-            event stores, and the other author's text it stores. Each is checked as it is stored or shown, so a
+        guarded: Texts the tool-result guardrails check, one by one: what the model sees, and every value with
+            other people's text that the event stores. Each is checked as it is shown or stored, so an anchored
             pattern or a length limit applies to it and not to a mix.
     """
 
@@ -223,7 +224,7 @@ class SkillSession:
         """Return the two tool specs; the description of ``load_skill`` is the skill catalog."""
 
         lines = ["Load the full instructions of one skill when the task matches its description. Skills:"]
-        lines += [f"  - {entry.summary}" for entry in self.catalog.values()]
+        lines += [entry.line for entry in self.catalog.values()]
         lines.append("  Pass one of these names.")
         name = {"type": "string", "description": "skill name", "enum": list(self.catalog)}
         return (
@@ -442,9 +443,8 @@ class SkillSession:
     def _on_disk(self, entry: SkillEntry) -> Skill | tuple[str, str]:
         """Return the skill on disk when it is still the recorded one, else the status and the reason."""
 
-        copies = self.library.reread(entry.name) if self.library is not None else ()
         reasons = []
-        for copy in copies:
+        for copy in self.library.reread(entry.name) if self.library is not None else ():
             if isinstance(copy, InvalidSkill):
                 reasons.append(f"it is no longer valid: {copy.reason}")
                 continue
@@ -823,12 +823,11 @@ def _failed(tool: str, base: dict[str, Any], status: str, message: str) -> Skill
 
 
 def _guarded_texts(content: str, event: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return a result, the original text its event stores, and the other text its event stores."""
+    """Return a result and each other text its event stores, without repeats."""
 
-    paths = (str(item["path"]) for item in event.get("files") or ())
-    tools = " ".join(event.get("allowed_tools") or ())
-    other = "\n".join(filter(None, [event.get("error"), event.get("path"), event.get("version"), tools, *paths]))
-    return tuple(text for text in (content, event.get("content"), other) if text)
+    stored = [event.get(name) for name in ("content", "error", "path", "version")]
+    stored += [*(event.get("allowed_tools") or ()), *(item["path"] for item in event.get("files") or ())]
+    return tuple(dict.fromkeys([content, *(str(text) for text in stored if text)]))
 
 
 def _is_withheld(event: EventRecord) -> bool:
