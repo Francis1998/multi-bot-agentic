@@ -80,11 +80,19 @@ classified by the type of the error and its HTTP status, never by the text of th
 | HTTP 401 and 403 (bad key, no access) | `http_error` | the status | The run fails |
 | Redirect (3xx), which the adapters refuse to follow | `http_error` | the status | The run fails |
 | TLS certificate that does not verify | `tls_verification` | - | The run fails |
-| HTTP 200 with an unusable answer (no text, not JSON), other errors | `other` | - | The run fails |
+| HTTP 200 with an unusable answer (no text, not JSON) | `other` | - | The run fails |
+| Local errors (permission denied, too many open files) and all others, such as a proxy that refuses the connection | `other` | - | The run fails |
 
 A failure in the lower half says that the request, the credentials, or the configuration is wrong. Another provider
-might answer anyway, and you would not learn about it, so the run fails with the same message as without fallback
-providers.
+might answer anyway, and you would not learn about it, so the run fails:
+
+```json
+{"state":"failed","answer":"provider fake failed: HTTP Error 401; not sent to another provider"}
+```
+
+In a run with fallback providers, this reason holds the provider, the kind of failure, and the status only. The
+provider's own message is not recorded, because it can repeat the prompt, and `trace` exports the reason by default.
+To see the message, repeat the call without `--fallback-provider`: such a run records it, as it did before.
 
 These never cause a fallback either, because they are decisions of the runner and not failures of a provider:
 
@@ -95,7 +103,9 @@ These never cause a fallback either, because they are decisions of the runner an
 
 Claude Code is a local command, so its failures are read from its JSON result: with
 `--output-format json` in `CLAUDE_CODE_COMMAND`, the HTTP status of the API error (`api_error_status`) is used as in
-the table. Without JSON output, only a timeout of the command moves to the next provider.
+the table. Without JSON output, only a timeout of the command moves to the next provider. If the command printed its
+complete JSON result and then hung until the timeout, that result still counts: its cost is recorded, and an HTTP
+status in it decides instead of the timeout.
 
 When every provider failed, the run fails and the reason names each one:
 
@@ -146,7 +156,9 @@ Its payload:
 | `next_provider` | Provider tried next, unless a limit or a cancellation stops the run first. `null` when the run fails here |
 | `totals` | Running usage totals after the attempt |
 
-The event never holds the prompt, the provider's error message, or a key. The `action_result` of the answer names
+The event never holds the prompt, the provider's error message, or a key. When the run fails with this attempt, the
+event and the end of the run are written in one transaction, so a crash cannot leave a run that `resume` would send to
+the same provider again. The `action_result` of the answer names
 the provider and the attempt, and the `llm_usage` event of the answer names provider and model:
 
 ```json
@@ -226,7 +238,7 @@ A fork records its own chain in its `run_forked` event. If it differs from the s
 ```
 
 `providers` is the chain the run was started (or forked) with. A chain given to a later `resume` is not recorded, but
-its attempts and answers are.
+its attempts and answers are. `answered_by` also counts the answers of a `resume` without fallback providers.
 
 `usage.by_model` has one row per provider and model. A provider that only failed has requests, and `null` tokens and
 cost unless it reported some.
@@ -267,8 +279,8 @@ it receives, in order:
 
 Both ask for the tool named in `MULTIBOT_FAKE_TOOL` (default `checklist`).
 
-An entry is `ok`, `timeout`, `connection`, or an HTTP status from 400 to 599. `+billed` after a failure (`529+billed`)
-makes the failed attempt report usage. Calls after the last entry succeed. An invalid entry is refused before the run
+An entry is `ok`, `timeout`, `connection`, or an HTTP status from 400 to 599. `+billed` after a timeout or a status
+(`529+billed`) makes the failed attempt report usage. Calls after the last entry succeed. An invalid entry is refused before the run
 starts. A new process, for example a `resume`, starts the script again. `timeout` fails at once and does not wait.
 
 The scripted failures raise the same exception types as the real adapters, so they take the same path through the
@@ -300,9 +312,10 @@ print(result.state.value, result.usage.requests, [str(attempt) for attempt in ru
 Two providers with the same `provider_name` are refused, because the event log could not tell them apart.
 
 An adapter of your own takes part when it raises `TimeoutError`, `ConnectionError`, `urllib.error.HTTPError`, or
-`multi_bot_agentic.llm.base.ProviderCallError(message, status=503)` (or `timed_out=True`). Raise `BilledCallError`,
-which takes the same two arguments, when the provider reported usage for the failed call. Any other exception stops
-the run.
+`multi_bot_agentic.llm.base.ProviderCallError(message, status=503)` (or `timed_out=True`; a status wins). Raise `BilledCallError`,
+which takes the same two arguments, when the provider reported usage for the failed call. Any other `OSError`,
+`RuntimeError`, or `ValueError` fails the run, and every other exception propagates to the caller, as without fallback
+providers.
 
 ## Compared with other projects
 

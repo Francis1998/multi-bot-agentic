@@ -81,16 +81,17 @@ def classify_error(error: BaseException) -> CallFailure:
     """
 
     if isinstance(error, ProviderCallError):
-        if error.timed_out:
-            return CallFailure(TIMEOUT, retryable=True)
-        return CallFailure(OTHER) if error.status is None else _http_failure(error.status)
+        if error.status is not None:
+            return _http_failure(error.status)
+        return CallFailure(TIMEOUT, retryable=True) if error.timed_out else CallFailure(OTHER)
     if isinstance(error, HTTPError):
         return _http_failure(error.code)
     if isinstance(error, URLError):
-        # urllib wraps every error of opening the connection; a string reason is a bad URL.
-        if not isinstance(error.reason, OSError):
-            return CallFailure(OTHER)
-        return _transport_failure(error.reason) or CallFailure(CONNECTION_ERROR, retryable=True)
+        # urllib wraps every error of opening the connection, local ones included; a string reason is a bad URL.
+        reason = error.reason
+        if isinstance(reason, HTTPError):
+            return _http_failure(reason.code)
+        return (_transport_failure(reason) if isinstance(reason, OSError) else None) or CallFailure(OTHER)
     return _transport_failure(error) or CallFailure(OTHER)
 
 
@@ -123,12 +124,21 @@ class FailedAttempt:
         return f"{self.provider} ({self.failure.label})"
 
 
-class AllProvidersFailedError(RuntimeError):
-    """Raised when the primary and every fallback provider failed one model call."""
+def failure_reason(attempts: Sequence[FailedAttempt]) -> str:
+    """Return the failure reason of a run whose model call no provider answered, without provider text.
 
-    def __init__(self, attempts: Sequence[FailedAttempt]) -> None:
-        super().__init__(f"{ALL_FAILED}: {', '.join(str(attempt) for attempt in attempts)}")
-        self.attempts = tuple(attempts)
+    Args:
+        attempts: The call's failed attempts, in order. The last one either was not retryable or was the
+            last provider's.
+    """
+
+    last = attempts[-1]
+    if last.failure.retryable:
+        return f"{ALL_FAILED}: {', '.join(str(attempt) for attempt in attempts)}"
+    # Trace exports read the status of a failed run from "HTTP Error NNN", as urllib words it.
+    status = last.failure.status
+    label = last.failure.label if status is None else f"HTTP Error {status}"
+    return f"provider {last.provider} failed: {label}; not sent to another provider"
 
 
 def recorded_fallback_providers(events: Iterable[EventRecord]) -> tuple[str, ...]:
@@ -161,6 +171,8 @@ def fallback_summary(events: Sequence[EventRecord], *, inherited_through_seq: in
     providers = recorded_fallback_providers(events)
     failed: list[dict[str, Any]] = []
     answers: dict[str, int] = {}
+    attributed = False
+    target: Any = None
     for event in events:
         if event.seq <= inherited_through_seq:
             continue
@@ -169,10 +181,14 @@ def fallback_summary(events: Sequence[EventRecord], *, inherited_through_seq: in
             keys = ("step", "attempt", "provider", "model", "error_class", "status", "usage_reported", "next_provider")
             failed.append({"seq": event.seq, **{key: payload.get(key) for key in keys}})
         elif event.event_type == EventType.ACTION_RESULT.value and payload.get("kind") == "llm":
-            provider = payload.get("provider")
+            # A resume without fallback providers records no provider here: the call's target answered.
+            attributed = attributed or "provider" in payload
+            provider = payload.get("provider", target)
             if isinstance(provider, str):
                 answers[provider] = answers.get(provider, 0) + 1
-    if not (providers or failed or answers):
+        elif event.event_type == EventType.ACTION_REQUESTED.value and payload.get("action") == "call_llm":
+            target = payload.get("target")
+    if not (providers or failed or attributed):
         return None
     return {
         "providers": list(providers),

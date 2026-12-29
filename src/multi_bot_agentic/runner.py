@@ -50,10 +50,10 @@ from multi_bot_agentic.lifecycle import InvalidTransitionError, RunStateMachine
 from multi_bot_agentic.llm.base import BilledCallError, LLMAdapter
 from multi_bot_agentic.llm.fallback import (
     FALLBACK_KEY,
-    AllProvidersFailedError,
     CallFailure,
     FailedAttempt,
     classify_error,
+    failure_reason,
 )
 from multi_bot_agentic.memory.tools import MemoryCallContext, MemoryTool, MemoryToolkit, RecordedReads, guarded_text
 from multi_bot_agentic.models import (
@@ -192,6 +192,19 @@ class _ModelCallHaltedError(Exception):
     def __init__(self, breach: LimitBreach | None) -> None:
         super().__init__("model call halted before the next provider")
         self.breach = breach
+
+
+class _ModelCallFailedError(Exception):
+    """No provider of the fallback chain answered: the run loop fails the run with ``entries`` written first.
+
+    ``reason`` names providers, error classes, and statuses only. The provider's own message is not recorded: it
+    can repeat the prompt, and a run's failure reason is part of its default trace export.
+    """
+
+    def __init__(self, reason: str, entries: list[tuple[RunState, EventType, dict[str, Any]]]) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.entries = entries
 
 
 # Event types that end a run, mapped to the terminal state they record.
@@ -884,6 +897,9 @@ class AgentRunner:
                         if halted.breach is None:
                             return self._cancel(run_id, state_machine, step, "cancellation requested")
                         return self._stop_for_usage(run_id, state_machine, goal, observations, step, halted.breach)
+                    except _ModelCallFailedError as failed:
+                        max_steps = self.safety_policy.max_steps
+                        return self._fail(run_id, state_machine, max_steps, failed.reason, entries=failed.entries)
                 observations = (*observations, new_observation)
                 if decision.action == "call_llm":
                     breach = self.safety_policy.usage_limits.check(self._usage, AFTER_CALL)
@@ -1384,6 +1400,7 @@ class AgentRunner:
         Raises:
             _TripwireError: If a tool-result guardrail blocked the tool's result (nothing was written yet).
             _ModelCallHaltedError: If a usage limit or a cancellation stopped the call before its next provider.
+            _ModelCallFailedError: If no provider of a run with fallback providers answered.
         """
 
         requested = self.event_log.append(run_id, state, EventType.ACTION_REQUESTED, decision.to_dict())
@@ -1429,12 +1446,12 @@ class AgentRunner:
 
         Raises:
             _ModelCallHaltedError: If a usage limit or a cancellation applies before the next attempt.
-            AllProvidersFailedError: If every provider failed with a retryable failure.
+            _ModelCallFailedError: If a provider failed with a failure that is not retryable, or the last
+                provider failed. A run without fallback providers raises the provider's own error instead.
         """
 
         providers = (self.provider, *self.fallback_providers)
         failed: list[FailedAttempt] = []
-        cause: Exception | None = None
         for attempt, provider in enumerate(providers, start=1):
             if failed:
                 if self.safety_policy.is_cancelled():
@@ -1444,21 +1461,25 @@ class AgentRunner:
                     raise _ModelCallHaltedError(breach)
             try:
                 output = provider.complete(request, timeout_seconds=self.safety_policy.timeout_seconds)
-            except Exception as error:
+            except (OSError, RuntimeError, ValueError) as error:
                 failure = classify_error(error)
                 following = providers[attempt].provider_name if failure.retryable and attempt < len(providers) else None
-                self._record_failed_attempt(run_id, state, provider, error, failure, step, attempt, following)
-                if not self.fallback_providers or not failure.retryable:
-                    raise
+                entries = self._failed_attempt_entries(state, provider, error, failure, step, attempt, following)
                 failed.append(FailedAttempt(provider.provider_name, failure))
-                cause = error
+                if self.fallback_providers and following is None:
+                    # Written together with the end of the run, so a crash never leaves a failure that must
+                    # stop the run in a run that can be resumed.
+                    raise _ModelCallFailedError(failure_reason(failed), entries) from error
+                if entries:
+                    self.event_log.append_guarded(run_id, entries)
+                if following is None:
+                    raise
                 continue
             return output, ({"provider": provider.provider_name, "attempt": attempt} if self.fallback_providers else {})
-        raise AllProvidersFailedError(failed) from cause
+        raise AssertionError("unreachable: the last failed attempt raises")
 
-    def _record_failed_attempt(
+    def _failed_attempt_entries(
         self,
-        run_id: str,
         state: RunState,
         provider: LLMAdapter,
         error: Exception,
@@ -1466,12 +1487,12 @@ class AgentRunner:
         step: int,
         attempt: int,
         next_provider: str | None,
-    ) -> None:
-        """Count a failed model call and record it, without its message.
+    ) -> list[tuple[RunState, EventType, dict[str, Any]]]:
+        """Count a failed model call and return the events that record it, without its message.
 
         A call whose provider reported usage gets its ``llm_usage`` event. A run with fallback providers
-        also records the ``llm_attempt_failed`` event, in the same transaction, so a process that dies here
-        never leaves the attempt counted twice or not at all.
+        also records the ``llm_attempt_failed`` event. The caller writes them in one transaction, so a process
+        that dies here never leaves the attempt counted twice or half recorded.
         """
 
         entries: list[tuple[RunState, EventType, dict[str, Any]]] = []
@@ -1505,8 +1526,7 @@ class AgentRunner:
                 "totals": self._usage.to_dict(),
             }
             entries.append((state, EventType.LLM_ATTEMPT_FAILED, payload))
-        if entries:
-            self.event_log.append_guarded(run_id, entries)
+        return entries
 
     def _record_usage(self, run_id: str, state: RunState, output: ModelOutput) -> None:
         """Record an ``llm_usage`` event for one answered model call (see :meth:`_count_usage`)."""
@@ -2214,6 +2234,8 @@ class AgentRunner:
         state_machine: RunStateMachine,
         steps: int,
         reason: str,
+        *,
+        entries: Sequence[tuple[RunState, EventType, dict[str, Any]]] = (),
     ) -> RunResult:
         """Mark a run as failed.
 
@@ -2222,11 +2244,23 @@ class AgentRunner:
             state_machine: Run state machine.
             steps: Step count.
             reason: Failure reason.
+            entries: Events that must not be recorded without the end of the run: they, the transition, and
+                the ``run_failed`` event are one transaction.
 
         Returns:
             Failed run result.
         """
 
+        if entries:
+            previous, current = RunStateMachine(state_machine.state).transition_to(RunState.FAILED)
+            transition = {"from": previous.value, "to": current.value}
+            end = {"reason": reason, "steps": steps}
+            self.event_log.append_guarded(
+                run_id,
+                [*entries, (current, EventType.STATE_TRANSITION, transition), (current, EventType.RUN_FAILED, end)],
+            )
+            state_machine.transition_to(RunState.FAILED)
+            return RunResult(run_id=run_id, state=state_machine.state, answer=reason, steps=steps, usage=self._usage)
         if not state_machine.is_terminal():
             self._transition(run_id, state_machine, RunState.FAILED)
         self.event_log.append(

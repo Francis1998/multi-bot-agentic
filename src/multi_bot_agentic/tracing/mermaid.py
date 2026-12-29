@@ -211,7 +211,7 @@ class _MermaidRenderer:
     def _model(self, call: ModelCall) -> _Participant:
         """Return the participant of a model call: its bot, the run's provider, or its fallback provider."""
 
-        if call.agent is not None or call.attempt is None or call.provider == self.timeline.provider:
+        if call.agent is not None or not self.timeline.has_fallbacks or call.provider == self.timeline.provider:
             return self._agent(call.agent)
         alias = f"F{len(self.fallbacks) + 1}"
         return self.fallbacks.setdefault(call.provider, _Participant(alias, f"LLM {call.provider}"))
@@ -232,7 +232,7 @@ class _MermaidRenderer:
         """Return the request and reply arrows of a provider call."""
 
         agent = self._model(call).alias
-        asked = "call_llm" if call.attempt is None else f"call_llm {call.provider}"
+        asked = f"call_llm {call.provider}" if self.timeline.has_fallbacks else "call_llm"
         lines = [self._arrow("O", "->>", agent, f"{asked} ({call.decision.rule_id})")]
         if call.output is not None:
             kind, target = model_directive(call.output)

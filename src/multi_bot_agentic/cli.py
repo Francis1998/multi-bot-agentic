@@ -630,7 +630,6 @@ def run_command(args: argparse.Namespace) -> int:
         guardrails,
     )
     try:
-        fallbacks = build_fallback_adapters(config.provider, args.fallback_provider)
         check_memory_not_event_log(args, config.event_log)
         check_output_file(args.output_file, config.event_log)
         check_output_not_memory(args.output_file, args)
@@ -642,6 +641,11 @@ def run_command(args: argparse.Namespace) -> int:
         return 2
     if args.run_id and config.event_log.is_file() and _run_recorded(config.event_log, args.run_id):
         return _report_existing_run(config.event_log, args.run_id)
+    try:
+        fallbacks = build_fallback_adapters(config.provider, args.fallback_provider)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     with ExitStack() as cleanup, _creation_diagnostics() as diagnostics:
         try:
             toolset = start_mcp_toolset(args.mcp_config, diagnostics=diagnostics)

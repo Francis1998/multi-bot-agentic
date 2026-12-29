@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Final, TypeAlias, TypeGuard
 
 from multi_bot_agentic.event_log import EventRecord
-from multi_bot_agentic.llm.fallback import HTTP_ERROR, failure_label
+from multi_bot_agentic.llm.fallback import HTTP_ERROR, failure_label, recorded_fallback_providers
 
 # Terminal event types and the run state each one records.
 TERMINAL_EVENT_STATES: Mapping[str, str] = {
@@ -408,6 +408,8 @@ class RunTimeline:
         output_schema_sha256: Digest of the run's output schema, when it has one.
         usage_limit_exceeded: True when a usage limit stopped the run and it was not resumed since.
         guardrails_sha256: Digest of the run's guardrails, when it has any.
+        has_fallbacks: True when the run was started with fallback providers or recorded an attempt of one, so
+            its model calls can have different providers.
     """
 
     run_id: str
@@ -427,6 +429,7 @@ class RunTimeline:
     output_schema_sha256: str | None = None
     usage_limit_exceeded: bool = False
     guardrails_sha256: str | None = None
+    has_fallbacks: bool = False
 
     @property
     def final_state(self) -> str:
@@ -586,6 +589,8 @@ class _TimelineBuilder:
             output_schema_sha256=_output_schema_sha256(first),
             usage_limit_exceeded=self.outcome is None and last.state == "usage_limit_exceeded",
             guardrails_sha256=_guardrails_sha256(first),
+            has_fallbacks=bool(recorded_fallback_providers(self.events))
+            or any(isinstance(step, ModelCall) and step.attempt is not None for step in self.steps),
         )
 
     def _consume(self, event: EventRecord) -> None:

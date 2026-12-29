@@ -29,14 +29,15 @@ FAKE_MODEL = "fake"
 # A second offline provider, so a run can rehearse a fallback without network access or API keys.
 FAKE_BACKUP_PROVIDER = "fake_backup"
 
-_SCRIPTED = re.compile(r"ok|(?:timeout|connection|[45][0-9]{2})(?:\+billed)?")
+_SCRIPTED = re.compile(r"ok|connection|(?:timeout|[45][0-9]{2})(?:\+billed)?")
 
 
 def parse_fake_failures(text: str) -> tuple[str, ...]:
     """Parse a failure script such as ``503,timeout,ok,429+billed``: one entry per model call, in order.
 
     ``ok`` answers the call; ``timeout``, ``connection``, or an HTTP status from 400 to 599 fails it, and
-    ``+billed`` makes the failed call report usage first. Calls after the last entry succeed.
+    ``+billed`` after a timeout or a status makes the failed call report usage first. Calls after the last
+    entry succeed.
 
     Args:
         text: Comma-separated script; blank means no failures.
@@ -55,7 +56,7 @@ def parse_fake_failures(text: str) -> tuple[str, ...]:
         if _SCRIPTED.fullmatch(entry) is None:
             raise ValueError(
                 f"invalid scripted failure {entry[:40]!r}; use ok, timeout, connection, or an HTTP status "
-                "from 400 to 599, optionally followed by +billed"
+                "from 400 to 599; +billed may follow a timeout or a status"
             )
     return entries
 

@@ -143,7 +143,7 @@ def build_fallback_adapters(primary: str, names: Sequence[str]) -> tuple[LLMAdap
         names: ``--fallback-provider`` values, in the order they are tried.
 
     Returns:
-        One adapter per name; empty without names (the primary is then not checked either).
+        One adapter per name; empty without names. The primary is checked either way.
 
     Raises:
         ValueError: If a name is unknown, repeated, or the primary provider, or if any provider of the
@@ -158,11 +158,11 @@ def build_fallback_adapters(primary: str, names: Sequence[str]) -> tuple[LLMAdap
             raise ValueError(f"--fallback-provider {name} is given more than once")
         seen.add(name)
     adapters: list[LLMAdapter] = []
-    for name in (primary, *names) if names else ():
+    for name in (primary, *names):
         flag = "--provider" if name == primary else "--fallback-provider"
         try:
             adapter = build_llm_adapter(name)
-            if isinstance(adapter, ClaudeCodeCLIAdapter):
+            if names and isinstance(adapter, ClaudeCodeCLIAdapter):
                 command = shlex.split(adapter.command)
                 if not command or shutil.which(command[0]) is None:
                     raise ValueError("the CLAUDE_CODE_COMMAND executable was not found")

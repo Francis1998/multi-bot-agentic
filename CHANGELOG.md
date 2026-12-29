@@ -242,6 +242,9 @@
 
 - A provider answer that is cut off midway fails the run with a recorded reason. Before, `run`, `resume`, and `fork`
   ended with a traceback and left the run unfinished.
+- A Claude Code command that prints its JSON result and then hangs until the timeout keeps the cost of that result in
+  the run's usage. Before, the cost was lost. The root span of `trace` also counts failed calls that reported only a
+  cost.
 - Provider calls refuse redirects and URLs that are not `http`/`https`. Before, an endpoint set with
   `OPENAI_BASE_URL` or `KIMI_BASE_URL` that answered with a redirect could send the API key to another host, because
   Python's `urlopen` repeats the `Authorization` header there; a `file://` URL was read as a model answer.

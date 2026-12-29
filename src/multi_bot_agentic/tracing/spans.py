@@ -487,7 +487,12 @@ class _TraceBuilder:
         models = sorted({model for model in (_model_of(call) for call in answers) if model})
         if len(models) == 1:
             attributes["gen_ai.request.model"] = models[0]
-        calls = [call for call in self._model_calls() if call.output is not None or call.usage is not None]
+        # A failed call counts once its provider reported tokens or a cost.
+        calls = [
+            call
+            for call in self._model_calls()
+            if call.output is not None or call.usage is not None or call.cost_usd is not None
+        ]
         usages = [_usage(call) for call in calls]
         if usages and all(
             input_tokens is not None and output_tokens is not None for input_tokens, output_tokens in usages

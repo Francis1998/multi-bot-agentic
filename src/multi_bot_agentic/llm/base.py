@@ -14,7 +14,7 @@ class ProviderCallError(RuntimeError):
     Fallback providers are chosen by these attributes, never by the message.
 
     Attributes:
-        status: HTTP status the provider answered with, if known.
+        status: HTTP status the provider answered with, if known. It decides even when the call also timed out.
         timed_out: True when the call exceeded its timeout.
     """
 

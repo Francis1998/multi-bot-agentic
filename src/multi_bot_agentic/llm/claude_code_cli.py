@@ -47,7 +47,8 @@ class ClaudeCodeCLIAdapter:
             Normalized model output.
 
         Raises:
-            BilledCallError: If Claude Code failed (nonzero exit or an error result) but reported usage or cost.
+            BilledCallError: If Claude Code failed (nonzero exit, an error result, or a timeout) but reported
+                usage or cost.
             ProviderCallError: If Claude Code timed out or failed without reporting usage. Both errors carry
                 the HTTP status of the API error when the JSON result names one (``api_error_status``).
         """
@@ -65,9 +66,16 @@ class ClaudeCodeCLIAdapter:
                 timeout=timeout_seconds,
             )
         except subprocess.TimeoutExpired as error:
-            raise ProviderCallError(
-                f"Claude Code timed out after {timeout_seconds}s: {command[0]}", timed_out=True
-            ) from error
+            message = f"Claude Code timed out after {timeout_seconds}s: {command[0]}"
+            # The process may have printed its whole result before it hung: keep what that call cost.
+            result = _json_result(_captured_text(error.stdout))
+            usage, model, cost = _accounting(result) if result is not None else (None, None, None)
+            status = _api_error_status(result)
+            if usage is not None or cost is not None:
+                raise BilledCallError(
+                    message, usage=usage, model=model, cost_usd=cost, status=status, timed_out=True
+                ) from error
+            raise ProviderCallError(message, status=status, timed_out=True) from error
         result = _json_result(completed.stdout)
         usage, model, cost = _accounting(result) if result is not None else (None, None, None)
         failure: str | None = None
@@ -99,6 +107,14 @@ class ClaudeCodeCLIAdapter:
             model=model,
             cost_usd=cost,
         )
+
+
+def _captured_text(output: str | bytes | None) -> str:
+    """Return the output captured before a timeout; ``subprocess`` reports it as bytes even in text mode."""
+
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output or ""
 
 
 def _json_result(stdout: str) -> dict[str, Any] | None:

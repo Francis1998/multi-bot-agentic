@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import socket
@@ -28,11 +29,19 @@ from multi_bot_agentic.llm.fake import FakeLLMAdapter
 from multi_bot_agentic.llm.fallback import classify_error
 from multi_bot_agentic.llm.http import post_json
 from multi_bot_agentic.llm.openai import OpenAIAdapter
-from multi_bot_agentic.models import ModelOutput, ModelRequest, Observation, RunState, ToolInvocation, ToolResult
+from multi_bot_agentic.models import (
+    EventType,
+    ModelOutput,
+    ModelRequest,
+    Observation,
+    RunState,
+    ToolInvocation,
+    ToolResult,
+)
 from multi_bot_agentic.pricing import PriceTable
 from multi_bot_agentic.runner import AgentRunner
 from multi_bot_agentic.safety import SafetyPolicy
-from multi_bot_agentic.tracing import build_trace, parse_run, render_mermaid
+from multi_bot_agentic.tracing import build_trace, parse_run, render_mermaid, render_otlp_json
 from multi_bot_agentic.tracing.timeline import ModelCall
 from multi_bot_agentic.usage import UsageLimits, UsageTotals
 
@@ -82,8 +91,11 @@ def runner_for(
     *fallbacks: LLMAdapter,
     limits: UsageLimits | None = None,
     cancellation_file: Path | None = None,
+    timeout_seconds: float = 30.0,
 ) -> AgentRunner:
-    policy = SafetyPolicy(usage_limits=limits or UsageLimits(), cancellation_file=cancellation_file)
+    policy = SafetyPolicy(
+        usage_limits=limits or UsageLimits(), cancellation_file=cancellation_file, timeout_seconds=timeout_seconds
+    )
     return AgentRunner(primary, log, {"checklist": Checklist()}, policy, fallback_providers=fallbacks)
 
 
@@ -111,10 +123,15 @@ def http_error(status: int) -> HTTPError:
         (URLError(socket.gaierror(8, "unknown host")), "connection_error", None, True),
         (URLError(TimeoutError("timed out")), "timeout", None, True),
         (URLError(ssl.SSLCertVerificationError(1, "self-signed")), "tls_verification", None, False),
+        (URLError(OSError(errno.EHOSTUNREACH, "no route")), "connection_error", None, True),
+        (URLError(http_error(401)), "http_error", 401, False),
+        (URLError(PermissionError(errno.EACCES, "denied")), "other", None, False),
+        (URLError(OSError(errno.EMFILE, "too many open files")), "other", None, False),
         (URLError("no host given"), "other", None, False),
         (TimeoutError("The read operation timed out"), "timeout", None, True),
         (http.client.RemoteDisconnected("closed"), "connection_error", None, True),
         (ProviderCallError("slow", timed_out=True), "timeout", None, True),
+        (ProviderCallError("slow", timed_out=True, status=401), "http_error", 401, False),
         (BilledCallError("overloaded", usage=None, cost_usd=0.1, status=529), "http_error", 529, True),
         (BilledCallError("no text", usage=None), "other", None, False),
         (FileNotFoundError("claude"), "other", None, False),
@@ -169,7 +186,9 @@ def test_a_failure_another_provider_would_hide_stops_the_run_as_without_fallback
     result = runner_for(event_log, SpyProvider("fake", script), backup).run(GOAL, "with")
     alone = runner_for(event_log, SpyProvider("fake", script)).run(GOAL, "without")
 
-    assert (result.state, result.answer, backup.timeouts) == (RunState.FAILED, alone.answer, [])
+    assert (result.state, alone.state, backup.timeouts) == (RunState.FAILED, RunState.FAILED, [])
+    assert result.answer == f"provider fake failed: HTTP Error {script}; not sent to another provider"
+    assert result.steps == alone.steps
     (failed,) = payloads(event_log.list_events("with"), "llm_attempt_failed")
     assert (failed["status"], failed["retryable"], failed["next_provider"]) == (int(script), False, None)
 
@@ -463,6 +482,106 @@ def test_a_claude_code_timeout_is_retryable(tmp_path: Path) -> None:
     assert classify_error(raised.value).error_class == "timeout"
 
 
+def claude_script(tmp_path: Path, body: str) -> ClaudeCodeCLIAdapter:
+    script = tmp_path / "claude.sh"
+    script.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    return ClaudeCodeCLIAdapter(f"/bin/sh {script}")
+
+
+@pytest.mark.parametrize(
+    ("status", "state"), [(401, RunState.FAILED), (529, RunState.USAGE_LIMIT_EXCEEDED), (None, RunState.SUCCEEDED)]
+)
+def test_a_claude_code_result_printed_before_a_hang_keeps_its_cost_and_status(
+    event_log: SQLiteEventLog, tmp_path: Path, status: int | None, state: RunState
+) -> None:
+    result = {"type": "result", "is_error": True, "total_cost_usd": 0.25, "api_error_status": status}
+    claude = claude_script(tmp_path, f"echo '{json.dumps(result)}'\nexec sleep 30")
+    backup = SpyProvider("fake")
+    limits = UsageLimits(max_cost_usd=10 if status is None else 0.1)
+
+    outcome = runner_for(event_log, claude, backup, limits=limits, timeout_seconds=1.0).run(GOAL, "r")
+
+    assert outcome.state is state
+    assert bool(backup.timeouts) is (status is None)
+    failed = payloads(event_log.list_events("r"), "llm_attempt_failed")
+    assert {(p["error_class"], p["status"], p["usage_reported"]) for p in failed} == {
+        ("timeout" if status is None else "http_error", status, True)
+    }
+    assert outcome.usage is not None and outcome.usage.cost_usd == pytest.approx(0.25 * len(failed))
+
+
+def test_the_failure_reason_never_repeats_what_the_provider_printed(event_log: SQLiteEventLog, tmp_path: Path) -> None:
+    # Claude Code gets the prompt on stdin; this one echoes it to stderr and fails.
+    claude = claude_script(tmp_path, "cat >&2\nexit 1")
+
+    result = runner_for(event_log, claude, SpyProvider("fake")).run("private-goal", "r")
+
+    events = event_log.list_events("r")
+    assert result.answer == "provider claude_code failed: other; not sent to another provider"
+    assert payloads(events, "run_failed")[0]["reason"] == result.answer
+    assert "private-goal" not in render_otlp_json(build_trace(events))
+
+
+class _DiesWhileFailing(SQLiteEventLog):
+    """Dies (like a killed process) when the run's transition to ``failed`` is written."""
+
+    def _insert(self, run_id: str, state: RunState, event_type: EventType, payload: dict[str, Any]) -> EventRecord:
+        if payload.get("to") == "failed":
+            raise _Killed
+        return super()._insert(run_id, state, event_type, payload)
+
+
+@pytest.mark.parametrize("backup", ["401+billed", "503"])
+def test_a_failure_that_ends_the_run_is_never_recorded_without_the_end_of_the_run(tmp_path: Path, backup: str) -> None:
+    log = _DiesWhileFailing(tmp_path / "killed.sqlite")
+    with pytest.raises(_Killed):
+        runner_for(log, SpyProvider("fake", "503"), SpyProvider("fake_backup", backup)).run(GOAL, "r")
+    events = log.list_events("r")
+    log.close()
+
+    assert [p["next_provider"] for p in payloads(events, "llm_attempt_failed")] == ["fake_backup"]
+    assert payloads(events, "llm_usage") == []
+
+
+def test_the_trace_total_includes_a_failed_call_that_reported_only_a_cost(event_log: SQLiteEventLog) -> None:
+    class CostOnly(SpyProvider):
+        def complete(self, request: ModelRequest, timeout_seconds: float) -> ModelOutput:
+            raise BilledCallError("overloaded", usage=None, cost_usd=0.25, status=529)
+
+    runner_for(event_log, CostOnly("fake"), SpyProvider("fake_backup")).run(GOAL, "r")
+
+    root = build_trace(event_log.list_events("r")).spans[0]
+    assert root.attributes["multi_bot_agentic.usage.cost_usd"] == pytest.approx(0.5)
+
+
+def test_answers_after_a_resume_without_fallbacks_are_attributed_to_their_provider(event_log: SQLiteEventLog) -> None:
+    limits = UsageLimits(max_requests=2)
+    runner_for(event_log, SpyProvider("fake", "503"), SpyProvider("fake_backup"), limits=limits).run(GOAL, "r")
+
+    runner_for(event_log, SpyProvider("other"), limits=UsageLimits(max_requests=9)).resume("r")
+
+    events = event_log.list_events("r")
+    assert build_run_report(events)["runs"][0]["fallback"]["answered_by"] == {"fake_backup": 1, "other": 1}
+    diagram = render_mermaid(events)
+    assert "participant F2 as LLM other" in diagram
+    assert "O->>F2: call_llm other" in diagram
+    assert "F2-->>O: DONE" in diagram
+
+
+@pytest.mark.parametrize("command", ["run", "resume"])
+def test_cli_refuses_an_invalid_failure_script_without_fallbacks_too(
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = str(tmp_path / "runs.sqlite")
+    base = ["--event-log", path, "--run-id", "r", "--provider", "fake"]
+    if command == "resume":
+        main(["run", "--goal", GOAL, "--max-requests", "1", *base])
+    monkeypatch.setenv("MULTIBOT_FAKE_FAILURES", "flaky")
+
+    assert main([command, *(["--goal", GOAL] if command == "run" else []), *base]) == 2
+    assert "error: --provider fake: invalid scripted failure 'flaky'" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("flags", "message"),
     [
@@ -529,7 +648,7 @@ def test_cli_run_falls_back_and_resume_reminds_of_the_recorded_chain(
     assert "started with --fallback-provider fake_backup; this resume has no fallback" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("script", ["200", "600", "503+paid", "ok+billed", "503,,ok", "flaky"])
+@pytest.mark.parametrize("script", ["200", "600", "503+paid", "ok+billed", "503,,ok", "flaky", "connection+billed"])
 def test_an_invalid_failure_script_is_refused(script: str) -> None:
     with pytest.raises(ValueError, match="invalid scripted failure"):
         FakeLLMAdapter(failures=script.split(","))

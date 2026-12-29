@@ -16,7 +16,7 @@ $ multi-bot-agentic report --event-log demo-output/fallback.sqlite --run-id demo
 $ MULTIBOT_FAKE_FAILURES=401 multi-bot-agentic run --goal "Create a launch checklist" --provider fake --fallback-provider fake_backup --event-log demo-output/fallback.sqlite --run-id bad-key | jq -c "{state, answer}"; echo "exit code ${PIPESTATUS[0]}"
 note: 1 model call attempt failed: fake (HTTP 401)
 note: details: replay --event-log demo-output/fallback.sqlite --run-id bad-key --event-type llm_attempt_failed --format text
-{"state":"failed","answer":"HTTP Error 401: Unauthorized"}
+{"state":"failed","answer":"provider fake failed: HTTP Error 401; not sent to another provider"}
 exit code 2
 $ MULTIBOT_FAKE_FAILURES=timeout multi-bot-agentic run --goal "Create a launch checklist" --provider fake --fallback-provider fake_backup --max-requests 1 --event-log demo-output/fallback.sqlite --run-id capped | jq -c "{state, requests: .usage.requests}"; echo "exit code ${PIPESTATUS[0]}"
 note: 1 model call attempt failed: fake (timeout)
