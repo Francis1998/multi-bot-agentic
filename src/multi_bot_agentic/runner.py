@@ -72,13 +72,13 @@ from multi_bot_agentic.pricing import PriceTable, price_call
 from multi_bot_agentic.safety import SafetyError, SafetyPolicy
 from multi_bot_agentic.skills.library import SkillError
 from multi_bot_agentic.skills.tools import (
-    LOAD_SKILL,
     SKILL_TOOL_NAMES,
     SKILLS_KEY,
     SkillContinuationError,
     SkillSession,
     SkillTool,
     SkillToolkit,
+    check_catalog,
     recorded_skills,
     withheld_event,
 )
@@ -719,6 +719,7 @@ class AgentRunner:
                 if self._skills is None and self.skills is not None:
                     self._skills = self.skills.session()
                 self._guardrails = plan.guardrails
+                self.active_bot_id = plan.bot
                 if self._skills is not None:
                     catalog_checks = self._check_catalog(new_run_id, self._skills)
             except (SkillContinuationError, SkillError) as error:
@@ -933,17 +934,8 @@ class AgentRunner:
             SkillError: If a skill is blocked. It is raised before the catalog is written to the event log.
         """
 
-        checks: list[tuple[RunState, EventType, dict[str, Any]]] = []
-        for entry in session.catalog.values():
-            text = f"{entry.name}: {entry.description}\n{entry.version or ''}\n{' '.join(entry.allowed_tools)}".strip()
-            evaluation = self._evaluate(TOOL_RESULT, run_id, 0, text, tool=LOAD_SKILL, ok=True, metadata={})
-            trip = GuardrailTrip.from_evaluation(evaluation) if evaluation is not None else None
-            if trip is not None:
-                raise SkillError(f"guardrail {trip.guardrail} blocks the front matter of skill {entry.name}")
-            if evaluation is not None:
-                payload = evaluation.to_payload() | {"skill": entry.name}
-                checks.append((RunState.CREATED, EventType.GUARDRAIL_RESULT, payload))
-        return checks
+        payloads = check_catalog(session, self._guardrails, run_id=run_id, bot=self.active_bot_id)
+        return [(RunState.CREATED, EventType.GUARDRAIL_RESULT, payload) for payload in payloads]
 
     def _continued_skills(self, run_id: str, own_events: Sequence[EventRecord]) -> SkillSession | None:
         """Return the skills ``run_id`` recorded, with the texts it and the runs it was forked from loaded.
@@ -1133,12 +1125,6 @@ class AgentRunner:
                 f"cannot run approved interrupt {record.interrupt_id}: {error}; "
                 "resume with the same tools as the run (for example the same --mcp-config)"
             ) from error
-        if self._skills is not None and decision.target in SKILL_TOOL_NAMES:
-            blocked = self._skills.prepare(decision.target, decision.payload)
-            if blocked is not None:
-                # Refused before the approval is used up, so the call can still run once the skill is back.
-                # Otherwise the text is already read, and the call returns it even if the file changes now.
-                raise ApprovalError(f"cannot run approved interrupt {record.interrupt_id}: {blocked}")
         checks: list[tuple[RunState, EventType, dict[str, Any]]] = []
         if record.decision.args_edited:
             # The approver's arguments were never checked: the tool-call guardrails see them before they run.
@@ -1161,6 +1147,12 @@ class AgentRunner:
                     closing = (state_machine.state, EventType.CHECKPOINT, checkpoint.to_payload())
                     self._claim(run_id, record, [*checks, closing])
                     return self._run_loop(run_id, snapshot.goal, observations, state_machine, start_step=step + 1)
+        if self._skills is not None and decision.target in SKILL_TOOL_NAMES:
+            blocked = self._skills.prepare(decision.target, decision.payload)
+            if blocked is not None:
+                # Refused before the approval is used up, so the call can still run once the skill is back.
+                # Otherwise the text is already read, and the call returns it even if the file changes now.
+                raise ApprovalError(f"cannot run approved interrupt {record.interrupt_id}: {blocked}")
         previous, current = state_machine.transition_to(RunState.ACTING)
         requested = decision.to_dict() | {"interrupt_id": record.interrupt_id}
         restated = self._with_merged_policy(snapshot)
@@ -1806,15 +1798,10 @@ class AgentRunner:
         }
         if interrupt_id is not None:
             payload["interrupt_id"] = interrupt_id
-        # The guardrails check everything the skill event persists, the front matter included.
-        evaluation = self._evaluate(
-            TOOL_RESULT,
-            run_id,
-            step + 1,
-            outcome.guarded,
-            tool=tool.name,
-            ok=result.ok,
-            metadata=result.metadata,
+        # The guardrails check everything the skill event persists, the original file included.
+        evaluation = GuardrailEvaluation.merge(
+            self._evaluate(TOOL_RESULT, run_id, step + 1, text, tool=tool.name, ok=result.ok, metadata=result.metadata)
+            for text in outcome.guarded
         )
         skill_event = outcome.event
         trip = GuardrailTrip.from_evaluation(evaluation) if evaluation is not None else None

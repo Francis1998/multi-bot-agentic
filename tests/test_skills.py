@@ -9,12 +9,15 @@ from typing import Any
 
 import pytest
 
+from multi_bot_agentic.event_log import EventRecord
 from multi_bot_agentic.skills import (
     MAX_FILE_BYTES,
     MAX_FILES_PER_SKILL,
     SkillError,
     SkillFormatError,
     SkillLibrary,
+    SkillPathError,
+    SkillSession,
     SkillToolkit,
     parse_skill_md,
 )
@@ -47,6 +50,7 @@ def _reason(root: Path) -> str:
         ("description:\n  Wrapped by\n  a formatter", "Wrapped by a formatter"),
         ("description: '  spaces  kept '", "  spaces  kept "),
         ("description: 'quoted'\n  # an indented comment", "quoted"),
+        ("description: joined \U0001f469\u200d\U0001f4bb", "joined \U0001f469\u200d\U0001f4bb"),
     ],
 )
 @pytest.mark.parametrize("mark", ["", "\ufeff"])
@@ -89,6 +93,9 @@ def test_supported_front_matter_values(front: str, description: str, mark: str) 
         ("name: notes\ndescription: one\n\n  two", "line 5: a value with blank lines in it"),
         ('name: notes\ndescription: x\nmetadata:\n  version: "1\\ninvalid x"', "metadata contains control characters"),
         ("name: notes\ndescription: x\U000e0068\U000e0069", "description contains control characters"),
+        ("name: notes\ndescription: x\u061c", "description contains control characters"),
+        ("name: notes\ndescription: x\u200e", "description contains control characters"),
+        ("name: notes\ndescription: x\u200f", "description contains control characters"),
     ],
 )
 def test_front_matter_that_breaks_the_specification_is_reported(tmp_path: Path, front: str, reason: str) -> None:
@@ -282,6 +289,59 @@ def test_unsafe_file_requests_are_refused(tmp_path: Path, path: str, reason: str
     assert not result.ok
     assert result.metadata["skill"]["status"] == "refused"
     assert reason in result.content
+
+
+@pytest.mark.parametrize(
+    ("name", "path"),
+    [
+        ("notes", "{root}/outside.txt"),
+        ("notes", "../../outside.txt"),
+        ("notes", "."),
+        ("notes/references", "style.md"),
+        ("../skills/notes", "references/style.md"),
+        ("{root}", "outside.txt"),
+        ("..", "outside.txt"),
+    ],
+)
+def test_the_library_reads_only_named_files_of_named_skills(tmp_path: Path, name: str, path: str) -> None:
+    toolkit, _ = _toolkit(tmp_path)
+    assert toolkit.library is not None
+    assert toolkit.library.read_file("notes", "references/style.md") == b"Be brief."
+    with pytest.raises(SkillPathError):
+        toolkit.library.read_file(name.format(root=tmp_path), path.format(root=tmp_path))
+
+
+@pytest.mark.parametrize("name", ["~draft.md", "c:plan.md", "a\\b.md"])
+def test_a_file_no_bot_could_ask_for_is_reported(tmp_path: Path, name: str) -> None:
+    (_skill(tmp_path) / name).write_text("x")
+    assert "rename it" in _reason(tmp_path)
+
+
+@pytest.mark.parametrize("earlier", ["file", "folder", "link", "broken", "other version"])
+def test_an_intact_skill_is_found_behind_another_entry_with_its_name(tmp_path: Path, earlier: str) -> None:
+    toolkit, folder = _toolkit(tmp_path)
+    first = _skill(tmp_path / "first", "other").parent
+    library = SkillLibrary((first, folder.parent), toolkit.library.skills if toolkit.library else {})
+    if earlier == "file":
+        (first / "notes").write_text("x")
+    elif earlier == "folder":
+        (first / "notes" / "references").mkdir(parents=True)
+        (first / "notes" / "references" / "style.md").write_text("Another text.")
+    elif earlier == "link":
+        (first / "notes").symlink_to(folder)
+    else:
+        text = "no front matter" if earlier == "broken" else None
+        (_skill(first, "notes", body="Changed.") / "references").mkdir()
+        (first / "notes" / "references" / "style.md").write_text("Another text.")
+        if text is not None:
+            (first / "notes" / "SKILL.md").write_text(text)
+    session = SkillSession(list(toolkit.session().catalog.values()), library)
+    for number, (tool, arguments) in enumerate(
+        [("load_skill", {"name": "notes"}), ("read_skill_file", {"skill": "notes", "path": "references/style.md"})]
+    ):
+        outcome = session.call(tool, arguments)
+        assert (outcome.result.ok, outcome.event["status"]) == (True, "ok"), outcome.result.content
+        session.note(EventRecord("r", number, "", "skill_load", "", outcome.event))
 
 
 def test_a_file_swapped_after_discovery_is_not_returned(tmp_path: Path) -> None:

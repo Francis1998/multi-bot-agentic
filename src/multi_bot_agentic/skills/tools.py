@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Final
 
 from multi_bot_agentic.event_log import EventRecord
+from multi_bot_agentic.guardrails import TOOL_RESULT, GuardrailContext, GuardrailEvaluation, GuardrailSet, GuardrailTrip
 from multi_bot_agentic.mcp.bridge import McpArgumentError, coerce_arguments
 from multi_bot_agentic.models import EventType, ToolInvocation, ToolResult, ToolSpec
 from multi_bot_agentic.safety import SafetyPolicy
@@ -126,6 +127,18 @@ class SkillEntry:
             allowed_tools=document.allowed_tools,
         )
 
+    @property
+    def summary(self) -> str:
+        """Return the line that tells the model about the skill."""
+
+        return f"{self.name}: {' '.join(self.description.split())}"
+
+    @property
+    def texts(self) -> tuple[str, ...]:
+        """Return what the guardrails check: the line the model sees, and the author's text the event log stores."""
+
+        return self.summary, "\n".join([self.name, self.description, self.version or "", " ".join(self.allowed_tools)])
+
     def to_dict(self) -> dict[str, Any]:
         """Return the entry as recorded in the event log."""
 
@@ -171,12 +184,14 @@ class SkillOutcome:
     Attributes:
         result: What the model sees, with a compact ``metadata["skill"]`` summary.
         event: Payload of the ``skill_load`` event: the request, its status, digests, and the exact text.
-        guarded: Text the tool-result guardrails check: what the model sees, and what only the event stores.
+        guarded: Texts the tool-result guardrails check, one by one: what the model sees, the original text the
+            event stores, and the other author's text it stores. Each is checked as it is stored or shown, so a
+            pattern or a length limit applies to it and not to a mix.
     """
 
     result: ToolResult
     event: dict[str, Any] = field(default_factory=dict)
-    guarded: str = ""
+    guarded: tuple[str, ...] = ()
 
 
 class SkillSession:
@@ -208,7 +223,7 @@ class SkillSession:
         """Return the two tool specs; the description of ``load_skill`` is the skill catalog."""
 
         lines = ["Load the full instructions of one skill when the task matches its description. Skills:"]
-        lines += [f"  - {entry.name}: {' '.join(entry.description.split())}" for entry in self.catalog.values()]
+        lines += [f"  - {entry.summary}" for entry in self.catalog.values()]
         lines.append("  Pass one of these names.")
         name = {"type": "string", "description": "skill name", "enum": list(self.catalog)}
         return (
@@ -375,7 +390,7 @@ class SkillSession:
             if len(files) > MAX_LISTED_FILES:
                 lines.append(f"  - and {len(files) - MAX_LISTED_FILES} more, not listed here")
         content = "\n".join([*lines, "", document.body or "(this skill has no instructions)"])
-        return _succeeded(LOAD_SKILL, event, content, document.front_matter)
+        return _succeeded(LOAD_SKILL, event, content)
 
     def _read(self, entry: SkillEntry, requested: str, base: dict[str, Any]) -> SkillOutcome:
         """Return one bundled file of a skill this run loaded."""
@@ -406,7 +421,7 @@ class SkillSession:
             if self.library is None:
                 return _failed(READ_SKILL_FILE, base, "missing", self._missing(f"file {path} of skill {entry.name}"))
             try:
-                data = self.library.read_file(entry.name, path)
+                data = self.library.read_file(entry.name, path, sha256=item.sha256)
             except FileNotFoundError:
                 return _failed(READ_SKILL_FILE, base, "missing", self._missing(f"file {path} of skill {entry.name}"))
             except (SkillError, OSError) as error:
@@ -427,12 +442,18 @@ class SkillSession:
     def _on_disk(self, entry: SkillEntry) -> Skill | tuple[str, str]:
         """Return the skill on disk when it is still the recorded one, else the status and the reason."""
 
-        found = self.library.reread(entry.name) if self.library is not None else None
-        if isinstance(found, InvalidSkill):
-            return "changed", _changed(entry.name, f"it is no longer valid: {found.reason}")
-        if found is not None:
-            difference = _difference(entry, found)
-            return found if difference is None else ("changed", _changed(entry.name, difference))
+        copies = self.library.reread(entry.name) if self.library is not None else ()
+        reasons = []
+        for copy in copies:
+            if isinstance(copy, InvalidSkill):
+                reasons.append(f"it is no longer valid: {copy.reason}")
+                continue
+            difference = _difference(entry, copy)
+            if difference is None:
+                return copy
+            reasons.append(difference)
+        if reasons:
+            return "changed", _changed(entry.name, reasons[0])
         return "missing", self._missing(f"skill {entry.name}")
 
     def _missing(self, what: str) -> str:
@@ -546,6 +567,44 @@ class SkillTool:
         """Execute the call outside a run."""
 
         return self.toolkit.call(self.name, invocation.arguments)
+
+
+def check_catalog(
+    session: SkillSession, guardrails: GuardrailSet, *, run_id: str, bot: str | None
+) -> list[dict[str, Any]]:
+    """Check a run's catalog with the tool-result guardrails: the model sees it, and the log stores it, up front.
+
+    Args:
+        session: The run's skills.
+        guardrails: The run's guardrails.
+        run_id: The run.
+        bot: The bot that is active when the run starts.
+
+    Returns:
+        The ``guardrail_result`` payloads to record after the catalog.
+
+    Raises:
+        SkillError: If a skill is blocked. The message holds none of the author's text, not even the name.
+    """
+
+    payloads = []
+    for number, entry in enumerate(session.catalog.values(), start=1):
+        evaluation = GuardrailEvaluation.merge(
+            guardrails.evaluate(
+                GuardrailContext(stage=TOOL_RESULT, text=text, run_id=run_id, step=0, tool=LOAD_SKILL, ok=True, bot=bot)
+            )
+            for text in entry.texts
+        )
+        if evaluation is None:
+            continue
+        trip = GuardrailTrip.from_evaluation(evaluation)
+        if trip is not None:
+            raise SkillError(
+                f"guardrail {trip.guardrail} blocks the front matter of skill {number} of {len(session.catalog)} "
+                "(in the order of 'skills list')"
+            )
+        payloads.append(evaluation.to_payload() | {"skill": entry.name})
+    return payloads
 
 
 def recorded_skills(events: Iterable[EventRecord]) -> Mapping[str, Any] | None:
@@ -743,16 +802,14 @@ def _parse_arguments(arguments: Mapping[str, Any], schema: Mapping[str, Any]) ->
     return {name: str(value) if name == "path" else str(value).strip() for name, value in args.items()}
 
 
-def _succeeded(tool: str, event: dict[str, Any], content: str, *stored: str) -> SkillOutcome:
-    """Return a successful call; ``stored`` is text that only the event holds."""
+def _succeeded(tool: str, event: dict[str, Any], content: str) -> SkillOutcome:
+    """Return a successful call."""
 
     shown = ("op", "skill", "path", "version", "status", "source", "sha256")
     summary = {name: event[name] for name in shown if event.get(name) is not None}
     if event.get("files"):
         summary["files_sha256"] = event["files_sha256"]
-    return SkillOutcome(
-        ToolResult(tool, True, content, {"skill": summary}), event, _guarded_text(content, event, *stored)
-    )
+    return SkillOutcome(ToolResult(tool, True, content, {"skill": summary}), event, _guarded_texts(content, event))
 
 
 def _failed(tool: str, base: dict[str, Any], status: str, message: str) -> SkillOutcome:
@@ -762,15 +819,16 @@ def _failed(tool: str, base: dict[str, Any], status: str, message: str) -> Skill
     summary = {name: base[name] for name in shown if base.get(name) is not None} | {"status": status}
     content = f"{tool} {status}: {message}"
     event = base | {"status": status, "error": message}
-    return SkillOutcome(ToolResult(tool, False, content, {"skill": summary}), event, _guarded_text(content, event))
+    return SkillOutcome(ToolResult(tool, False, content, {"skill": summary}), event, _guarded_texts(content, event))
 
 
-def _guarded_text(content: str, event: Mapping[str, Any], *stored: str) -> str:
-    """Return a result with every other text its event stores, so the guardrails check all of it."""
+def _guarded_texts(content: str, event: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return a result, the original text its event stores, and the other text its event stores."""
 
-    files = [str(item["path"]) for item in event.get("files") or ()]
-    texts = [event.get("path"), event.get("version"), " ".join(event.get("allowed_tools") or ()), *files, *stored]
-    return "\n".join([content, *(text for text in texts if text and text not in content)])
+    paths = (str(item["path"]) for item in event.get("files") or ())
+    tools = " ".join(event.get("allowed_tools") or ())
+    other = "\n".join(filter(None, [event.get("error"), event.get("path"), event.get("version"), tools, *paths]))
+    return tuple(text for text in (content, event.get("content"), other) if text)
 
 
 def _is_withheld(event: EventRecord) -> bool:

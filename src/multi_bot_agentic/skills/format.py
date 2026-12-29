@@ -21,17 +21,17 @@ MAX_DESCRIPTION_CHARS: Final[int] = 1024
 MAX_COMPATIBILITY_CHARS: Final[int] = 500
 FIELDS: Final[tuple[str, ...]] = ("name", "description", "license", "compatibility", "metadata", "allowed-tools")
 
-_NAME: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _FIELD_LINE: Final[re.Pattern[str]] = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(?:[ \t]+(.*))?")
 _METADATA_LINE: Final[re.Pattern[str]] = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_./-]*):(?:[ \t]+(.*))?")
 _DOUBLE_QUOTED: Final[re.Pattern[str]] = re.compile(r'"((?:[^"\\]|\\.)*)"(?:[ \t]+#.*)?')
 _SINGLE_QUOTED: Final[re.Pattern[str]] = re.compile(r"'((?:[^']|'')*)'(?:[ \t]+#.*)?")
 _BLOCK: Final[re.Pattern[str]] = re.compile(r"([|>])[+-]?(?:[ \t]+#.*)?")
 _COMMENT: Final[re.Pattern[str]] = re.compile(r"(?:^|[ \t])#.*")
-# Characters that hide or reorder text where a human reviews it.
-_BIDI_CONTROLS: Final[frozenset[str]] = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
-_INVISIBLE: Final[frozenset[str]] = frozenset("\u200b\u2060\u2061\u2062\u2063\u2064\ufeff")
-# Tag characters and extra variation selectors: they are not displayed, and a model can still read text spelled in them.
+# Format characters (category Cf) are not displayed: they hide text or change its direction where a human reviews it.
+# Only the two joiners are allowed, because emoji and several scripts need them.
+_JOINERS: Final[frozenset[str]] = frozenset("\u200c\u200d")
+# Tag characters and extra variation selectors: a model can read text spelled in them.
 _FIRST_TAG, _LAST_TAG = "\U000e0000", "\U000e0fff"
 _NULLS: Final[frozenset[str]] = frozenset({"null", "Null", "NULL", "~"})
 
@@ -109,9 +109,7 @@ def has_control_characters(text: str, *, allowed: str = "") -> bool:
     return any(
         char not in allowed
         and (
-            unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"}
-            or char in _BIDI_CONTROLS
-            or char in _INVISIBLE
+            (unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} and char not in _JOINERS)
             or _FIRST_TAG <= char <= _LAST_TAG
         )
         for char in text
@@ -284,7 +282,7 @@ def _problems(fields: Mapping[str, str | dict[str, str]], folder: str) -> list[s
     name = fields.get("name")
     if not name:
         problems.append("name is required")
-    elif not isinstance(name, str) or _NAME.fullmatch(name) is None:
+    elif not isinstance(name, str) or NAME_PATTERN.fullmatch(name) is None:
         problems.append(
             f"name {json.dumps(name, ensure_ascii=True)[:80]} may only use lowercase letters a-z, digits, "
             "and single hyphens between them"

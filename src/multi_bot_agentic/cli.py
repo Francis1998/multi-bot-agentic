@@ -88,6 +88,7 @@ from multi_bot_agentic.skills.library import SkillError
 from multi_bot_agentic.skills.tools import (
     SkillContinuationError,
     SkillToolkit,
+    check_catalog,
     skill_event_detail,
     skill_summary,
 )
@@ -1789,6 +1790,9 @@ def fork_command(args: argparse.Namespace) -> int:
                 raise ValueError(f"run {args.run_id} has no output schema, so --output-file needs --output-schema PATH")
             provider = build_llm_adapter(config.provider)
             fallbacks = build_fallback_adapters(config.provider, args.fallback_provider)
+            offered = skills.session() if skills is not None and args.dry_run else None
+            if offered is not None:
+                check_catalog(offered, plan.guardrails, run_id=args.new_run_id, bot=plan.bot)
         except ValueError as error:
             return _report_fork_error(error, diagnostics)
         if args.dry_run:
@@ -1796,8 +1800,8 @@ def fork_command(args: argparse.Namespace) -> int:
             inherited, limits = fork_usage(plan, safety_policy.usage_limits, reset=args.reset_usage_limits)
             if inherited.requests or limits.active:
                 dry_run["usage"] = {"inherited": inherited.to_dict(), "limits": limits.to_dict()}
-            if skills is not None:
-                dry_run["skills"] = list(skills.session().catalog)
+            if offered is not None:
+                dry_run["skills"] = list(offered.catalog)
             print(json.dumps(dry_run, indent=2))
             return 0
         runner = AgentRunner(

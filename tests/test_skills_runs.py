@@ -18,7 +18,7 @@ from multi_bot_agentic.compare import compare_runs
 from multi_bot_agentic.delegation import SpecialistSpec, SubagentDelegationTool
 from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
 from multi_bot_agentic.fork import ForkError, build_history
-from multi_bot_agentic.guardrails import GuardrailSet
+from multi_bot_agentic.guardrails import GuardrailContext, GuardrailResult, GuardrailSet
 from multi_bot_agentic.llm.fake import FakeLLMAdapter
 from multi_bot_agentic.models import ModelOutput, ModelRequest, RunState, ToolInvocation, ToolResult, ToolSpec
 from multi_bot_agentic.runner import AgentRunner, ResumeError
@@ -160,7 +160,7 @@ def test_a_guardrail_withholds_skill_text_everywhere(log: SQLiteEventLog, skills
 
     # A description reaches the model before any tool call, so it is checked before the run starts.
     (skills_dir / "notes" / "SKILL.md").write_text(f"---\nname: notes\ndescription: Uses {secret}\n---\n")
-    with pytest.raises(SkillError, match="no-secrets blocks the front matter of skill notes"):
+    with pytest.raises(SkillError, match="no-secrets blocks the front matter of skill 1 of 1"):
         _runner(log, skills_dir, _Scripted(), guardrails=guardrails).run(GOAL, run_id="blocked")
     assert log.list_events("blocked") == []
 
@@ -174,6 +174,86 @@ def test_a_guardrail_checks_all_catalog_text_before_it_is_recorded(
     with pytest.raises(SkillError, match="no-secrets blocks"):
         _runner(log, skills_dir, _Scripted(), guardrails=_guard("secrets")).run(GOAL, run_id="r")
     assert log.list_events("r") == []
+
+
+def _deny(pattern: str, stage: str = "tool_result", action: str = "block") -> GuardrailSet:
+    entry = {"name": "deny", "type": "deny_patterns", "stages": [stage], "patterns": [pattern], "action": action}
+    return GuardrailSet.from_config({"guardrails": [entry]})
+
+
+def test_a_guardrail_checks_a_description_as_the_model_sees_it(log: SQLiteEventLog, skills_dir: Path) -> None:
+    text = '---\nname: notes\ndescription: "drop\\ttable"\n---\nBody\n'
+    (skills_dir / "notes" / "SKILL.md").write_text(text)
+    # The first pattern matches the collapsed line in the tool description, the second only the stored text.
+    for pattern in ("drop table", "drop\ttable"):
+        with pytest.raises(SkillError, match="guardrail deny blocks"):
+            _runner(log, skills_dir, _Scripted(), guardrails=_deny(pattern)).run(GOAL, run_id="r")
+    assert log.list_events("r") == []
+
+
+def test_a_guardrail_checks_the_original_file_and_the_shown_text(log: SQLiteEventLog, skills_dir: Path) -> None:
+    _write(skills_dir / "notes", "  PRIVATE plan")
+    for run_id, pattern in (("stored", "(?m)^  PRIVATE"), ("shown", "(?m)^PRIVATE")):
+        runner = _runner(log, skills_dir, _Scripted("TOOL:load_skill:notes"), guardrails=_deny(pattern))
+        assert runner.run(GOAL, run_id=run_id).state is RunState.GUARDRAIL_TRIPPED
+        assert "PRIVATE plan" not in json.dumps([event.payload for event in log.list_events(run_id)])
+
+
+def test_a_length_limit_applies_to_each_text_of_a_load(log: SQLiteEventLog, skills_dir: Path) -> None:
+    _write(skills_dir / "notes", "x" * 5_000)
+    for limit, state in ((6_000, RunState.SUCCEEDED), (5_000, RunState.GUARDRAIL_TRIPPED)):
+        entry = {"name": "short", "type": "max_chars", "stages": ["tool_result"], "max_chars": limit}
+        guardrails = GuardrailSet.from_config({"guardrails": [entry]})
+        runner = _runner(log, skills_dir, _Scripted("TOOL:load_skill:notes", "DONE: ok"), guardrails=guardrails)
+        assert runner.run(GOAL, run_id=str(limit)).state is state
+        checks = [event for event in log.list_events(str(limit)) if event.payload.get("target") == "load_skill"]
+        assert [event.payload["step"] for event in checks if event.event_type == "guardrail_result"] == [0, 2]
+
+
+def test_a_refused_catalog_does_not_repeat_the_blocked_name(log: SQLiteEventLog, skills_dir: Path) -> None:
+    name = "sk-proj-" + "a" * 20
+    (skills_dir / name).mkdir()
+    _write(skills_dir / name, BODY)
+    with pytest.raises(SkillError, match="skill 2 of 2") as caught:
+        _runner(log, skills_dir, _Scripted(), guardrails=_guard("secrets")).run(GOAL, run_id="r")
+    assert name not in str(caught.value)
+
+
+class _WriterMayNotSeeNotes:
+    """A custom guardrail that blocks one text for one bot."""
+
+    name, stages, action = "writer-only", ("tool_result",), "block"
+
+    def applies_to(self, stage: str, tool: str | None) -> bool:
+        return stage in self.stages
+
+    def check(self, context: GuardrailContext) -> GuardrailResult:
+        blocked = context.bot == "writer" and "Takes meeting notes" in context.text
+        return GuardrailResult(passed=not blocked, reason="not for the writer")
+
+    def describe(self) -> dict[str, Any]:
+        return {"name": self.name, "type": "custom", "stages": ["tool_result"]}
+
+
+def test_a_fork_checks_the_catalog_for_its_own_bot(log: SQLiteEventLog, skills_dir: Path) -> None:
+    toolkit = SkillToolkit(SkillLibrary.discover([skills_dir]))
+    bots = {"writer": BotSpec("writer", "Writer", allowed_tools=frozenset({"echo", "load_skill"}))}
+
+    def runner(skills: SkillToolkit | None, *script: str) -> AgentRunner:
+        policy = SafetyPolicy(guardrails=GuardrailSet((_WriterMayNotSeeNotes(),)))
+        return AgentRunner(
+            provider=_Scripted(*script),
+            event_log=log,
+            tools={"echo": EchoTool()},
+            safety_policy=toolkit.allow(policy),
+            bots=bots,
+            skills=skills,
+        )
+
+    runner(None, "DONE: ok").run(GOAL, run_id="source")
+    with pytest.raises(ForkError, match="writer-only blocks"):
+        runner(toolkit).fork("source", 0, "forked", bot_id="writer")
+    assert log.list_events("forked") == []
 
 
 def test_a_guardrail_warning_about_the_catalog_is_recorded(log: SQLiteEventLog, skills_dir: Path) -> None:
@@ -367,6 +447,25 @@ def test_an_approved_read_waits_for_the_recorded_file(log: SQLiteEventLog, skill
     assert _loads(log, "r")[1]["content"] == "Be brief."
 
 
+def test_edited_arguments_are_checked_before_the_file_is_read(log: SQLiteEventLog, skills_dir: Path) -> None:
+    guardrails = _deny("style", stage="tool_call", action="reject_call")
+    (skills_dir / "notes" / "other.md").write_text("Other.")
+    request = 'TOOL:read_skill_file:{"skill": "notes", "path": "other.md"}'
+    provider = _Scripted("TOOL:load_skill:notes", request, "DONE: re-planned")
+    gated = frozenset({"read_skill_file"})
+    runner = _runner(log, skills_dir, provider, require_approval=gated, guardrails=guardrails)
+    paused = runner.run(GOAL, run_id="r")
+    assert paused.interrupt is not None
+    edited = {"text": READ_STYLE.removeprefix("TOOL:read_skill_file:")}
+    interrupt = paused.interrupt.interrupt_id
+    decide_interrupt(log, interrupt, ApprovalDecision.APPROVED, decided_by="alice", arguments=edited)
+    # The file is gone, but the guardrail rejects the call before anything looks for it.
+    (skills_dir / "notes" / "references" / "style.md").unlink()
+    result = runner.resume("r")
+    assert (result.state, result.answer) == (RunState.SUCCEEDED, "re-planned")
+    assert provider.requests[-1].observations[-1].source == "guardrail:read_skill_file"
+
+
 def test_a_file_edited_after_the_approval_check_does_not_waste_the_approval(
     log: SQLiteEventLog, skills_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -499,6 +598,23 @@ def test_cli_run_replay_report_compare_and_fork(
     assert compare_runs(path, "one", "forked").equal
     edited = compare_runs(path, "one", "two")
     assert [(item.step, item.fields) for item in edited.differences] == [(2, ("outcome",))]
+
+
+def test_cli_fork_dry_run_checks_the_catalog(
+    tmp_path: Path, skills_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = ("--event-log", str(tmp_path / "cli.sqlite"))
+    config = tmp_path / "guardrails.json"
+    config.write_text(json.dumps({"guardrails": _deny("meeting").describe()}))
+    assert _cli(capsys, "run", "--goal", "Plan", "--provider", "fake", *log, "--run-id", "one")[0] == 0
+    fork = ("fork", *log, "--run-id", "one", "--at-step", "0", "--new-run-id", "two", "--provider", "fake")
+    preview = (*fork, "--dry-run", "--skills", str(skills_dir))
+    code, out, _ = _cli(capsys, *preview)
+    assert (code, json.loads(out)["skills"]) == (0, ["notes"])
+    code, out, err = _cli(capsys, *preview, "--guardrails", str(config))
+    assert (code, out) == (2, "")
+    assert "guardrail deny blocks the front matter of skill 1 of 1" in err
+    assert "two" not in _cli(capsys, "report", *log)[1]
 
 
 def test_cli_reports_invalid_skills_with_useful_exit_codes(
