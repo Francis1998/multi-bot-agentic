@@ -42,7 +42,8 @@ step  field    left                         right
 
 The two-step budget **includes** inherited step 1. At step 2 the limited fork must finish,
 while the regular fork runs `checklist`. Steps 3 and 4 are `<absent>` on the right.
-`-` means a step exists but has no value for that field. For the recorded explanation,
+`-` means a step exists but has no value for that field. A model call that a
+[fallback provider](FALLBACK_PROVIDERS_GUIDE.md) answered in only one run differs in `answered_by`. For the recorded explanation,
 inspect `cli replay --event-log "$log" --run-id limited --event-type decision --format json`
 locally; unlike `compare`, replay can include raw content.
 

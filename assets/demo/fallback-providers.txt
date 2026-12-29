@@ -1,0 +1,50 @@
+$ MULTIBOT_FAKE_FAILURES=503,529+billed MULTIBOT_FAKE_MODEL=gpt-6.2-sol MULTIBOT_FAKE_BACKUP_MODEL=gemini-helium multi-bot-agentic run --goal "Create a launch checklist" --provider fake --fallback-provider fake_backup --event-log demo-output/fallback.sqlite --run-id demo | jq -c "{state, steps, requests: .usage.requests, cost_usd: .usage.cost_usd}"
+note: 2 model call attempts failed: fake (HTTP 503), fake (HTTP 529)
+note: details: replay --event-log demo-output/fallback.sqlite --run-id demo --event-type llm_attempt_failed --format text
+{"state":"succeeded","steps":4,"requests":4,"cost_usd":0.0007}
+$ multi-bot-agentic replay --event-log demo-output/fallback.sqlite --run-id demo --event-type llm_attempt_failed --format text
+008 acting     llm_attempt_failed step=1 attempt=1 provider=fake model=gpt-6.2-sol error=http_error status=503 usage_reported=false next=fake_backup
+030 acting     llm_attempt_failed step=3 attempt=1 provider=fake model=gpt-6.2-sol error=http_error status=529 usage_reported=true next=fake_backup
+$ multi-bot-agentic replay --event-log demo-output/fallback.sqlite --run-id demo --event-type llm_usage --format text
+009 acting     llm_usage provider=fake_backup model=gemini-helium tokens_in/out=54/10 cost=$0.000156
+029 acting     llm_usage provider=fake model=gpt-6.2-sol tokens_in/out=129/1 cost=$0.000268
+031 acting     llm_usage provider=fake_backup model=gemini-helium tokens_in/out=129/11 cost=$0.000276
+$ multi-bot-agentic report --event-log demo-output/fallback.sqlite --run-id demo | jq -c ".runs[0] | .fallback.answered_by, (.usage.by_model[] | {provider, model, requests, cost_usd})"
+{"fake_backup":2}
+{"provider":"fake","model":"gpt-6.2-sol","requests":2,"cost_usd":0.000268}
+{"provider":"fake_backup","model":"gemini-helium","requests":2,"cost_usd":0.000432}
+$ MULTIBOT_FAKE_FAILURES=401 multi-bot-agentic run --goal "Create a launch checklist" --provider fake --fallback-provider fake_backup --event-log demo-output/fallback.sqlite --run-id bad-key | jq -c "{state, answer}"; echo "exit code ${PIPESTATUS[0]}"
+note: 1 model call attempt failed: fake (HTTP 401)
+note: details: replay --event-log demo-output/fallback.sqlite --run-id bad-key --event-type llm_attempt_failed --format text
+{"state":"failed","answer":"HTTP Error 401: Unauthorized"}
+exit code 2
+$ MULTIBOT_FAKE_FAILURES=timeout multi-bot-agentic run --goal "Create a launch checklist" --provider fake --fallback-provider fake_backup --max-requests 1 --event-log demo-output/fallback.sqlite --run-id capped | jq -c "{state, requests: .usage.requests}"; echo "exit code ${PIPESTATUS[0]}"
+note: 1 model call attempt failed: fake (timeout)
+note: details: replay --event-log demo-output/fallback.sqlite --run-id capped --event-type llm_attempt_failed --format text
+note: run capped stopped at a usage limit: the next model call would exceed max_requests=1 (requests=1)
+note: continue: resume --run-id capped --event-log demo-output/fallback.sqlite and raise it with --max-requests <N>
+{"state":"usage_limit_exceeded","requests":1}
+exit code 5
+$ multi-bot-agentic trace --event-log demo-output/fallback.sqlite --run-id demo --format mermaid
+sequenceDiagram
+    autonumber
+    participant O as Orchestrator
+    participant A1 as LLM fake
+    participant F1 as LLM fake_backup
+    participant T1 as checklist
+    Note over O: run demo (provider fake)
+    O->>A1: call_llm fake (observe.no-model-output)
+    A1--xO: error (503)
+    O->>F1: call_llm fake_backup (observe.no-model-output)
+    F1-->>O: TOOL checklist
+    Note over F1: usage: 54 in / 10 out tokens, $0.000156
+    O->>T1: call_tool (model.requested-tool)
+    T1-->>O: ok
+    O->>A1: call_llm fake (tool.result-needs-synthesis)
+    A1--xO: error (529)
+    Note over A1: usage: 129 in / 1 out tokens, $0.000268
+    O->>F1: call_llm fake_backup (tool.result-needs-synthesis)
+    F1-->>O: DONE
+    Note over F1: usage: 129 in / 11 out tokens, $0.000276
+    Note over O: finish (model.done-or-budget)
+    Note over O: succeeded after 4 steps

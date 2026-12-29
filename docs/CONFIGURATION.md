@@ -7,7 +7,8 @@ The [rollback rehearsal](use-cases/USE-CASE-gated-rollback.md) needs no environm
 
 ## Providers
 
-- `fake`: deterministic provider used by tests and demos.
+- `fake`: deterministic provider used by tests and demos. `fake_backup` is a second one, for
+  [rehearsing fallbacks](guides/FALLBACK_PROVIDERS_GUIDE.md#rehearse-a-failure-offline).
 - `openai`: calls the OpenAI chat completions API using `OPENAI_API_KEY`. `OPENAI_BASE_URL` must be a Chat
   Completions endpoint (default `https://api.openai.com/v1/chat/completions`); the adapter doesn't call the
   Responses API. Give the final `http://` or `https://` URL: redirects are refused so that the API key stays with that
@@ -17,6 +18,16 @@ The [rollback rehearsal](use-cases/USE-CASE-gated-rollback.md) needs no environm
   non-interactive mode); plain `claude` starts an interactive session.
 - `gemini`: calls the Gemini `generateContent` API using `GEMINI_API_KEY`.
 - `kimi`: calls the Moonshot/Kimi chat completions API using `KIMI_API_KEY`.
+
+## Fallback Providers
+
+`--fallback-provider NAME` on `run`, `resume`, and `fork` names a provider that answers a model call when the ones
+before it fail with a connection error, a timeout, or HTTP 408, 429, or 5xx. Repeat the flag to add more; they are
+tried in order, and every model call starts at `--provider` again. Other failures (HTTP 400, 401, 403, ...) stop the
+run. An unknown, repeated, or unconfigured provider is refused before the run starts. Each attempt gets the full
+`MULTIBOT_TIMEOUT_SECONDS`, so a step can wait up to `(1 + number of fallback providers) x timeout`. There is no
+environment variable for the chain, and `resume` and `fork` do not inherit it, just as they do not inherit
+`--provider`. See the [Fallback Providers Guide](guides/FALLBACK_PROVIDERS_GUIDE.md).
 
 ## Current Model Stack
 
@@ -203,6 +214,10 @@ through `env`. Full reference: [MCP Tool Bridge Guide](guides/MCP_TOOLS_GUIDE.md
   MCP tool such as `mcp__notes__search_notes` for offline MCP demos.
 - `MULTIBOT_FAKE_MODEL`: model id the fake provider's deterministic usage is priced as (default `fake`, $0). Set it
   to a priced id such as `gpt-6.2-sol` to rehearse cost limits offline (see [Usage Limits](#usage-limits)).
+  `MULTIBOT_FAKE_BACKUP_MODEL` does the same for `fake_backup`.
+- `MULTIBOT_FAKE_FAILURES`, `MULTIBOT_FAKE_BACKUP_FAILURES`: scripted outcome of each call to `fake` or `fake_backup`,
+  such as `503,ok,timeout` (default: every call succeeds). See
+  [Rehearse a failure offline](guides/FALLBACK_PROVIDERS_GUIDE.md#rehearse-a-failure-offline).
 
 ## Trace Export
 
@@ -244,7 +259,8 @@ See the [Run Fork Guide](guides/RUN_FORK_GUIDE.md#cli-reference) for the fork fl
 ## Safety Settings
 
 - `MULTIBOT_MAX_STEPS`: maximum Observe -> Decide -> Act iterations.
-- `MULTIBOT_TIMEOUT_SECONDS`: per-provider timeout budget.
+- `MULTIBOT_TIMEOUT_SECONDS`: timeout of each provider request; every [fallback](#fallback-providers) attempt gets it
+  in full.
 - `MULTIBOT_MAX_PROMPT_CHARS`: maximum accepted goal size.
 - `MULTIBOT_EVENT_LOG`: sqlite file used for durable events.
 - `MULTIBOT_CANCEL_FILE`: optional file path; if the file exists, the next decision cancels the run. A run
@@ -291,7 +307,7 @@ Every model call records its provider-reported token usage and its cost as an `l
 
 | Flag | Caps |
 | --- | --- |
-| `--max-requests N` | Model calls |
+| `--max-requests N` | Model calls; each [fallback](#fallback-providers) attempt counts |
 | `--max-input-tokens N` | Input tokens, cached tokens included |
 | `--max-output-tokens N` | Output tokens, reasoning tokens included |
 | `--max-total-tokens N` | Total tokens |

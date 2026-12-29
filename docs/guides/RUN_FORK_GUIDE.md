@@ -190,8 +190,8 @@ outcome is just `TOOL` or `HANDOFF`.
 
 ```text
 usage: multi-bot-agentic fork [-h] --event-log EVENT_LOG --run-id RUN_ID --at-step AT_STEP --new-run-id NEW_RUN_ID
-                              [--goal GOAL] [--provider PROVIDER] [--bot BOT] [--bots BOTS] [--max-steps MAX_STEPS]
-                              [--mcp-config MCP_CONFIG] [--dry-run]
+                              [--goal GOAL] [--provider PROVIDER] [--fallback-provider NAME] [--bot BOT] [--bots BOTS]
+                              [--max-steps MAX_STEPS] [--mcp-config MCP_CONFIG] [--dry-run]
 ```
 
 | Option | Default | Meaning |
@@ -202,6 +202,7 @@ usage: multi-bot-agentic fork [-h] --event-log EVENT_LOG --run-id RUN_ID --at-st
 | `--new-run-id` | required | Run id of the fork. Refused if any run in the log already uses it |
 | `--goal` | source goal | New goal for the remaining steps. It passes the same checks as `run --goal` (non-empty, at most `MULTIBOT_MAX_PROMPT_CHARS`) |
 | `--provider` | `MULTIBOT_PROVIDER`, else `fake` | `fake`, `openai`, `claude_code`, `gemini`, or `kimi`, as for `run`. It does **not** default to the source's provider, so a fork never spends tokens unless you ask. The adapter is built before anything is written, so missing credentials fail cleanly |
+| `--fallback-provider` | none | Provider that takes over when a model call fails, as for `run`; repeatable. Like `--provider`, not inherited ([guide](FALLBACK_PROVIDERS_GUIDE.md#resume-and-fork)) |
 | `--bot` | bot at the fork point | Registered bot to continue as. Requires `--bots` |
 | `--bots` | none | Bot registry JSON (see below). Also required to fork a run that was running as a bot at the fork point |
 | `--max-steps` | `MULTIBOT_MAX_STEPS`, else 6 | The fork's step budget, inherited steps included. It must be greater than `--at-step` |

@@ -616,6 +616,10 @@ multi-bot-agentic eval --event-log-dir demo-output/guide/eval | jq -c '{pass_rat
   Resuming a stopped run with the cancellation file present cancels it, even while it is over its limit.
 - **Checkpoint resume after a crash.** A call whose `llm_usage` was recorded before the process died is counted in
   the totals even though its result was lost, because it was paid for; the repeated call is counted again.
+- **Fallback providers.** With `--fallback-provider`, every attempt counts toward `--max-requests` and all limits are
+  checked before each one. A failed attempt that reported usage is priced as the provider that failed. One that
+  reported none counts as a request only and does not make a token or cost limit unmeasurable; `report` lists it. See
+  the [Fallback Providers Guide](FALLBACK_PROVIDERS_GUIDE.md#requests-usage-and-cost).
 - **Forks.** A fork inherits the source's `llm_usage` events and limits up to its fork point (see
   [Resume and fork](#resume-and-fork)). `report`'s `usage_totals` counts each inherited call once.
 - **Bots.** `llm_usage` records the active bot, and `report` groups usage `by_bot`, so a multi-bot run shows which
