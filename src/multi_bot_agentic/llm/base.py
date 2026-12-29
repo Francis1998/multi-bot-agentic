@@ -8,10 +8,35 @@ from typing import Any, Protocol
 from multi_bot_agentic.models import ModelOutput, ModelRequest, ToolSpec, Usage
 
 
-class BilledCallError(RuntimeError):
+class ProviderCallError(RuntimeError):
+    """A failed model call whose adapter knows why it failed.
+
+    Fallback providers are chosen by these attributes, never by the message.
+
+    Attributes:
+        status: HTTP status the provider answered with, if known.
+        timed_out: True when the call exceeded its timeout.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None, timed_out: bool = False) -> None:
+        """Create the error.
+
+        Args:
+            message: Failure reason (the run's failure reason).
+            status: HTTP status the provider answered with.
+            timed_out: Whether the call exceeded its timeout.
+        """
+
+        super().__init__(message)
+        self.status = status
+        self.timed_out = timed_out
+
+
+class BilledCallError(ProviderCallError):
     """A model call that failed after its provider reported usage or cost, so it may still be billed.
 
-    The runner records the call's ``llm_usage`` before the run fails with this error's message.
+    The runner records the call's ``llm_usage`` before the run fails with this error's message, or goes
+    on to a fallback provider.
 
     Attributes:
         usage: Usage the provider reported for the failed call, if any.
@@ -20,7 +45,14 @@ class BilledCallError(RuntimeError):
     """
 
     def __init__(
-        self, message: str, *, usage: Usage | None, model: str | None = None, cost_usd: float | None = None
+        self,
+        message: str,
+        *,
+        usage: Usage | None,
+        model: str | None = None,
+        cost_usd: float | None = None,
+        status: int | None = None,
+        timed_out: bool = False,
     ) -> None:
         """Create the error.
 
@@ -29,9 +61,11 @@ class BilledCallError(RuntimeError):
             usage: Usage the provider reported.
             model: Model id the call is priced as.
             cost_usd: Cost the provider reported itself.
+            status: HTTP status the provider answered with.
+            timed_out: Whether the call exceeded its timeout.
         """
 
-        super().__init__(message)
+        super().__init__(message, status=status, timed_out=timed_out)
         self.usage = usage
         self.model = model
         self.cost_usd = cost_usd
