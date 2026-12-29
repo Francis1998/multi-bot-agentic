@@ -253,6 +253,23 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
 - `llm_usage` events hold token counts, model ids, and prices only: no prompts, outputs, or credentials. See the
   [Usage Limits Guide](guides/USAGE_LIMITS_GUIDE.md#safety-and-limitations).
 
+## Agent Skills
+
+- **Off by default.** Skills are read only from directories given with `--skills`, never from the working, parent, or home
+  directory. An invalid skill stops a new run before it starts.
+- **Untrusted text.** `load_skill` and `read_skill_file` obey the allowlist, bot scopes, `--require-approval`, and
+  `tool_result` guardrails, which see everything a `skill_load` event would store, file names included. The event of
+  a blocked load keeps only the skill's name, its status, sizes, and digests. The guardrails also check each skill's
+  name, description, version, and declared tools before anything about the run is written.
+- **No execution, no new permissions.** Bundled scripts are never run, and `allowed-tools` is shown but grants nothing.
+- **Confined reads.** A skill with a symlink in it is invalid. Files are opened relative to their already open folder with
+  `O_NOFOLLOW`, so a folder swapped during a read cannot lead outside; systems without this (Windows) cannot read skills
+  from disk. Absolute paths, `..`, hidden files, binary files, files over 128 KiB, and files that changed after discovery
+  are refused. Hard links are not detected.
+- **Approvals.** An approved skill call returns the text that was checked before the approval was used up. If the skill
+  changed since the run recorded it, `resume` stops and the approval stays valid.
+- **Retention.** The event log keeps the loaded text. See the [Agent Skills Guide](guides/AGENT_SKILLS_GUIDE.md#permissions-and-safety).
+
 ## Long-Term Memory
 
 - **Off by default.** Without `--memory-db` (or `MULTIBOT_MEMORY_DB`) no memory tools exist and nothing is stored.

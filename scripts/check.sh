@@ -173,3 +173,24 @@ PYTHONPATH=src python -m multi_bot_agentic.cli replay \
   --run-id check-guardrails-tripped \
   --event-type guardrail_result \
   --format text
+
+# Agent Skills: validate the example, load it in a run, and fork the run without the directory (recorded text).
+PYTHONPATH=src python -m multi_bot_agentic.cli skills validate examples/skills
+MULTIBOT_FAKE_TOOL=load_skill PYTHONPATH=src python -m multi_bot_agentic.cli run \
+  --goal "Write the release notes for 2.4" \
+  --provider fake \
+  --run-id check-skills \
+  --skills examples/skills \
+  --event-log /tmp/multi-bot-agentic-check.sqlite
+MULTIBOT_FAKE_TOOL=load_skill PYTHONPATH=src python -m multi_bot_agentic.cli fork \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --run-id check-skills \
+  --at-step 0 \
+  --new-run-id check-skills-fork \
+  --provider fake
+skill_loads=$(PYTHONPATH=src python -m multi_bot_agentic.cli replay \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --run-id check-skills-fork \
+  --event-type skill_load \
+  --format text)
+grep "source=recorded from=check-skills#" <<< "$skill_loads"

@@ -4,6 +4,12 @@
 
 ### Added
 
+- [Agent Skills](docs/guides/AGENT_SKILLS_GUIDE.md): `run`, `resume`, and `fork --skills DIR` offer folders in the open
+  `SKILL.md` format. The model sees names and descriptions, loads instructions with `load_skill`, and reads bundled text
+  files with `read_skill_file`; nothing is executed and `allowed-tools` grants nothing. `skill_load` events hold the exact
+  text with its SHA-256, and `resume` and `fork` reuse it. `skills list` and `skills validate` check folders (exit 1 when
+  a skill is invalid). Symlinks inside a skill are refused, and skills are read from disk on Linux and macOS only.
+  Example: `examples/skills/release-notes`.
 - Security Scan workflow: `pip-audit` and `bandit -r src -ll` on every pull request to `main`, on `main`, and every Monday.
 - Kimi K3.2 Flash (`kimi-k3.2-flash`, on Moonshot's API since December 2026) has a built-in price: $0.30 input / $0.006
   cached / $1.20 output per 1M tokens, verified 2026-12-29. Before, a run with `--max-cost-usd` on it stopped after its

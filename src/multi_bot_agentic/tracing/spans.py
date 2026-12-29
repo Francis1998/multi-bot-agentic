@@ -27,6 +27,7 @@ from enum import IntEnum
 from typing import Any, Final
 
 from multi_bot_agentic.event_log import EventRecord
+from multi_bot_agentic.skills.tools import skill_call
 from multi_bot_agentic.tracing.privacy import MAX_ERROR_CHARS, redact_text, redact_value, to_json_object
 from multi_bot_agentic.tracing.timeline import (
     Approval,
@@ -304,6 +305,9 @@ def tool_error_type(call: ToolCall) -> str | None:
     memory = memory_operation(call)
     if memory is not None and isinstance(memory.get("status"), str):
         return f"memory_{memory['status']}"
+    skill = skill_operation(call)
+    if skill is not None and isinstance(skill.get("status"), str):
+        return f"skill_{skill['status']}"
     error_kind = call.metadata.get("error_kind")
     return error_kind if isinstance(error_kind, str) and error_kind else "tool_error"
 
@@ -337,6 +341,19 @@ def memory_label(memory: Mapping[str, Any]) -> str:
     label = f"{memory.get('op')}: {memory.get('status')}"
     version = memory.get("version")
     return label + (f" v{version}" if isinstance(version, int) and not isinstance(version, bool) else "")
+
+
+def skill_operation(call: ToolCall) -> Mapping[str, Any] | None:
+    """Return the summary a skill tool call recorded (``op``, ``skill``, ``sha256``, ...), or ``None``."""
+
+    return skill_call(call.metadata)
+
+
+def skill_label(skill: Mapping[str, Any]) -> str:
+    """Describe a skill load without its content or file names: ``release-notes 1a2b3c4d5e6f, disk``."""
+
+    name = redact_text(str(skill.get("skill")))
+    return f"{name} {str(skill.get('sha256'))[:12]}, {skill.get('source')}"
 
 
 def run_error_type(timeline: RunTimeline) -> str | None:
@@ -644,6 +661,16 @@ class _TraceBuilder:
                     attributes[f"{NAMESPACE}.memory.{name}"] = redact_text(value)
                 elif isinstance(value, (str, int)) and not isinstance(value, bool):
                     attributes[f"{NAMESPACE}.memory.{name}"] = value
+        skill = skill_operation(call)
+        if skill is not None:
+            attributes[f"{NAMESPACE}.skill.operation"] = skill["op"]
+            # The author wrote the name, the version, and the file names; a file name counts as content.
+            for name, key in (("name", "skill"), ("version", "version"), ("path", "path")):
+                if isinstance(skill.get(key), str) and (key != "path" or self.include_content):
+                    attributes[f"{NAMESPACE}.skill.{name}"] = redact_text(skill[key])
+            for name in ("status", "source", "sha256"):
+                if isinstance(skill.get(name), str):
+                    attributes[f"{NAMESPACE}.skill.{name}"] = skill[name]
         if call.ok is not None:
             attributes[f"{NAMESPACE}.tool.ok"] = call.ok
             if call.withheld:
@@ -669,7 +696,9 @@ class _TraceBuilder:
         )
         error_type = tool_error_type(call)
         if error_type is not None:
-            span.fail(error_type, call.content or call.failure or error_type)
+            # A failed skill call names the skill's files, which count as content.
+            hidden = skill is not None and not self.include_content
+            span.fail(error_type, error_type if hidden else call.content or call.failure or error_type)
 
     def _handoff(self, handoff: Handoff, agent_span: _SpanDraft, root: _SpanDraft) -> _SpanDraft:
         """Record a handoff event and open the target bot's span."""

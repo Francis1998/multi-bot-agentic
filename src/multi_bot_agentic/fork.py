@@ -44,6 +44,7 @@ from multi_bot_agentic.guardrails import (
 )
 from multi_bot_agentic.models import Decision, EventType, Observation, RunState
 from multi_bot_agentic.safety import SafetyError, SafetyPolicy
+from multi_bot_agentic.skills.tools import skill_call
 from multi_bot_agentic.structured_output import (
     CONTRACT_KEY,
     DEFAULT_OUTPUT_RETRIES,
@@ -1022,7 +1023,17 @@ def _outcome(payload: Mapping[str, Any], used_names: Mapping[str, frozenset[str]
                 return f"{directive} {target}" if target in used_names.get(directive, frozenset()) else directive
         return "reply"
     if kind == "tool":
-        return f"{payload.get('tool')} {'ok' if payload.get('ok') else 'error'}"
+        result = f"{payload.get('tool')} {'ok' if payload.get('ok') else 'error'}"
+        metadata = payload.get("metadata")
+        skill = skill_call(metadata) if isinstance(metadata, dict) else None
+        if skill is not None and not payload.get("ok"):
+            result += f" ({skill.get('status')})"
+        elif skill is not None:
+            # The digest makes two runs that loaded different versions of a skill compare as different.
+            path = f"/{skill['path']}" if skill.get("path") else ""
+            files = f", files {str(skill['files_sha256'])[:12]}" if skill.get("files_sha256") else ""
+            result += f" ({skill.get('skill')}{path} {str(skill.get('sha256'))[:12]}{files})"
+        return result
     if kind == "handoff":
         return f"handoff to {payload.get('to_bot')}"
     return str(kind)
