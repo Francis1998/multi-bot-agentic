@@ -9,6 +9,7 @@ import socket
 import ssl
 import sys
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
@@ -552,6 +553,57 @@ def test_the_trace_total_includes_a_failed_call_that_reported_only_a_cost(event_
 
     root = build_trace(event_log.list_events("r")).spans[0]
     assert root.attributes["multi_bot_agentic.usage.cost_usd"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(("backup_model", "expected"), [("model-b", None), ("model-a", "model-a")])
+def test_the_root_span_names_a_model_only_when_every_attempt_used_it(
+    event_log: SQLiteEventLog, backup_model: str, expected: str | None
+) -> None:
+    class NamesItsModel(SpyProvider):
+        def complete(self, request: ModelRequest, timeout_seconds: float) -> ModelOutput:
+            output = super().complete(request, timeout_seconds)
+            return replace(output, raw={"model": self.model})
+
+    primary = NamesItsModel("fake", "503+billed", "503+billed", model="model-a")
+    runner_for(event_log, primary, NamesItsModel("fake_backup", model=backup_model)).run(GOAL, "r")
+
+    assert build_trace(event_log.list_events("r")).spans[0].attributes.get("gen_ai.request.model") == expected
+
+
+class _DiesBeforeTheAnswer(SQLiteEventLog):
+    """Dies (like a killed process) when the first model answer is written, after its usage."""
+
+    def _insert(self, run_id: str, state: RunState, event_type: EventType, payload: dict[str, Any]) -> EventRecord:
+        if payload.get("kind") == "llm":
+            raise _Killed
+        return super()._insert(run_id, state, event_type, payload)
+
+
+def test_a_fallback_answer_lost_in_a_crash_keeps_its_usage_in_the_trace(tmp_path: Path) -> None:
+    path, cancel = tmp_path / "killed.sqlite", tmp_path / "cancel"
+    log = SQLiteEventLog(path)
+    limits = UsageLimits(max_requests=1)
+    runner_for(log, SpyProvider("fake", "503"), SpyProvider("fake_backup"), limits=limits).run(GOAL, "r")
+    log.close()
+    dying = _DiesBeforeTheAnswer(path)
+    with pytest.raises(_Killed):
+        runner_for(
+            dying, SpyProvider("fake", "503"), SpyProvider("fake_backup"), limits=UsageLimits(max_requests=9)
+        ).resume("r")
+    dying.close()
+    cancel.touch()
+    log = SQLiteEventLog(path)
+    cancelled = runner_for(log, SpyProvider("fake"), SpyProvider("fake_backup"), cancellation_file=cancel).resume("r")
+    events = log.list_events("r")
+    log.close()
+
+    assert cancelled.state is RunState.CANCELLED
+    calls = [step for step in parse_run(events).steps if isinstance(step, ModelCall)]
+    assert [(call.provider, call.usage is not None) for call in calls] == [
+        ("fake", False),
+        ("fake", False),
+        ("fake_backup", True),
+    ]
 
 
 def test_answers_after_a_resume_without_fallbacks_are_attributed_to_their_provider(event_log: SQLiteEventLog) -> None:

@@ -824,9 +824,17 @@ class _TimelineBuilder:
             )
 
     def _drop_untried_attempt(self) -> None:
-        """Forget the next provider's attempt when a usage limit or a cancellation came first."""
+        """Forget the next provider's attempt when a usage limit or a cancellation came first.
 
-        if self.open_action is not None and self.open_action.requested.event_type == "llm_attempt_failed":
+        An attempt that recorded usage did happen: its process died before it recorded the answer.
+        """
+
+        open_action = self.open_action
+        if (
+            open_action is not None
+            and open_action.requested.event_type == "llm_attempt_failed"
+            and self.pending_usage is None
+        ):
             self.open_action = None
 
     def _on_handoff(self, event: EventRecord) -> None:

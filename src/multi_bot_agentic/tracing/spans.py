@@ -483,10 +483,12 @@ class _TraceBuilder:
         if self.agent_name is not None:
             attributes["gen_ai.agent.name"] = self.agent_name
         attributes["gen_ai.conversation.id"] = self.run_id
-        answers = [call for call in self._model_calls() if call.output is not None]
-        models = sorted({model for model in (_model_of(call) for call in answers) if model})
-        if len(models) == 1:
-            attributes["gen_ai.request.model"] = models[0]
+        models = {_model_of(call) for call in self._model_calls()}
+        if not timeline.has_fallbacks:
+            models.discard(None)
+        # Providers differ in a run with fallbacks, so one call without a recorded model leaves the run's open.
+        if len(models) == 1 and None not in models:
+            attributes["gen_ai.request.model"] = next(iter(models))
         # A failed call counts once its provider reported tokens or a cost.
         calls = [
             call

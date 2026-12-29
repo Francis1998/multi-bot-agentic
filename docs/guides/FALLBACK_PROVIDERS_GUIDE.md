@@ -341,6 +341,9 @@ Both projects are more flexible. The fixed rule here keeps a run's behaviour rea
   model call.
 - HTTP 429 is not always temporary. Some providers also use it for an exhausted quota. The run goes on with the next
   provider, and the log shows the 429.
+- An attempt is counted when it ends. If the process is killed while a provider is working, that one attempt is not in
+  the totals, so a resumed run can make one request more than `--max-requests`. This is the same without fallback
+  providers.
 - Provider-reported usage is the only usage counted; see [Requests, usage, and cost](#requests-usage-and-cost) for
   timed-out attempts.
 - Specialists started by [sub-agent delegation](SUBAGENT_DELEGATION_GUIDE.md) use their own provider and get no
