@@ -44,6 +44,7 @@ class EventType(str, Enum):
     OUTPUT_VALIDATION_FAILED = "output_validation_failed"
     FINAL_OUTPUT = "final_output"
     LLM_USAGE = "llm_usage"
+    LLM_ATTEMPT_FAILED = "llm_attempt_failed"
     USAGE_LIMIT_EXCEEDED = "usage_limit_exceeded"
     MEMORY_READ = "memory_read"
     MEMORY_WRITE = "memory_write"

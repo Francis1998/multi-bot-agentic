@@ -30,7 +30,7 @@ from multi_bot_agentic.approval import (
 )
 from multi_bot_agentic.bots import BotRegistryError, BotSpec, load_bot_registry
 from multi_bot_agentic.compare import compare_runs, format_comparison
-from multi_bot_agentic.config import AppConfig, build_llm_adapter
+from multi_bot_agentic.config import AppConfig, build_fallback_adapters, build_llm_adapter
 from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
 from multi_bot_agentic.fork import (
     RUN_FORKED,
@@ -51,6 +51,7 @@ from multi_bot_agentic.guardrails import (
     recorded_guardrails,
     recorded_trip,
 )
+from multi_bot_agentic.llm.fallback import fallback_summary, recorded_fallback_providers
 from multi_bot_agentic.mcp import McpConfigError, McpServerStatus, McpToolset, load_mcp_config
 from multi_bot_agentic.memory.cli import (
     add_memory_flags,
@@ -212,6 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run", help="run an Observe-Decide-Act agent loop")
     run_parser.add_argument("--goal", required=True, help="goal to execute")
     run_parser.add_argument("--provider", default=None, help="fake, openai, claude_code, gemini, kimi")
+    add_fallback_flag(run_parser)
     run_parser.add_argument("--event-log", type=Path, default=None, help="sqlite event log path")
     run_parser.add_argument("--max-steps", type=int, default=None, help="maximum loop steps")
     run_parser.add_argument("--run-id", default=None, help="optional run id")
@@ -239,6 +241,7 @@ def build_parser() -> argparse.ArgumentParser:
     resume_parser.add_argument("--run-id", required=True, help="run id to resume")
     resume_parser.add_argument("--event-log", type=Path, required=True, help="sqlite event log path")
     resume_parser.add_argument("--provider", default=None, help="fake, openai, claude_code, gemini, kimi")
+    add_fallback_flag(resume_parser, " (like --provider, not inherited from the run)")
     resume_parser.add_argument("--max-steps", type=int, default=None, help="maximum loop steps")
     resume_parser.add_argument("--mcp-config", type=Path, default=None, help=MCP_CONFIG_HELP)
     resume_parser.add_argument("--bots", type=Path, help="registry defining the checkpoint bot's tool scope")
@@ -348,6 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
     fork_parser.add_argument(
         "--provider", default=None, help="fake, openai, claude_code, gemini, kimi (default: MULTIBOT_PROVIDER or fake)"
     )
+    add_fallback_flag(fork_parser, " (like --provider, not inherited from the source run)")
     fork_parser.add_argument("--bot", default=None, help="registered bot to continue as (needs --bots)")
     fork_parser.add_argument("--bots", type=Path, default=None, help=BOTS_HELP)
     fork_parser.add_argument(
@@ -442,6 +446,33 @@ def build_parser() -> argparse.ArgumentParser:
     add_memory_parser(subparsers)
     add_skills_parser(subparsers)
     return parser
+
+
+def add_fallback_flag(parser: argparse.ArgumentParser, note: str = "") -> None:
+    """Add the repeatable ``--fallback-provider`` flag to ``parser``."""
+
+    parser.add_argument(
+        "--fallback-provider",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="provider that answers a model call when the ones before it fail with a connection error, a "
+        f"timeout, or HTTP 408, 429 or 5xx; repeat it to add more, tried in order{note}",
+    )
+
+
+def note_failed_attempts(runner: AgentRunner, run_id: str, event_log_path: Path) -> None:
+    """Tell the operator that model calls failed on a provider of the fallback chain (stderr)."""
+
+    failed = runner.failed_attempts
+    if failed:
+        shown = ", ".join(str(attempt) for attempt in failed[:5]) + (", ..." if len(failed) > 5 else "")
+        print(f"note: {_quantity(len(failed), 'model call attempt')} failed: {shown}", file=sys.stderr)
+        print(
+            f"note: details: replay --event-log {event_log_path} --run-id {run_id} "
+            "--event-type llm_attempt_failed --format text",
+            file=sys.stderr,
+        )
 
 
 def add_usage_limit_flags(parser: argparse.ArgumentParser, note: str = "") -> None:
@@ -599,6 +630,7 @@ def run_command(args: argparse.Namespace) -> int:
         guardrails,
     )
     try:
+        fallbacks = build_fallback_adapters(config.provider, args.fallback_provider)
         check_memory_not_event_log(args, config.event_log)
         check_output_file(args.output_file, config.event_log)
         check_output_not_memory(args.output_file, args)
@@ -639,6 +671,7 @@ def run_command(args: argparse.Namespace) -> int:
             price_table=prices,
             memory=memory,
             skills=skills,
+            fallback_providers=fallbacks,
         )
         try:
             result = runner.run(goal=args.goal, run_id=args.run_id, output_contract=contract)
@@ -651,6 +684,7 @@ def run_command(args: argparse.Namespace) -> int:
         except RunBusyError as error:
             print(f"error: {error}", file=diagnostics)
             return EXIT_RUN_BUSY
+    note_failed_attempts(runner, result.run_id, config.event_log)
     return print_result(result, config.event_log, args.output_file)
 
 
@@ -1000,6 +1034,11 @@ def resume_command(args: argparse.Namespace) -> int:
     if prices is None:
         return 2
     try:
+        fallbacks = build_fallback_adapters(config.provider, args.fallback_provider)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    try:
         skills = continue_skills(args, config.event_log, args.run_id)
         bots = load_bot_registry(args.bots) if args.bots is not None else {}
         toolset = start_mcp_toolset(args.mcp_config)
@@ -1037,7 +1076,12 @@ def resume_command(args: argparse.Namespace) -> int:
             price_table=prices,
             memory=memory,
             skills=skills,
+            fallback_providers=fallbacks,
         )
+        recorded = recorded_fallback_providers(event_log.list_events(args.run_id))
+        if recorded and not fallbacks:
+            flags = " ".join(f"--fallback-provider {name}" for name in recorded)
+            print(f"note: run {args.run_id} started with {flags}; this resume has no fallback", file=sys.stderr)
         try:
             result = runner.resume(run_id=args.run_id, reset_usage_limits=args.reset_usage_limits)
         except RunBusyError as error:
@@ -1048,6 +1092,7 @@ def resume_command(args: argparse.Namespace) -> int:
         except (ApprovalError, ResumeError) as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
+        note_failed_attempts(runner, result.run_id, config.event_log)
         return _print_resume_result(result, config.event_log, args.output_file)
 
 
@@ -1249,6 +1294,8 @@ def format_event_text(event: EventRecord) -> str:
             detail = f" action={event.payload.get('action')} rule={rationale.get('rule_id')}"
     elif event.event_type == "action_result":
         detail = f" kind={event.payload.get('kind')}"
+        if event.payload.get("kind") == "llm" and "provider" in event.payload:
+            detail += f" provider={event.payload['provider']} attempt={event.payload.get('attempt')}"
         tool_name = event.payload.get("tool")
         if tool_name is not None:
             detail += f" target={tool_name}"
@@ -1293,6 +1340,14 @@ def format_event_text(event: EventRecord) -> str:
         )
     elif event.event_type == "llm_usage":
         detail = _usage_detail(event.payload)
+    elif event.event_type == "llm_attempt_failed":
+        payload = event.payload
+        detail = (
+            f" step={payload.get('step')} attempt={payload.get('attempt')} provider={payload.get('provider')}"
+            f" model={payload.get('model')} error={payload.get('error_class')} status={payload.get('status') or '-'}"
+            f" usage_reported={str(payload.get('usage_reported') is True).lower()}"
+            f" next={payload.get('next_provider') or '-'}"
+        )
     elif event.event_type in {"memory_read", "memory_write"}:
         detail = memory_event_detail(event.payload, event.event_type)
     elif event.event_type == "skill_load":
@@ -1418,6 +1473,9 @@ def build_run_report(events: list[EventRecord], forks: Iterable[EventRecord] = (
         # A fork's inherited copies follow its run_forked event (seq 1); their calls belong to the parent.
         inherited_through = 1 + lineage.inherited_events if lineage is not None else 0
         report["usage"] = usage_summary(run_events, inherited_through_seq=inherited_through)
+        fallback = fallback_summary(run_events, inherited_through_seq=inherited_through)
+        if fallback is not None:
+            report["fallback"] = fallback
         memory = memory_summary(run_events, inherited_through_seq=inherited_through)
         if memory is not None:
             report["memory"] = memory
@@ -1621,7 +1679,7 @@ def format_history_text(history: RunHistory, trip: GuardrailTrip | None = None) 
             f"{item.step}{'*' if item.inherited else ''}",
             item.bot or "-",
             item.action or "start",
-            item.target or "-",
+            (f"{item.target} -> {item.answered_by}" if item.answered_by else item.target) or "-",
             item.rule_id or "-",
             item.outcome if item.step else "-",
             "yes" if item.forkable else "no",
@@ -1721,10 +1779,12 @@ def fork_command(args: argparse.Namespace) -> int:
                 output_schema=output_schema,
                 output_retries=args.output_retries,
                 guardrails=safety_policy.guardrails,
+                fallback_providers=args.fallback_provider,
             )
             if args.output_file is not None and plan.output_contract is None:
                 raise ValueError(f"run {args.run_id} has no output schema, so --output-file needs --output-schema PATH")
             provider = build_llm_adapter(config.provider)
+            fallbacks = build_fallback_adapters(config.provider, args.fallback_provider)
         except ValueError as error:
             return _report_fork_error(error, diagnostics)
         if args.dry_run:
@@ -1746,6 +1806,7 @@ def fork_command(args: argparse.Namespace) -> int:
             price_table=prices,
             memory=memory,
             skills=skills,
+            fallback_providers=fallbacks,
         )
         try:
             result = runner.fork(
@@ -1770,6 +1831,7 @@ def fork_command(args: argparse.Namespace) -> int:
         f"({_quantity(len(plan.point.prefix), 'event')} inherited{changed})",
         file=sys.stderr,
     )
+    note_failed_attempts(runner, result.run_id, path)
     return print_result(result, path, args.output_file, parent_run_id=args.run_id, fork_step=args.at_step)
 
 
