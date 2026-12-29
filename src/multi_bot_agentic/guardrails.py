@@ -283,11 +283,14 @@ class GuardrailEvaluation:
     def merge(cls, evaluations: Iterable[GuardrailEvaluation | None]) -> GuardrailEvaluation | None:
         """Combine evaluations of several texts by the same guardrails into one: each guardrail's worst verdict."""
 
-        found = [evaluation for evaluation in evaluations if evaluation is not None]
-        if not found:
-            return None
-        verdicts = zip(*(evaluation.checks for evaluation in found), strict=True)
-        return replace(found[0], checks=tuple(min(group, key=_severity) for group in verdicts))
+        merged: GuardrailEvaluation | None = None
+        for evaluation in evaluations:
+            if merged is None or evaluation is None:
+                merged = merged or evaluation
+                continue
+            pairs = zip(merged.checks, evaluation.checks, strict=True)
+            merged = replace(merged, checks=tuple(min(pair, key=_severity) for pair in pairs))
+        return merged
 
     @property
     def triggered(self) -> GuardrailCheck | None:

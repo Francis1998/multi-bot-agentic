@@ -19,6 +19,7 @@ from typing import Final
 MAX_NAME_CHARS: Final[int] = 64
 MAX_DESCRIPTION_CHARS: Final[int] = 1024
 MAX_COMPATIBILITY_CHARS: Final[int] = 500
+MAX_ALLOWED_TOOLS: Final[int] = 100
 FIELDS: Final[tuple[str, ...]] = ("name", "description", "license", "compatibility", "metadata", "allowed-tools")
 
 NAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -88,6 +89,8 @@ def parse_skill_md(text: str, folder: str) -> SkillDocument:
     front_matter, body = _split(text)
     fields = _parse_fields(front_matter)
     problems = _problems(fields, folder)
+    if not problems and has_control_characters(front_matter, allowed="\n\t"):
+        problems.append("a comment in the front matter contains control characters")
     if problems:
         raise SkillFormatError("; ".join(problems))
     metadata = fields.get("metadata")
@@ -300,6 +303,9 @@ def _problems(fields: Mapping[str, str | dict[str, str]], folder: str) -> list[s
         problems.append(
             f"compatibility has {len(fields['compatibility'])} characters (allowed 1-{MAX_COMPATIBILITY_CHARS})"
         )
+    declared = len((_text(fields.get("allowed-tools")) or "").split())
+    if declared > MAX_ALLOWED_TOOLS:
+        problems.append(f"allowed-tools names {declared} tools (limit {MAX_ALLOWED_TOOLS})")
     for key, value in fields.items():
         texts = value.values() if isinstance(value, dict) else (value,)
         # A metadata value such as the version is printed inside a line, so it may not hold line breaks.

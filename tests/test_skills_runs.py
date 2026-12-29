@@ -211,6 +211,22 @@ def test_an_anchored_pattern_applies_to_each_stored_value(log: SQLiteEventLog, s
     assert "secret.txt" not in json.dumps([event.payload for event in log.list_events("r")[1:]])
 
 
+def test_a_guardrail_checks_empty_values_and_the_skill_name(log: SQLiteEventLog, skills_dir: Path) -> None:
+    _write(skills_dir / "notes", BODY, front="metadata:\n  version:\n")
+    with pytest.raises(SkillError, match="guardrail deny blocks"):
+        _runner(log, skills_dir, _Scripted(), guardrails=_deny("^$")).run(GOAL, run_id="catalog")
+
+    _write(skills_dir / "notes", BODY)
+    (skills_dir / "notes" / "references" / "style.md").write_text("")
+    for number, pattern in enumerate(("^$", "^notes$")):
+        # Only the file tool is checked, so the catalog and the load pass.
+        entry = _deny(pattern).describe()[0] | {"tools": ["read_skill_file"]}
+        script = _Scripted("TOOL:load_skill:notes", READ_STYLE, "DONE: ok")
+        guardrails = GuardrailSet.from_config({"guardrails": [entry]})
+        result = _runner(log, skills_dir, script, guardrails=guardrails).run(GOAL, run_id=str(number))
+        assert result.state is RunState.GUARDRAIL_TRIPPED
+
+
 def test_a_length_limit_applies_to_each_text_of_a_load(log: SQLiteEventLog, skills_dir: Path) -> None:
     _write(skills_dir / "notes", "x" * 5_000)
     for limit, state in ((6_000, RunState.SUCCEEDED), (5_000, RunState.GUARDRAIL_TRIPPED)):

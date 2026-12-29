@@ -138,7 +138,7 @@ class SkillEntry:
         """Return each text the guardrails check: the line the model sees, and every author's text the log stores."""
 
         stored = (self.name, self.description, self.version, *self.allowed_tools)
-        return self.line, *(text for text in stored if text)
+        return tuple(dict.fromkeys([self.line, *(text for text in stored if text is not None)]))
 
     def to_dict(self) -> dict[str, Any]:
         """Return the entry as recorded in the event log."""
@@ -825,9 +825,9 @@ def _failed(tool: str, base: dict[str, Any], status: str, message: str) -> Skill
 def _guarded_texts(content: str, event: Mapping[str, Any]) -> tuple[str, ...]:
     """Return a result and each other text its event stores, without repeats."""
 
-    stored = [event.get(name) for name in ("content", "error", "path", "version")]
+    stored = [event.get(name) for name in ("content", "error", "skill", "path", "version")]
     stored += [*(event.get("allowed_tools") or ()), *(item["path"] for item in event.get("files") or ())]
-    return tuple(dict.fromkeys([content, *(str(text) for text in stored if text)]))
+    return tuple(dict.fromkeys([content, *(str(text) for text in stored if text is not None)]))
 
 
 def _is_withheld(event: EventRecord) -> bool:

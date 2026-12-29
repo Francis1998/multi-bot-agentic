@@ -82,7 +82,7 @@ The lines between the two `---` are YAML front matter. These are the fields of t
 | `license` | no | A license name or file |
 | `compatibility` | no | 1-500 characters about the environment the skill expects |
 | `metadata` | no | One level of string values. `metadata.version` is shown and recorded as the skill's version |
-| `allowed-tools` | no | Tool names separated by spaces. Shown and recorded here, but it [grants nothing](#permissions-and-safety) |
+| `allowed-tools` | no | Up to 100 tool names separated by spaces. Shown and recorded here, but it [grants nothing](#permissions-and-safety) |
 
 On 2026-12-29, `skills validate` accepted 18 of the 19 skills in
 [anthropics/skills](https://github.com/anthropics/skills) and all 44 in the curated and system folders of
@@ -95,7 +95,7 @@ is an unquoted value with a colon in it, which is invalid YAML too: write `descr
 
 Control characters and characters that are not displayed (such as direction marks, soft hyphens, and Unicode tag
 characters) are refused in the front matter and in file names, because they can hide text from the person who reviews the
-skill. The two joiners that emoji and some scripts need are allowed. The body is not checked.
+skill. This includes comments. The two joiners that emoji and some scripts need are allowed. The body is not checked.
 
 `skills validate` lists every problem, one line per skill, and exits with 1:
 

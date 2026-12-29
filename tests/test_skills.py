@@ -96,6 +96,9 @@ def test_supported_front_matter_values(front: str, description: str, mark: str) 
         ("name: notes\ndescription: x\u061c", "description contains control characters"),
         ("name: notes\ndescription: x\u200e", "description contains control characters"),
         ("name: notes\ndescription: x\u200f", "description contains control characters"),
+        ("name: notes\ndescription: x # \u200e", "a comment in the front matter contains control characters"),
+        ("name: notes\n# \u200f\ndescription: x", "a comment in the front matter contains control characters"),
+        (f"name: notes\ndescription: x\nallowed-tools: {'a ' * 101}", "allowed-tools names 101 tools (limit 100)"),
     ],
 )
 def test_front_matter_that_breaks_the_specification_is_reported(tmp_path: Path, front: str, reason: str) -> None:
