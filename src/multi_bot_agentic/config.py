@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import os
+import shlex
+import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from multi_bot_agentic.llm.base import LLMAdapter
 from multi_bot_agentic.llm.claude_code_cli import DEFAULT_CLAUDE_CODE_COMMAND, ClaudeCodeCLIAdapter
-from multi_bot_agentic.llm.fake import FAKE_MODEL, FakeLLMAdapter
+from multi_bot_agentic.llm.fake import FAKE_BACKUP_PROVIDER, FAKE_MODEL, FakeLLMAdapter, parse_fake_failures
 from multi_bot_agentic.llm.gemini import GeminiAdapter
 from multi_bot_agentic.llm.kimi import KimiAdapter
 from multi_bot_agentic.llm.openai import DEFAULT_MAX_COMPLETION_TOKENS, OpenAIAdapter
@@ -99,10 +101,13 @@ def build_llm_adapter(provider: str) -> LLMAdapter:
         ValueError: If provider config is missing or unsupported.
     """
 
-    if provider == "fake":
+    if provider in {"fake", FAKE_BACKUP_PROVIDER}:
+        prefix = f"MULTIBOT_{provider.upper()}"
         return FakeLLMAdapter(
             tool_name=os.getenv("MULTIBOT_FAKE_TOOL", "").strip() or "checklist",
-            model=os.getenv("MULTIBOT_FAKE_MODEL", "").strip() or FAKE_MODEL,
+            model=os.getenv(f"{prefix}_MODEL", "").strip() or FAKE_MODEL,
+            provider_name=provider,
+            failures=parse_fake_failures(os.getenv(f"{prefix}_FAILURES", "")),
         )
     if provider == "openai":
         api_key = _required_env("OPENAI_API_KEY")
@@ -128,6 +133,43 @@ def build_llm_adapter(provider: str) -> LLMAdapter:
             max_completion_tokens=_positive_int_env("KIMI_MAX_COMPLETION_TOKENS", DEFAULT_MAX_COMPLETION_TOKENS),
         )
     raise ValueError(f"unsupported provider: {provider}")
+
+
+def build_fallback_adapters(primary: str, names: Sequence[str]) -> tuple[LLMAdapter, ...]:
+    """Build a run's fallback providers, checking the whole chain before the run starts.
+
+    Args:
+        primary: The run's provider.
+        names: ``--fallback-provider`` values, in the order they are tried.
+
+    Returns:
+        One adapter per name; empty without names. The primary is checked either way.
+
+    Raises:
+        ValueError: If a name is unknown, repeated, or the primary provider, or if any provider of the
+            chain is not configured (a missing API key, or no Claude Code executable).
+    """
+
+    seen: set[str] = set()
+    for name in names:
+        if name == primary:
+            raise ValueError(f"--fallback-provider {name} is already the run's provider")
+        if name in seen:
+            raise ValueError(f"--fallback-provider {name} is given more than once")
+        seen.add(name)
+    adapters: list[LLMAdapter] = []
+    for name in (primary, *names):
+        flag = "--provider" if name == primary else "--fallback-provider"
+        try:
+            adapter = build_llm_adapter(name)
+            if names and isinstance(adapter, ClaudeCodeCLIAdapter):
+                command = shlex.split(adapter.command)
+                if not command or shutil.which(command[0]) is None:
+                    raise ValueError("the CLAUDE_CODE_COMMAND executable was not found")
+        except ValueError as error:
+            raise ValueError(f"{flag} {name}: {error}") from error
+        adapters.append(adapter)
+    return tuple(adapters[1:])
 
 
 def _required_env(name: str) -> str:

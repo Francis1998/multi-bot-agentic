@@ -112,6 +112,7 @@ log, so `replay` shows it and a `fork` reuses it after the store has changed
 | Multi-bot handoffs | `HANDOFF:<bot>:<summary>` with per-bot tool allowlists | `bots.py` | [Bot handoff](docs/guides/BOT_HANDOFF_GUIDE.md) |
 | **MCP tool bridge** | Tools from configured stdio servers, with a dual-era (2026-07-28 + legacy) client and no dependencies | `mcp/` | [MCP tools](docs/guides/MCP_TOOLS_GUIDE.md) |
 | Provider adapters | GPT-6.2, Claude Code CLI, Gemini 4, Kimi K3.1, and a fake provider, all sending reasoning-safe parameters | `llm/` | [Configuration](docs/CONFIGURATION.md) |
+| **Fallback providers** | `--fallback-provider NAME` (repeatable) sends a model call that failed with a connection error, a timeout, or HTTP 408, 429, or 5xx to the next provider. Bad requests, bad keys, guardrails, and limits still stop the run. Each failed attempt is an `llm_attempt_failed` event and counts toward `--max-requests`; `report`, `history`, `trace`, and `compare` show who answered | `llm/fallback.py`, `runner.py` | [Fallback providers](docs/guides/FALLBACK_PROVIDERS_GUIDE.md) ([demo GIF](assets/demo/fallback-providers.gif)) |
 | Safety controls | Step budgets, provider timeouts, cancellation file, tool allowlists, goal-size bounds, usage limits, guardrails | `safety.py` | [Safety](docs/SAFETY.md) |
 | **Human-in-the-loop interrupts** | `--require-approval TOOL[,TOOL]` pauses a run durably before matching tool calls (`awaiting_approval` state, exit 3). `approvals list/show`, `approve [--args JSON]`, and `reject --reason` record who decided what and when; `resume` runs an approved call exactly once or feeds a rejection back so the model re-plans. Shown in `replay`, `report`, `history`, and `trace`. The file-backed gate remains for caller-driven flows | `approval.py`, `runner.py`, `cli.py` | [HITL interrupts](docs/guides/HITL_INTERRUPTS_GUIDE.md), [HITL gate](docs/guides/HITL_APPROVAL_GATE_GUIDE.md) |
 | **Overdue approvals** | `approvals overdue --min-age-seconds 900` shows pending calls waiting at least 15 minutes, oldest first. Read-only text or JSON, no arguments, exit 1 when a reviewer is needed | `approval_inbox.py`, `cli.py` | [Check the approval queue](docs/guides/APPROVALS_OVERDUE_GUIDE.md) ([demo GIF](assets/demo/approvals-overdue.gif)) |
@@ -165,6 +166,7 @@ See [`.env.example`](.env.example) for other overrides.
   [Run fork (time travel)](docs/guides/RUN_FORK_GUIDE.md),
   [Human-in-the-loop interrupts](docs/guides/HITL_INTERRUPTS_GUIDE.md),
   [Usage & cost limits](docs/guides/USAGE_LIMITS_GUIDE.md),
+  [Fallback providers](docs/guides/FALLBACK_PROVIDERS_GUIDE.md),
   [Long-term memory](docs/guides/LONG_TERM_MEMORY_GUIDE.md),
   [Guardrails](docs/guides/GUARDRAILS_GUIDE.md),
   [Agent Skills](docs/guides/AGENT_SKILLS_GUIDE.md),
@@ -217,7 +219,7 @@ docs/                    architecture, safety, configuration, quickstart, guides
 For development, [install the dev extra](docs/QUICKSTART.md#install), then run [`bash scripts/check.sh`](scripts/check.sh).
 The [CI matrix](.github/workflows/ci.yml) runs it on Python 3.10, 3.11, and 3.12: Ruff lint/format, strict mypy,
 pytest (including the [actual demo script](tests/test_portfolio_agentic_contract.py)), and fake-provider CLI
-smokes for replay, trace, fork, approval, schema correction, usage limits, long-term memory (recall across runs
+smokes for replay, trace, fork, approval, schema correction, usage limits, fallback providers, long-term memory (recall across runs
 and a fork that reuses a recorded read), and guardrails. No live LLM calls.
 
 The [security scan](.github/workflows/security.yml) runs on every pull request to `main`, on `main` itself, and every

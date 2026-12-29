@@ -121,6 +121,7 @@ class _MermaidRenderer:
         label = agent_name.strip() if agent_name and agent_name.strip() else "Orchestrator"
         self.orchestrator = _Participant("O", label)
         self.agents: dict[str | None, _Participant] = {}
+        self.fallbacks: dict[str, _Participant] = {}
         self.tools: dict[str, _Participant] = {}
         self.human: _Participant | None = None
         self._asked: set[str] = set()
@@ -146,7 +147,7 @@ class _MermaidRenderer:
 
         timeline = self.timeline
         lines = ["sequenceDiagram", f"{_INDENT}autonumber"]
-        participants = [self.orchestrator, *self.agents.values(), *self.tools.values()]
+        participants = [self.orchestrator, *self.agents.values(), *self.fallbacks.values(), *self.tools.values()]
         if self.human is not None:
             participants.append(self.human)
         for participant in participants:
@@ -188,7 +189,7 @@ class _MermaidRenderer:
             self._agent(self.timeline.initial_bot)
         for step in self.timeline.steps:
             if isinstance(step, ModelCall):
-                self._agent(step.agent)
+                self._model(step)
             elif isinstance(step, ToolCall):
                 self._tool(step)
             elif isinstance(step, Handoff):
@@ -207,6 +208,14 @@ class _MermaidRenderer:
             self.agents[bot] = participant
         return participant
 
+    def _model(self, call: ModelCall) -> _Participant:
+        """Return the participant of a model call: its bot, the run's provider, or its fallback provider."""
+
+        if call.agent is not None or not self.timeline.has_fallbacks or call.provider == self.timeline.provider:
+            return self._agent(call.agent)
+        alias = f"F{len(self.fallbacks) + 1}"
+        return self.fallbacks.setdefault(call.provider, _Participant(alias, f"LLM {call.provider}"))
+
     def _tool(self, call: ToolCall) -> _Participant:
         """Return (declaring on first use) the participant of a tool or its MCP server."""
 
@@ -222,8 +231,9 @@ class _MermaidRenderer:
     def _model_call(self, call: ModelCall) -> list[str]:
         """Return the request and reply arrows of a provider call."""
 
-        agent = self._agent(call.agent).alias
-        lines = [self._arrow("O", "->>", agent, f"call_llm ({call.decision.rule_id})")]
+        agent = self._model(call).alias
+        asked = f"call_llm {call.provider}" if self.timeline.has_fallbacks else "call_llm"
+        lines = [self._arrow("O", "->>", agent, f"{asked} ({call.decision.rule_id})")]
         if call.output is not None:
             kind, target = model_directive(call.output)
             reply = {"tool": "TOOL", "handoff": "HANDOFF", "done": "DONE", "text": "reply"}[kind]
@@ -237,8 +247,9 @@ class _MermaidRenderer:
         elif call.interrupted:
             lines.append(self._arrow(agent, "--x", "O", "interrupted (no result recorded)"))
         elif call.failure is not None:
+            error_type = call.error_type or classify_failure(call.failure)
             lines.append(
-                self._arrow(agent, "--x", "O", self._error_label(classify_failure(call.failure), call.failure))
+                self._arrow(agent, "--x", "O", self._error_label(error_type, None if call.error_type else call.failure))
             )
         else:
             lines.append(self._note("no result recorded", over=agent))

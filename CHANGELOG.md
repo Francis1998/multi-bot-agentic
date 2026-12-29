@@ -4,6 +4,14 @@
 
 ### Added
 
+- [Fallback providers](docs/guides/FALLBACK_PROVIDERS_GUIDE.md) (demo `assets/demo/fallback-providers.gif`):
+  `--fallback-provider NAME` on `run`, `resume`, and `fork` (repeatable, `AgentRunner(fallback_providers=...)`) sends a
+  model call that failed with a connection error, a timeout, or HTTP 408, 429, or 5xx to the next provider. Every call
+  starts at `--provider` again. Other failures stop the run as before. Each failed attempt is recorded as an
+  `llm_attempt_failed` event without the prompt or the error message and counts toward `--max-requests`; usage it
+  reported is counted once at the price of the provider that failed. `replay`, `report`, `history`, `trace`, and
+  `compare` show who answered. `MULTIBOT_FAKE_FAILURES` and the second offline provider `fake_backup` rehearse it
+  without network access. Runs without the flag write the same events as before.
 - [Agent Skills](docs/guides/AGENT_SKILLS_GUIDE.md): `run`, `resume`, and `fork --skills DIR` offer folders in the open
   `SKILL.md` format. The model sees names and descriptions, loads instructions with `load_skill`, and reads bundled text
   files with `read_skill_file`; nothing is executed and `allowed-tools` grants nothing. `skill_load` events hold the exact
@@ -232,6 +240,11 @@
 
 ### Fixed
 
+- A provider answer that is cut off midway fails the run with a recorded reason. Before, `run`, `resume`, and `fork`
+  ended with a traceback and left the run unfinished.
+- A Claude Code command that prints its JSON result and then hangs until the timeout keeps the cost of that result in
+  the run's usage. Before, the cost was lost. The root span of `trace` also counts failed calls that reported only a
+  cost.
 - Provider calls refuse redirects and URLs that are not `http`/`https`. Before, an endpoint set with
   `OPENAI_BASE_URL` or `KIMI_BASE_URL` that answered with a redirect could send the API key to another host, because
   Python's `urlopen` repeats the `Authorization` header there; a `file://` URL was read as a model answer.

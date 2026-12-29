@@ -1,8 +1,9 @@
 """Provider usage parsing, run usage totals, and run-level usage limits.
 
 Every model call the runner makes is recorded as an ``llm_usage`` event (provider, model, bot,
-normalized :class:`~multi_bot_agentic.models.Usage`, cost). A run's totals are the sum of its
-``llm_usage`` events, so ``resume`` continues them from the log, and a fork, whose inherited events
+normalized :class:`~multi_bot_agentic.models.Usage`, cost). A failed attempt of a run with fallback
+providers that reported no usage is an ``llm_attempt_failed`` event only, and counts as a request. A run's
+totals are the sum of these events, so ``resume`` continues them from the log, and a fork, whose inherited events
 include the source's ``llm_usage`` events up to its fork point, starts from the totals at that point.
 
 :class:`UsageLimits` bounds a run's requests, tokens, and cost. Limits are checked before every
@@ -16,7 +17,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Final
 
 from multi_bot_agentic.event_log import EventRecord
@@ -274,6 +275,27 @@ class UsageTotals:
         valid_usd = float(usd) if isinstance(usd, (int, float)) and not isinstance(usd, bool) else None
         return self.add(Usage.from_dict(payload.get("usage")), valid_usd)
 
+    def add_failed_request(self) -> UsageTotals:
+        """Return the totals with one failed attempt added whose provider reported no usage.
+
+        It counts as a request only: no token or cost total can include what was not reported.
+        """
+
+        return replace(self, requests=self.requests + 1)
+
+    def add_event(self, event: EventRecord) -> UsageTotals:
+        """Return the totals with ``event`` added; events that record no model call change nothing.
+
+        A failed attempt that reported usage recorded an ``llm_usage`` event of its own, so its
+        ``llm_attempt_failed`` event is not counted again.
+        """
+
+        if event.event_type == EventType.LLM_USAGE.value:
+            return self.add_record(event.payload)
+        if event.event_type == EventType.LLM_ATTEMPT_FAILED.value and event.payload.get("usage_reported") is not True:
+            return self.add_failed_request()
+        return self
+
     def merge(self, other: UsageTotals) -> UsageTotals:
         """Return the sum of two totals."""
 
@@ -303,12 +325,11 @@ class UsageTotals:
 
     @classmethod
     def from_events(cls, events: Iterable[EventRecord]) -> UsageTotals:
-        """Sum the ``llm_usage`` events among ``events``."""
+        """Sum the model calls recorded among ``events`` (see :meth:`add_event`)."""
 
         totals = cls()
         for event in events:
-            if event.event_type == EventType.LLM_USAGE.value:
-                totals = totals.add_record(event.payload)
+            totals = totals.add_event(event)
         return totals
 
 
@@ -474,15 +495,15 @@ class UsageLimits:
 
 
 def usage_rows(events: Sequence[EventRecord], key: str) -> list[dict[str, Any]]:
-    """Group ``llm_usage`` events by ``bot`` or by ``provider`` and ``model``, with totals per group."""
+    """Group model calls by ``bot`` or by ``provider`` and ``model``, with totals per group."""
 
     groups: dict[tuple[Any, ...], UsageTotals] = {}
     for event in events:
-        if event.event_type != EventType.LLM_USAGE.value:
+        if event.event_type not in {EventType.LLM_USAGE.value, EventType.LLM_ATTEMPT_FAILED.value}:
             continue
         payload = event.payload
         group = (payload.get("bot"),) if key == "bot" else (payload.get("provider"), payload.get("model"))
-        groups[group] = groups.get(group, UsageTotals()).add_record(payload)
+        groups[group] = groups.get(group, UsageTotals()).add_event(event)
     names = ("bot",) if key == "bot" else ("provider", "model")
     return [
         {**dict(zip(names, group, strict=True)), **totals.to_dict()}

@@ -5,7 +5,8 @@ Span shapes follow the OpenTelemetry GenAI semantic conventions (Development sta
 
 * one root ``invoke_agent`` span (kind ``INTERNAL``) for the orchestrated run;
 * an ``invoke_agent {bot}`` child span for each stretch of the run a registered bot was active;
-* a ``chat {model}`` (``generate_content`` for Gemini) span for every provider call;
+* a ``chat {model}`` (``generate_content`` for Gemini) span for every provider call, failed attempts
+  of a run with fallback providers included;
 * an ``execute_tool {tool}`` span for every built-in or MCP tool call;
 * span events for handoffs, approvals, guardrail checks, checkpoints, resumes, fork points,
   output-schema validations, and the terminal decision;
@@ -27,6 +28,7 @@ from enum import IntEnum
 from typing import Any, Final
 
 from multi_bot_agentic.event_log import EventRecord
+from multi_bot_agentic.llm.fallback import ALL_FAILED
 from multi_bot_agentic.skills.tools import skill_call
 from multi_bot_agentic.tracing.privacy import MAX_ERROR_CHARS, redact_text, redact_value, to_json_object
 from multi_bot_agentic.tracing.timeline import (
@@ -60,7 +62,7 @@ PROVIDER_NAMES: Final[Mapping[str, str]] = {
 # Adapters whose API maps to a different well-known ``gen_ai.operation.name`` than ``chat``.
 OPERATION_NAMES: Final[Mapping[str, str]] = {"gemini": "generate_content"}
 # Adapters that run in-process; their inference spans use kind INTERNAL instead of CLIENT.
-IN_PROCESS_PROVIDERS: Final[frozenset[str]] = frozenset({"fake"})
+IN_PROCESS_PROVIDERS: Final[frozenset[str]] = frozenset({"fake", "fake_backup"})
 # Prefix of attributes and events that have no GenAI semantic-convention equivalent.
 NAMESPACE: Final[str] = "multi_bot_agentic"
 OTHER_ERROR: Final[str] = "_OTHER"
@@ -246,11 +248,14 @@ def classify_failure(reason: str) -> str:
 
     Returns:
         The HTTP status code for ``HTTP Error NNN`` reasons, ``timeout`` for timeouts,
-        ``step_budget_exhausted`` when the run ran out of steps, otherwise ``_OTHER``.
+        ``step_budget_exhausted`` when the run ran out of steps, ``all_providers_failed`` when no
+        fallback provider answered either, otherwise ``_OTHER``.
     """
 
     if reason == "step budget exhausted":
         return "step_budget_exhausted"
+    if reason.startswith(f"{ALL_FAILED}: "):
+        return "all_providers_failed"
     match = _HTTP_ERROR.search(reason)
     if match is not None:
         return match.group(1)
@@ -478,10 +483,18 @@ class _TraceBuilder:
         if self.agent_name is not None:
             attributes["gen_ai.agent.name"] = self.agent_name
         attributes["gen_ai.conversation.id"] = self.run_id
-        models = sorted({model for model in (_model_of(call) for call in self._model_calls()) if model})
-        if len(models) == 1:
-            attributes["gen_ai.request.model"] = models[0]
-        calls = [call for call in self._model_calls() if call.output is not None or call.usage is not None]
+        models = {_model_of(call) for call in self._model_calls()}
+        if not timeline.has_fallbacks:
+            models.discard(None)
+        # Providers differ in a run with fallbacks, so one call without a recorded model leaves the run's open.
+        if len(models) == 1 and None not in models:
+            attributes["gen_ai.request.model"] = next(iter(models))
+        # A failed call counts once its provider reported tokens or a cost.
+        calls = [
+            call
+            for call in self._model_calls()
+            if call.output is not None or call.usage is not None or call.cost_usd is not None
+        ]
         usages = [_usage(call) for call in calls]
         if usages and all(
             input_tokens is not None and output_tokens is not None for input_tokens, output_tokens in usages
@@ -595,6 +608,8 @@ class _TraceBuilder:
         if output_tokens is not None:
             attributes["gen_ai.usage.output_tokens"] = output_tokens
         attributes.update(_usage_details(call))
+        if call.attempt is not None:
+            attributes[f"{NAMESPACE}.llm.attempt"] = call.attempt
         attributes.update(_decision_attributes(call.decision))
         if call.output is not None:
             attributes[f"{NAMESPACE}.llm.directive"] = model_directive(call.output)[0]
@@ -620,7 +635,7 @@ class _TraceBuilder:
         if call.interrupted:
             span.fail("interrupted", call.failure or "interrupted before a result was recorded")
         elif call.output is None and call.failure is not None:
-            span.fail(classify_failure(call.failure), call.failure)
+            span.fail(call.error_type or classify_failure(call.failure), call.failure)
 
     def _tool_span(self, call: ToolCall, parent: _SpanDraft) -> None:
         """Create an ``execute_tool`` span for one built-in or MCP tool call."""

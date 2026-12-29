@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Final, TypeAlias, TypeGuard
 
 from multi_bot_agentic.event_log import EventRecord
+from multi_bot_agentic.llm.fallback import HTTP_ERROR, failure_label, recorded_fallback_providers
 
 # Terminal event types and the run state each one records.
 TERMINAL_EVENT_STATES: Mapping[str, str] = {
@@ -93,6 +94,9 @@ class ModelCall:
         usage: Normalized token usage from the call's ``llm_usage`` event (counters may be ``None``).
         cost_usd: The call's cost, or ``None`` when it was unpriced or recorded no ``llm_usage`` event.
         model: Model id the call was priced as, from its ``llm_usage`` event.
+        attempt: 1 for the run's provider, 2 for its first fallback provider, and so on; ``None`` for a
+            run without fallback providers. Every attempt is a ``ModelCall`` of its own.
+        error_type: ``error.type`` of a failed attempt (an HTTP status or an error class).
     """
 
     decision: DecisionRef
@@ -109,6 +113,8 @@ class ModelCall:
     usage: Mapping[str, Any] | None = None
     cost_usd: float | None = None
     model: str | None = None
+    attempt: int | None = None
+    error_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -402,6 +408,8 @@ class RunTimeline:
         output_schema_sha256: Digest of the run's output schema, when it has one.
         usage_limit_exceeded: True when a usage limit stopped the run and it was not resumed since.
         guardrails_sha256: Digest of the run's guardrails, when it has any.
+        has_fallbacks: True when the run was started with fallback providers or recorded an attempt of one, so
+            its model calls can have different providers.
     """
 
     run_id: str
@@ -421,6 +429,7 @@ class RunTimeline:
     output_schema_sha256: str | None = None
     usage_limit_exceeded: bool = False
     guardrails_sha256: str | None = None
+    has_fallbacks: bool = False
 
     @property
     def final_state(self) -> str:
@@ -508,13 +517,19 @@ def parse_run(events: Sequence[EventRecord]) -> RunTimeline:
 
 @dataclass
 class _OpenAction:
-    """A requested action still waiting for its result."""
+    """A requested action still waiting for its result.
+
+    After a failed model call attempt, ``requested`` is that attempt's event: the next attempt starts there,
+    with ``provider`` and ``attempt`` set.
+    """
 
     decision: DecisionRef
     requested: EventRecord
     agent: str | None
     inputs: tuple[ObservationRef, ...]
     next_at: str | None = None
+    provider: str | None = None
+    attempt: int | None = None
 
 
 @dataclass
@@ -574,6 +589,8 @@ class _TimelineBuilder:
             output_schema_sha256=_output_schema_sha256(first),
             usage_limit_exceeded=self.outcome is None and last.state == "usage_limit_exceeded",
             guardrails_sha256=_guardrails_sha256(first),
+            has_fallbacks=bool(recorded_fallback_providers(self.events))
+            or any(isinstance(step, ModelCall) and step.attempt is not None for step in self.steps),
         )
 
     def _consume(self, event: EventRecord) -> None:
@@ -598,7 +615,10 @@ class _TimelineBuilder:
         elif event.event_type == "llm_usage":
             if self.open_action is not None and self.open_action.decision.action == "call_llm":
                 self.pending_usage = payload
+        elif event.event_type == "llm_attempt_failed":
+            self._on_attempt_failed(event)
         elif event.event_type == "usage_limit_exceeded":
+            self._drop_untried_attempt()
             self.steps.append(_usage_limit_stop(event))
         elif event.event_type == "checkpoint":
             self.seen_checkpoint = True
@@ -722,10 +742,14 @@ class _TimelineBuilder:
                     started_at=open_action.requested.timestamp,
                     ended_at=event.timestamp,
                     agent=open_action.agent,
-                    provider=open_action.decision.target or self.provider or "unknown",
+                    provider=_optional_str(payload.get("provider"))
+                    or open_action.decision.target
+                    or self.provider
+                    or "unknown",
                     inputs=open_action.inputs,
                     output=str(payload.get("output", "")),
                     metadata=_mapping(payload.get("metadata")),
+                    attempt=_attempt_number(payload),
                     **self._take_usage(),
                 )
             )
@@ -759,6 +783,60 @@ class _TimelineBuilder:
                 )
             )
 
+    def _on_attempt_failed(self, event: EventRecord) -> None:
+        """Record a failed model call attempt; the next provider's attempt starts when it failed."""
+
+        open_action = self.open_action
+        if open_action is None or open_action.decision.action != "call_llm":
+            return
+        payload = event.payload
+        error_class = str(payload.get("error_class") or "other")
+        status = payload.get("status")
+        usage = self._take_usage()
+        model = _optional_str(payload.get("model"))
+        self.steps.append(
+            ModelCall(
+                decision=open_action.decision,
+                requested_seq=open_action.requested.seq,
+                started_at=open_action.requested.timestamp,
+                ended_at=event.timestamp,
+                agent=open_action.agent,
+                provider=_optional_str(payload.get("provider")) or open_action.decision.target or "unknown",
+                inputs=open_action.inputs,
+                output=None,
+                metadata={"model": model} if model is not None else {},
+                failure=failure_label(error_class, status),
+                attempt=_attempt_number(payload),
+                error_type=str(status) if error_class == HTTP_ERROR else error_class,
+                **usage,
+            )
+        )
+        following = _optional_str(payload.get("next_provider"))
+        attempt = _attempt_number(payload)
+        self.open_action = None
+        if following is not None:
+            self.open_action = replace(
+                open_action,
+                requested=event,
+                next_at=None,
+                provider=following,
+                attempt=None if attempt is None else attempt + 1,
+            )
+
+    def _drop_untried_attempt(self) -> None:
+        """Forget the next provider's attempt when a usage limit or a cancellation came first.
+
+        An attempt that recorded usage did happen: its process died before it recorded the answer.
+        """
+
+        open_action = self.open_action
+        if (
+            open_action is not None
+            and open_action.requested.event_type == "llm_attempt_failed"
+            and self.pending_usage is None
+        ):
+            self.open_action = None
+
     def _on_handoff(self, event: EventRecord) -> None:
         """Record a completed handoff and switch the active bot."""
 
@@ -787,6 +865,7 @@ class _TimelineBuilder:
         payload = event.payload
         state = event.state if event.state in _FAILED_STATES else TERMINAL_EVENT_STATES[event.event_type]
         reason = _optional_str(payload.get("reason"))
+        self._drop_untried_attempt()
         if self.open_action is not None:
             ended_at = self.open_action.next_at or event.timestamp
             self._close_open_action(ended_at=ended_at, failure=reason or state, interrupted=False)
@@ -831,7 +910,8 @@ class _TimelineBuilder:
                     started_at=open_action.requested.timestamp,
                     ended_at=ended_at,
                     agent=open_action.agent,
-                    provider=decision.target or self.provider or "unknown",
+                    provider=open_action.provider or decision.target or self.provider or "unknown",
+                    attempt=open_action.attempt,
                     inputs=open_action.inputs,
                     output=None,
                     metadata={},
@@ -871,6 +951,13 @@ class _TimelineBuilder:
             "cost_usd": float(usd) if isinstance(usd, (int, float)) and not isinstance(usd, bool) else None,
             "model": _optional_str(payload.get("model")),
         }
+
+
+def _attempt_number(payload: Mapping[str, Any]) -> int | None:
+    """Return the ``attempt`` a model call event recorded, if any."""
+
+    attempt = payload.get("attempt")
+    return attempt if isinstance(attempt, int) and not isinstance(attempt, bool) else None
 
 
 def _usage_limit_stop(event: EventRecord) -> UsageLimitStop:

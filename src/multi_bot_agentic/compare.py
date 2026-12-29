@@ -65,13 +65,15 @@ def _decision(step: HistoryStep) -> dict[str, str | None]:
     outcome = step.outcome
     if step.action == "call_llm" and outcome.startswith(("TOOL ", "HANDOFF ")):
         outcome = outcome.partition(" ")[0]
-    return {
+    decision = {
         "bot": step.bot,
         "action": step.action,
         "target": step.target,
         "rule_id": step.rule_id,
         "outcome": outcome,
     }
+    # Only when a fallback provider answered, so other runs compare as before.
+    return decision if step.answered_by is None else {**decision, "answered_by": step.answered_by}
 
 
 def compare_histories(left: RunHistory, right: RunHistory) -> Comparison:
@@ -84,7 +86,11 @@ def compare_histories(left: RunHistory, right: RunHistory) -> Comparison:
         a, b = baseline.get(step), candidate.get(step)
         if a == b:
             continue
-        fields = ("presence",) if a is None or b is None else tuple(k for k in a if a[k] != b[k])
+        fields = (
+            ("presence",)
+            if a is None or b is None
+            else tuple(k for k in dict.fromkeys((*a, *b)) if a.get(k) != b.get(k))
+        )
         changes.append(StepDifference(step, fields, a, b))
     return Comparison(RunSummary.from_history(left), RunSummary.from_history(right), tuple(changes))
 
@@ -177,8 +183,8 @@ def format_comparison(result: Comparison) -> str:
                 (
                     str(change.step),
                     field,
-                    _display(a[field]) if a else "<absent>",
-                    _display(b[field]) if b else "<absent>",
+                    _display(a.get(field)) if a else "<absent>",
+                    _display(b.get(field)) if b else "<absent>",
                 )
             )
     widths = [max(map(len, column)) for column in zip(*rows, strict=True)]

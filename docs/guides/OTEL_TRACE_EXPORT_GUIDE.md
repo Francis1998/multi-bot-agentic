@@ -195,6 +195,7 @@ Runs without bots, which includes everything started with `multi-bot-agentic run
 | `decision` (`finish`, `fail`, `cancel`) | `multi_bot_agentic.decision` event on the root. A `fail` rule id becomes the root's `error.type` |
 | `action_requested` | Action span start |
 | `action_result`, `kind: llm` | `chat` span end, with `gen_ai.request.model`, `gen_ai.response.finish_reasons`, and `gen_ai.usage.input_tokens`/`output_tokens` when the adapter recorded them. The output becomes `gen_ai.output.messages` (content only) |
+| `llm_attempt_failed` | End of a failed attempt's own `chat` span (status ERROR, `error.type`, `multi_bot_agentic.llm.attempt`) and start of the next attempt's; see [Fallback providers](FALLBACK_PROVIDERS_GUIDE.md#reports-history-traces-and-comparisons) |
 | `action_result`, `kind: tool` | `execute_tool` span end. `ok: false` sets status ERROR and `error.type`. MCP metadata adds `mcp.method.name=tools/call`, `mcp.protocol.version`, and `network.transport=pipe` to the same span |
 | `action_result`, `kind: handoff` | `multi_bot_agentic.handoff` event on the source bot's span (`from_bot`, `to_bot`, rule id; the summary is content only), then an `invoke_agent {to_bot}` span |
 | `action_result`, `kind: approval` | `multi_bot_agentic.approval` event (`tool`, `status`, `request_id`) on the active bot's span. Record approvals with `multi_bot_agentic.approval.record_approval` |

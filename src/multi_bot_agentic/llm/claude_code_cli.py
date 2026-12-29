@@ -7,7 +7,7 @@ import shlex
 import subprocess
 from typing import Any
 
-from multi_bot_agentic.llm.base import BilledCallError, render_output_contract, render_tool_catalog
+from multi_bot_agentic.llm.base import BilledCallError, ProviderCallError, render_output_contract, render_tool_catalog
 from multi_bot_agentic.models import ModelOutput, ModelRequest, Usage
 from multi_bot_agentic.usage import parse_anthropic_usage
 
@@ -47,8 +47,10 @@ class ClaudeCodeCLIAdapter:
             Normalized model output.
 
         Raises:
-            BilledCallError: If Claude Code failed (nonzero exit or an error result) but reported usage or cost.
-            RuntimeError: If Claude Code timed out or failed without reporting usage.
+            BilledCallError: If Claude Code failed (nonzero exit, an error result, or a timeout) but reported
+                usage or cost.
+            ProviderCallError: If Claude Code timed out or failed without reporting usage. Both errors carry
+                the HTTP status of the API error when the JSON result names one (``api_error_status``).
         """
 
         command = shlex.split(self.command)
@@ -64,7 +66,16 @@ class ClaudeCodeCLIAdapter:
                 timeout=timeout_seconds,
             )
         except subprocess.TimeoutExpired as error:
-            raise RuntimeError(f"Claude Code timed out after {timeout_seconds}s: {command[0]}") from error
+            message = f"Claude Code timed out after {timeout_seconds}s: {command[0]}"
+            # The process may have printed its whole result before it hung: keep what that call cost.
+            result = _json_result(_captured_text(error.stdout))
+            usage, model, cost = _accounting(result) if result is not None else (None, None, None)
+            status = _api_error_status(result)
+            if usage is not None or cost is not None:
+                raise BilledCallError(
+                    message, usage=usage, model=model, cost_usd=cost, status=status, timed_out=True
+                ) from error
+            raise ProviderCallError(message, status=status, timed_out=True) from error
         result = _json_result(completed.stdout)
         usage, model, cost = _accounting(result) if result is not None else (None, None, None)
         failure: str | None = None
@@ -73,10 +84,11 @@ class ClaudeCodeCLIAdapter:
         elif result is not None and result.get("is_error") is True:
             failure = f"Claude Code reported an error result: {result.get('subtype') or 'error'}"
         if failure is not None:
+            status = _api_error_status(result)
             # Error results still carry the usage and cost of what ran, so the call may be billed.
             if usage is not None or cost is not None:
-                raise BilledCallError(failure, usage=usage, model=model, cost_usd=cost)
-            raise RuntimeError(failure)
+                raise BilledCallError(failure, usage=usage, model=model, cost_usd=cost, status=status)
+            raise ProviderCallError(failure, status=status)
         raw: dict[str, Any] = {"command": command[0], "returncode": completed.returncode}
         if result is None:
             return ModelOutput(
@@ -97,6 +109,14 @@ class ClaudeCodeCLIAdapter:
         )
 
 
+def _captured_text(output: str | bytes | None) -> str:
+    """Return the output captured before a timeout; ``subprocess`` reports it as bytes even in text mode."""
+
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output or ""
+
+
 def _json_result(stdout: str) -> dict[str, Any] | None:
     """Return the result object Claude Code prints with ``--output-format json``, else ``None``."""
 
@@ -110,6 +130,13 @@ def _json_result(stdout: str) -> dict[str, Any] | None:
     if not isinstance(payload, dict) or payload.get("type") != "result":
         return None
     return payload
+
+
+def _api_error_status(result: dict[str, Any] | None) -> int | None:
+    """Return the HTTP status of the API error that ended the session, when the JSON result names one."""
+
+    status = result.get("api_error_status") if result is not None else None
+    return status if type(status) is int and 400 <= status <= 599 else None
 
 
 def _accounting(result: dict[str, Any]) -> tuple[Usage | None, str | None, float | None]:

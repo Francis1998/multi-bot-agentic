@@ -55,7 +55,7 @@ fail, or cancel. A tool request may first pause for approval. The LLM never invo
 
 ## Durable Event Log
 
-The sqlite event log stores every lifecycle transition, observation, decision, action request, action result, model call's usage and cost (`llm_usage`), usage-limit stop, human-approval interrupt and decision, output-schema validation (`output_validation_failed`, `final_output`), long-term memory read and write (`memory_read`, `memory_write`), skill load (`skill_load`), guardrail check (`guardrail_result`), and failure with a per-run sequence number. A run can be replayed without calling a provider. Its `run_leases` table holds the lease of the process currently continuing each run (see [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts)); it is operational state, not part of the replayed history.
+The sqlite event log stores every lifecycle transition, observation, decision, action request, action result, model call's usage and cost (`llm_usage`), failed attempt of a run with fallback providers (`llm_attempt_failed`), usage-limit stop, human-approval interrupt and decision, output-schema validation (`output_validation_failed`, `final_output`), long-term memory read and write (`memory_read`, `memory_write`), skill load (`skill_load`), guardrail check (`guardrail_result`), and failure with a per-run sequence number. A run can be replayed without calling a provider. Its `run_leases` table holds the lease of the process currently continuing each run (see [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts)); it is operational state, not part of the replayed history.
 
 `run` creates the log file and its directory when they are missing. Commands that read a log (`replay`, `report`, `resume`, `history`, `trace`, and `fork`) never create one: a missing `--event-log` fails with `error: event log not found: <path>` and exit code 2, so a mistyped path is not mistaken for a run that recorded nothing.
 
@@ -71,6 +71,11 @@ Adapters normalize GPT/OpenAI, Claude Code CLI, Gemini, Kimi/Moonshot, and the d
 `ModelOutput` also carries the call's normalized `Usage` (input, output, cached input, reasoning, and total tokens;
 unknown counters stay `null`), the model id it is priced as, and a cost the provider reported itself (see
 [Usage Accounting And Limits](#usage-accounting-and-limits)).
+
+With `--fallback-provider`, `AgentRunner` sends a model call that failed with a retryable failure to the next provider.
+`llm/fallback.py` classifies the exception by type and HTTP status, and the failed attempt and its usage are recorded
+in one transaction. Between two attempts the runner checks the cancellation file and the usage limits. See the
+[Fallback Providers Guide](guides/FALLBACK_PROVIDERS_GUIDE.md).
 
 Adapters send only parameters the current models accept. The OpenAI adapter (also used for Kimi) calls Chat
 Completions with `model`, `messages`, and `max_completion_tokens`, and sends no sampling parameters, reasoning effort,
@@ -246,13 +251,14 @@ call_llm -> provider -> Usage parsed from the provider's usage block -> priced (
 limits   -> before each call_llm (deciding):  totals already at a limit  -> usage_limit_exceeded, nothing recorded for the call
          -> after each call_llm (acting):     totals beyond a limit      -> usage_limit_exceeded, its checkpoint closes the step
 stop     -> state_transition + usage_limit_exceeded event (limit, value, cap, phase, step) + checkpoint, one transaction -> exit 5
-resume   -> totals = sum of the run's llm_usage events; limits = recorded limits, each replaced by a --max-* flag
+fallback -> before each further attempt (acting): cancelled, or totals already at a limit -> stop; the call is repeated on resume
+resume   -> totals = sum of the run's llm_usage events, plus one request per failed attempt without usage; limits = recorded limits, each replaced by a --max-* flag
 ```
 
 - `usage.py` parses provider usage (OpenAI-compatible `usage`, Gemini `usageMetadata`, Claude Code's JSON result),
   sums `llm_usage` events into `UsageTotals`, and checks `UsageLimits`; `pricing.py` holds the dated USD price table
   (effective-dated rates, long-context surcharges, `MULTIBOT_PRICES_FILE` overrides).
-- Totals live only in `llm_usage` events, so they cannot drift: `resume` rebuilds them, and a fork, whose inherited
+- Totals live only in `llm_usage` and `llm_attempt_failed` events, so they cannot drift: `resume` rebuilds them, and a fork, whose inherited
   events include the source's `llm_usage` events, starts from the totals at its fork point.
 - Limits are recorded in `run_created` and every checkpoint (`usage_limits`), so they survive a resume; a resume
   that is still over its limit writes nothing. A limit the totals cannot measure (no tokens reported, unpriced model)

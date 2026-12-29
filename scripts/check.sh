@@ -113,6 +113,29 @@ PYTHONPATH=src python -m multi_bot_agentic.cli replay \
 PYTHONPATH=src python -m multi_bot_agentic.cli report \
   --event-log /tmp/multi-bot-agentic-check.sqlite \
   --run-id check-usage
+# Fallback providers: HTTP 503 moves each failed call to the second offline provider (exit 0); HTTP 401 stops
+# the run without trying it (exit 2).
+MULTIBOT_FAKE_FAILURES=503,429 PYTHONPATH=src python -m multi_bot_agentic.cli run \
+  --goal "Create a launch checklist for an AI agent platform" \
+  --provider fake \
+  --fallback-provider fake_backup \
+  --run-id check-fallback \
+  --event-log /tmp/multi-bot-agentic-check.sqlite
+fallbacks=$(PYTHONPATH=src python -m multi_bot_agentic.cli replay \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --run-id check-fallback \
+  --event-type llm_attempt_failed \
+  --format text)
+grep "status=503 usage_reported=false next=fake_backup" <<< "$fallbacks"
+grep "status=429 usage_reported=false next=fake_backup" <<< "$fallbacks"
+status=0
+MULTIBOT_FAKE_FAILURES=401 PYTHONPATH=src python -m multi_bot_agentic.cli run \
+  --goal "Create a launch checklist for an AI agent platform" \
+  --provider fake \
+  --fallback-provider fake_backup \
+  --run-id check-fallback-refused \
+  --event-log /tmp/multi-bot-agentic-check.sqlite || status=$?
+test "$status" -eq 2
 # Long-term memory: run 1 stores a fact, run 2 recalls it, the read is recorded, and a fork reuses it.
 rm -f /tmp/multi-bot-agentic-check.sqlite.memory /tmp/multi-bot-agentic-check.sqlite.memory-wal \
   /tmp/multi-bot-agentic-check.sqlite.memory-shm

@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Sequence
+from email.message import Message
+from http import HTTPStatus
+from io import BytesIO
+from urllib.error import HTTPError
 
+from multi_bot_agentic.llm.base import BilledCallError
 from multi_bot_agentic.memory.tools import MEMORY_TOOL_NAMES, READ_TOOLS, hit_texts
 from multi_bot_agentic.models import ModelOutput, ModelRequest, Observation
 from multi_bot_agentic.skills.tools import (
@@ -19,6 +26,39 @@ from multi_bot_agentic.usage import estimate_usage
 
 # Model id the fake provider reports by default; the price table prices it at $0.
 FAKE_MODEL = "fake"
+# A second offline provider, so a run can rehearse a fallback without network access or API keys.
+FAKE_BACKUP_PROVIDER = "fake_backup"
+
+_SCRIPTED = re.compile(r"ok|connection|(?:timeout|[45][0-9]{2})(?:\+billed)?")
+
+
+def parse_fake_failures(text: str) -> tuple[str, ...]:
+    """Parse a failure script such as ``503,timeout,ok,429+billed``: one entry per model call, in order.
+
+    ``ok`` answers the call; ``timeout``, ``connection``, or an HTTP status from 400 to 599 fails it, and
+    ``+billed`` after a timeout or a status makes the failed call report usage first. Calls after the last
+    entry succeed.
+
+    Args:
+        text: Comma-separated script; blank means no failures.
+
+    Returns:
+        The entries.
+
+    Raises:
+        ValueError: If an entry is not one of the above.
+    """
+
+    if not text.strip():
+        return ()
+    entries = tuple(entry.strip() for entry in text.split(","))
+    for entry in entries:
+        if _SCRIPTED.fullmatch(entry) is None:
+            raise ValueError(
+                f"invalid scripted failure {entry[:40]!r}; use ok, timeout, connection, or an HTTP status "
+                "from 400 to 599; +billed may follow a timeout or a status"
+            )
+    return entries
 
 
 class FakeLLMAdapter:
@@ -26,7 +66,14 @@ class FakeLLMAdapter:
 
     provider_name = "fake"
 
-    def __init__(self, tool_name: str = "checklist", model: str = FAKE_MODEL) -> None:
+    def __init__(
+        self,
+        tool_name: str = "checklist",
+        model: str = FAKE_MODEL,
+        *,
+        provider_name: str = "fake",
+        failures: Sequence[str] = (),
+    ) -> None:
         """Initialize the adapter.
 
         Args:
@@ -35,10 +82,15 @@ class FakeLLMAdapter:
             model: Model id the deterministic usage is priced as (``MULTIBOT_FAKE_MODEL``). The
                 default ``fake`` costs nothing; a priced id such as ``gpt-6.2-sol`` rehearses cost
                 limits offline.
+            provider_name: Name the adapter answers as (``fake`` or ``fake_backup``).
+            failures: Scripted outcome of each call, in order (see :func:`parse_fake_failures`;
+                ``MULTIBOT_FAKE_FAILURES``). The adapter counts its calls, so a new process starts over.
         """
 
         self.tool_name = tool_name
         self.model = model
+        self.provider_name = provider_name
+        self._failures = list(parse_fake_failures(",".join(failures)))
 
     def complete(self, request: ModelRequest, timeout_seconds: float) -> ModelOutput:
         """Return deterministic model output.
@@ -58,8 +110,13 @@ class FakeLLMAdapter:
             (``memory_search``/``memory_get``) or what it stored or deleted. With ``tool_name="load_skill"``
             it loads the skill whose description shares the most words with the goal, reads the first
             bundled file those instructions name, and answers with the skill, its digest, and its first step.
+
+        Raises:
+            OSError: For a scripted failure, with the exception type a real adapter raises.
+            BilledCallError: For a scripted failure that reports usage.
         """
 
+        self._raise_scripted_failure(request)
         latest = request.observations[-1] if request.observations else None
         if latest is not None and latest.source == CORRECTION_SOURCE and request.output_schema is not None:
             tool_results = [item for item in request.observations if item.source.startswith("tool:")]
@@ -98,6 +155,28 @@ class FakeLLMAdapter:
             usage=estimate_usage(request, text),
             model=self.model,
         )
+
+    def _raise_scripted_failure(self, request: ModelRequest) -> None:
+        """Raise the failure scripted for this call, if any."""
+
+        kind, _, billed = (self._failures.pop(0) if self._failures else "ok").partition("+")
+        if kind == "ok":
+            return
+        status = int(kind) if kind.isdigit() else None
+        if billed:
+            raise BilledCallError(
+                f"{self.provider_name} provider: scripted {kind} after reporting usage",
+                usage=estimate_usage(request, ""),
+                model=self.model,
+                status=status,
+                timed_out=kind == "timeout",
+            )
+        if status is not None:
+            known = {item.value: item.phrase for item in HTTPStatus}
+            raise HTTPError(f"fake://{self.provider_name}", status, known.get(status, "Scripted"), Message(), BytesIO())
+        if kind == "timeout":
+            raise TimeoutError(f"{self.provider_name} provider: scripted call timed out")
+        raise ConnectionRefusedError(f"{self.provider_name} provider: scripted connection failure")
 
     def _first_argument(self, request: ModelRequest) -> str:
         """Return the first tool call's argument: the goal, or the skill that fits it best."""

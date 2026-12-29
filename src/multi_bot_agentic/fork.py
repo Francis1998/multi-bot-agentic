@@ -42,6 +42,7 @@ from multi_bot_agentic.guardrails import (
     GuardrailSet,
     recorded_guardrails,
 )
+from multi_bot_agentic.llm.fallback import FALLBACK_KEY, recorded_fallback_providers
 from multi_bot_agentic.models import Decision, EventType, Observation, RunState
 from multi_bot_agentic.safety import SafetyError, SafetyPolicy
 from multi_bot_agentic.skills.tools import skill_call
@@ -102,7 +103,7 @@ class ForkLineage:
         bot: Bot whose tool scope the fork continued with, if any.
         max_steps: Step budget of the fork, inherited steps included.
         overrides: Settings that differ from the parent at the fork point (``goal``, ``bot``, ``provider``,
-            ``output_schema``, ``output_retries``, ``guardrails``).
+            ``fallback_providers``, ``output_schema``, ``output_retries``, ``guardrails``).
     """
 
     run_id: str
@@ -153,6 +154,7 @@ class HistoryStep:
         forkable: True when the state after the step was recorded, so ``fork --at-step`` accepts it.
         inherited: True when the step was copied from a parent run by a fork.
         event_seq: Sequence number of the event that recorded the state after the step.
+        answered_by: Fallback provider that answered a model call instead of its target, if any.
     """
 
     step: int
@@ -164,6 +166,7 @@ class HistoryStep:
     forkable: bool
     inherited: bool
     event_seq: int | None
+    answered_by: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary."""
@@ -177,6 +180,7 @@ class HistoryStep:
             "outcome": self.outcome,
             "forkable": self.forkable,
             "inherited": self.inherited,
+            **({"answered_by": self.answered_by} if self.answered_by is not None else {}),
         }
 
 
@@ -337,6 +341,8 @@ class ForkPlan:
             ],
             "next_decision": next_decision,
         }
+        if FALLBACK_KEY in self.lineage:
+            payload[FALLBACK_KEY] = list(self.lineage[FALLBACK_KEY])
         if self.output_contract is not None:
             payload["output_contract"] = self.output_contract.summary()
         if self.guardrails:
@@ -530,6 +536,7 @@ def plan_fork(
     output_schema: OutputSchema | None = None,
     output_retries: int | None = None,
     guardrails: GuardrailSet | None = None,
+    fallback_providers: Sequence[str] = (),
 ) -> ForkPlan:
     """Validate a fork and compute what it will write and run, without writing anything.
 
@@ -567,6 +574,8 @@ def plan_fork(
         output_schema: New output schema, or ``None`` to keep the source's.
         output_retries: New correction-round budget, or ``None`` to keep the source's.
         guardrails: Guardrails of the fork; ``None`` or an empty set keeps the source's.
+        fallback_providers: Names of the fork's fallback providers, in order. Like ``provider`` they are
+            the fork's own: the source's are not inherited, and a difference is recorded as an override.
 
     Returns:
         The fork plan.
@@ -660,6 +669,8 @@ def plan_fork(
         overrides["bot"] = bot
     if provider != scan.history.provider:
         overrides["provider"] = provider
+    if tuple(fallback_providers) != recorded_fallback_providers(events):
+        overrides[FALLBACK_KEY] = list(fallback_providers)
     source_sha = source_contract.schema.sha256 if source_contract is not None else None
     if contract is not None and contract.schema.sha256 != source_sha:
         overrides["output_schema"] = {"schema_sha256": contract.schema.sha256, "source": contract.schema.source}
@@ -683,6 +694,8 @@ def plan_fork(
         "max_steps": policy.max_steps,
         "overrides": overrides,
     }
+    if fallback_providers:
+        lineage[FALLBACK_KEY] = list(fallback_providers)
     if contract is not None:
         lineage[CONTRACT_KEY] = contract.to_payload()
     if fork_guardrails:
@@ -762,6 +775,7 @@ class _PendingStep:
     target: str | None
     rule_id: str | None
     outcome: str = "no result"
+    answered_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -924,6 +938,8 @@ def _scan(events: Sequence[EventRecord]) -> _Scan:
                 active_bot = _optional_str(payload.get("to_bot"))
             if pending is not None:
                 pending.outcome = _outcome(payload, used_names)
+                answered = _optional_str(payload.get("provider")) if payload.get("kind") == "llm" else None
+                pending.answered_by = answered if answered != pending.target else None
         elif kind == OUTPUT_VALIDATION_FAILED:
             if pending is not None:
                 pending.outcome = "output invalid"
@@ -1004,6 +1020,7 @@ def _history_step(
         forkable=forkable,
         inherited=lineage is not None and step <= lineage.fork_step,
         event_seq=event_seq,
+        answered_by=pending.answered_by,
     )
 
 

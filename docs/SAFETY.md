@@ -12,6 +12,12 @@
   (exit code 5); a limit the run cannot measure (no tokens reported, unpriced model) counts as breached. See
   [Usage Limits](#usage-limits).
 - **Timeouts**: each provider call has a timeout.
+- **Fallback providers (opt-in egress)**: with `--fallback-provider`, a call that failed with a connection error, a
+  timeout, or HTTP 408, 429, or 5xx is sent to the next provider named, so that provider sees the prompt too. Bad
+  credentials, rejected requests, unverified certificates, guardrails, and usage limits stop the run instead. Every
+  attempt counts toward `--max-requests`. A failed attempt that reported no usage cannot count toward token or cost
+  limits even if the provider bills it; `report` lists it. See the
+  [Fallback Providers Guide](guides/FALLBACK_PROVIDERS_GUIDE.md#limits).
 - **Provider endpoints (fail closed)**: HTTP provider calls go only to `http://` or `https://` URLs and do not follow
   redirects, so an API key is never sent to a host other than the configured one.
 - **Cancellation**: a cancellation file can stop a run before the next action.
