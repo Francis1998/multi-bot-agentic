@@ -428,6 +428,10 @@ def test_vendor_text_in_place_of_a_model_id_or_a_finish_reason_is_neither_stored
         ("Authorization: Basic cGxhaW46cGxhaW4=", "[REDACTED]"),
         ("proxy http://plain:plain@proxy.example failed", "proxy http://[REDACTED]@proxy.example failed"),
         ("-----BEGIN PRIVATE KEY----- plain", "[PRIVATE KEY]"),
+        ('error: api_key="plain:value"', 'error: api_key="[REDACTED]"'),
+        ("failed: localhost:4318/v1 token=plainvalue", "failed: localhost:4318/v1 token=[REDACTED]"),
+        ('{"error": "password: plainvalue"}', '{"error": "password: [REDACTED]"}'),
+        ('error: api_key="' + "plain: " * 1_000 + '"', 'error: api_key="[REDACTED]'),
     ],
 )
 def test_the_message_for_the_terminal_masks_credentials(message: str, shown: str) -> None:

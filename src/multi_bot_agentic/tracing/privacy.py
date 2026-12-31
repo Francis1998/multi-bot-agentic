@@ -33,10 +33,11 @@ _TRUNCATION_MARKER: Final[str] = "...[truncated]"
 _REDACTED: Final[str] = "[REDACTED]"
 _MAX_DEPTH: Final[int] = 32
 
-# ``key: value``, ``key=value``, and ``"key": "value"`` pairs inside free text.
+# ``key: value``, ``key=value``, and ``"key": "value"`` pairs inside free text. A quoted value whose closing quote
+# is missing (the text was cut) ends with its line.
 _KEY_VALUE: Final[re.Pattern[str]] = re.compile(
     r"""(?P<key>["']?[A-Za-z][A-Za-z0-9_.-]{0,63}["']?)(?P<separator>\s*[:=]\s*)(?!//)"""
-    r"""(?P<value>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[A-Z_]+\]|[^\s"',;&}\])]+)"""
+    r"""(?P<value>"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|\[[A-Z_]+\]|[^\s"',;&}\])]+)"""
 )
 
 # Values in a URL's query, the user and password before its host, and HTTP credentials.
@@ -70,7 +71,7 @@ def redact_text(text: str, limit: int | None = MAX_CONTENT_CHARS) -> str:
 
 
 def _scrub(text: str) -> str:
-    return _KEY_VALUE.sub(_redact_pair, _REDACTOR.redact(redact_secrets(text)).redacted_text)
+    return _redact_pairs(_REDACTOR.redact(redact_secrets(text)).redacted_text)
 
 
 def redact_message(text: str, limit: int) -> str:
@@ -139,14 +140,22 @@ def is_sensitive_key(key: str) -> bool:
     return _SANITIZER.sanitize({key.replace("-", "_"): ""}).redaction_count > 0
 
 
-def _redact_pair(match: re.Match[str]) -> str:
-    """Replace the value of a sensitive ``key: value`` pair found in text."""
+def _redact_pairs(text: str) -> str:
+    """Replace the value of every sensitive ``key: value`` pair in ``text``.
 
-    if not is_sensitive_key(match.group("key").strip("\"'")):
-        return match.group(0)
-    value = match.group("value")
-    quote = value[0] if value[0] in "\"'" else ""
-    return f"{match.group('key')}{match.group('separator')}{quote}{_REDACTED}{quote}"
+    The value of another pair is searched too: ``error: api_key=...`` holds a pair inside a pair.
+    """
+
+    parts, position = [], 0
+    while (match := _KEY_VALUE.search(text, position)) is not None:
+        value = match.group("value")
+        parts.append(text[position : match.start("value")])
+        position = match.start("value")
+        if is_sensitive_key(match.group("key").strip("\"'")):
+            quote = value[0] if value[0] in "\"'" else ""
+            parts.append(f"{quote}{_REDACTED}{quote}")
+            position = match.end()
+    return "".join([*parts, text[position:]])
 
 
 def _redact(value: Any, limit: int | None, *, depth: int) -> Any:
