@@ -244,9 +244,18 @@
   text, and `trace` exported it by default. That text can repeat the prompt, and for Claude Code it holds the command's
   stderr. `run`, `resume`, `fork`, and sub-agents now record the provider, the kind of failure, the HTTP status, and the
   exception class, for example `provider openai failed: HTTP Error 503 (HTTPError)`, and the same as fields in
-  `provider_error`. The CLI shows the text once on stderr. `trace` no longer exports the text that older logs hold,
-  unless `--include-content` is given. The `error.type` of such runs is now `connection_error` or `tls_verification`
+  `provider_error`. The CLI shows the text once on stderr, with credentials masked. `trace` no longer exports the text
+  that older logs hold, unless `--include-content` is given, and `resume` and `fork` no longer send a failed
+  sub-agent's text from such a log to a model or copy it into new events. The `error.type` of such runs is now `connection_error` or `tls_verification`
   where it was `_OTHER`, and it no longer depends on the wording of an exception.
+- Claude Code with `--output-format json`: truncated output, `is_error` that is not true or false, or a result without
+  text fails the call. Before, such output became the model's answer, error message included. A failure that Claude
+  Code explains only on stdout, such as a missing login, is now shown.
+- A provider URL with a space or an invalid port fails the run with a reason. Before, `run` ended with a traceback that
+  repeated the URL and left the run unfinished.
+- Trace exports and approval previews mask more credential formats: `sk-proj-...` and `sk-ant-...` keys, Google, AWS,
+  GitHub, and Slack keys, private keys, and values of `x-api-key`. A model id or finish reason that is not shaped like
+  one is neither recorded nor exported.
 - `fork` ran the guardrails on every skill of the catalog twice, so a custom guardrail was called twice per text.
 - An approved `read_skill_file` call whose skill folder was replaced by a symlink is refused with status `changed`. It
   was refused before too, but as `missing`, with the advice to pass `--skills`.

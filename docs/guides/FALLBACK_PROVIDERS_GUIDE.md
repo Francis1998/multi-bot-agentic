@@ -92,7 +92,7 @@ might answer anyway, and you would not learn about it, so the run fails:
 
 This reason holds the provider, the kind of failure, and the status only. The provider's own message is not recorded,
 because it can repeat the prompt, and `trace` exports the reason by default. The CLI shows the message of the failure
-that ended the run once, on stderr, with secrets redacted and cut to 1,000 characters:
+that ended the run once, on stderr, with known credential formats masked and cut to 1,000 characters:
 
 ```text
 note: message from fake (shown here only, not recorded): HTTP Error 401: Unauthorized
@@ -117,7 +117,9 @@ These never cause a fallback either, because they are decisions of the runner an
 
 Claude Code is a local command, so its failures are read from its JSON result: with
 `--output-format json` in `CLAUDE_CODE_COMMAND`, the HTTP status of the API error (`api_error_status`) is used as in
-the table. Without JSON output, only a timeout of the command moves to the next provider. If the command printed its
+the table. An output that is not one complete JSON result, or a result whose fields have the wrong type, is an
+unusable answer and fails the run. Do not add `--verbose`: Claude Code then prints a list. Without JSON output, only a
+timeout of the command moves to the next provider. If the command printed its
 complete JSON result and then hung until the timeout, that result still counts: its cost is recorded, and an HTTP
 status in it decides instead of the timeout.
 

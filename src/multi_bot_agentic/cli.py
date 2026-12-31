@@ -84,7 +84,6 @@ from multi_bot_agentic.skills.cli import (
     open_skills,
     skills_command,
 )
-from multi_bot_agentic.skills.format import has_control_characters
 from multi_bot_agentic.skills.library import SkillError
 from multi_bot_agentic.skills.tools import (
     SkillContinuationError,
@@ -480,18 +479,13 @@ def note_failed_attempts(runner: AgentRunner, run_id: str, event_log_path: Path)
 
 
 def note_provider_error(runner: AgentRunner) -> None:
-    """Show the message of the provider error that ended the run (stderr); no event or export holds it.
+    """Show the message of the provider error that ended the run, redacted (stderr); no event or export holds it."""
 
-    It is redacted like a trace and kept on one line without control characters: a server or a command wrote it.
-    """
-
-    from multi_bot_agentic.tracing.privacy import redact_text
+    from multi_bot_agentic.tracing.privacy import redact_message
 
     failed = runner.provider_error
     if failed is not None and failed.message.strip():
-        message = failed.message[: 100 * MAX_PROVIDER_MESSAGE_CHARS]
-        printable = "".join(" " if has_control_characters(char) else char for char in message)
-        text = redact_text(" ".join(printable.split()), MAX_PROVIDER_MESSAGE_CHARS)
+        text = redact_message(failed.message, MAX_PROVIDER_MESSAGE_CHARS)
         print(f"note: message from {failed.provider} (shown here only, not recorded): {text}", file=sys.stderr)
 
 

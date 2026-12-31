@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
+from multi_bot_agentic.llm.fallback import without_provider_text
 from multi_bot_agentic.models import EventType, Observation, RunState
 from multi_bot_agentic.usage import UsageLimits
 
@@ -69,7 +70,7 @@ class CheckpointSnapshot:
 
 
 def observation_from_dict(payload: dict[str, Any]) -> Observation:
-    """Rebuild an observation from a persisted dictionary.
+    """Rebuild an observation from a persisted dictionary, without provider error text of earlier versions.
 
     Args:
         payload: Observation dictionary from a checkpoint or event.
@@ -78,6 +79,7 @@ def observation_from_dict(payload: dict[str, Any]) -> Observation:
         Reconstructed observation.
     """
 
+    payload = without_provider_text(payload)
     kwargs: dict[str, Any] = {
         "source": str(payload["source"]),
         "content": str(payload["content"]),

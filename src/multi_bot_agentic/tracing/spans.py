@@ -28,7 +28,8 @@ from enum import IntEnum
 from typing import Any, Final
 
 from multi_bot_agentic.event_log import EventRecord
-from multi_bot_agentic.llm.fallback import ALL_FAILED
+from multi_bot_agentic.llm.base import finish_reason, model_id
+from multi_bot_agentic.llm.fallback import ALL_FAILED, without_provider_text
 from multi_bot_agentic.skills.tools import skill_call
 from multi_bot_agentic.tracing.privacy import MAX_ERROR_CHARS, redact_text, redact_value, to_json_object
 from multi_bot_agentic.tracing.timeline import (
@@ -288,16 +289,16 @@ def exported_failure(reason: str, *, provider: str | None, provider_text: bool, 
 def exported_tool_failure(call: ToolCall, error_type: str, *, include_content: bool) -> str:
     """Return the text a trace may show for a failed tool call.
 
-    A failed skill call names the skill's files, which count as content. The result of a failed sub-agent quotes the
-    sub-agent's own failure reason, in logs of earlier versions with its provider's message; its own trace has it.
+    A failed skill call names the skill's files, which count as content. So does the message of a failed sub-agent's
+    provider, which only logs of earlier versions hold.
     """
 
-    if not include_content:
-        if skill_operation(call) is not None:
-            return error_type
-        if "child_run_id" in call.metadata and "child_state" in call.metadata:
-            return f"specialist {call.metadata.get('specialist_id')} ended in {call.metadata['child_state']}"
-    return call.content or call.failure or error_type
+    if include_content:
+        return call.content or call.failure or error_type
+    if skill_operation(call) is not None:
+        return error_type
+    content = without_provider_text({"content": call.content, "metadata": call.metadata})["content"]
+    return content or call.failure or error_type
 
 
 def failed_provider(timeline: RunTimeline) -> str | None:
@@ -648,9 +649,9 @@ class _TraceBuilder:
         if model:
             attributes["gen_ai.request.model"] = model
         attributes["gen_ai.conversation.id"] = self.run_id
-        finish_reason = call.metadata.get("finish_reason")
-        if isinstance(finish_reason, str) and finish_reason:
-            attributes["gen_ai.response.finish_reasons"] = [finish_reason]
+        finished = finish_reason(call.metadata.get("finish_reason"))
+        if finished is not None:
+            attributes["gen_ai.response.finish_reasons"] = [finished]
         input_tokens, output_tokens = _usage(call)
         if input_tokens is not None:
             attributes["gen_ai.usage.input_tokens"] = input_tokens
@@ -931,10 +932,9 @@ def _decision_attributes(decision: DecisionRef, *, brief: bool = False) -> dict[
 
 
 def _model_of(call: ModelCall) -> str | None:
-    """Return the model recorded by the adapter, if any."""
+    """Return the model recorded by the adapter, if any; text that is no model id is not exported."""
 
-    model = call.metadata.get("model")
-    return model if isinstance(model, str) and model else None
+    return model_id(call.metadata.get("model"))
 
 
 def _usage(call: ModelCall) -> tuple[int | None, int | None]:
@@ -966,8 +966,9 @@ def _usage_details(call: ModelCall) -> dict[str, Any]:
             attributes["gen_ai.usage.reasoning.output_tokens"] = reasoning
     if call.cost_usd is not None:
         attributes[f"{NAMESPACE}.usage.cost_usd"] = call.cost_usd
-    if call.model is not None:
-        attributes[f"{NAMESPACE}.usage.priced_model"] = call.model
+    priced = model_id(call.model)
+    if priced is not None:
+        attributes[f"{NAMESPACE}.usage.priced_model"] = priced
     return attributes
 
 

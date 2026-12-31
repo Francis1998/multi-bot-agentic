@@ -428,6 +428,10 @@ _SECRETS: Final[Mapping[str, re.Pattern[str]]] = {
     "private_key": re.compile(r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----"),
     "slack_token": re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{10,}"),
 }
+# A whole key, or the rest of the text when its end is missing.
+_PRIVATE_KEY_BLOCK: Final[re.Pattern[str]] = re.compile(
+    rf"(?s){_SECRETS['private_key'].pattern}.*?(?:-----END [A-Z ]{{0,40}}PRIVATE KEY-----|\Z)"
+)
 _KIND_LABELS: Final[Mapping[str, str]] = {
     "email": "email address",
     "phone": "phone number",
@@ -454,6 +458,15 @@ def find_secrets(text: str, kinds: Iterable[str] = SECRET_KINDS) -> tuple[str, .
 
     wanted = set(kinds)
     return tuple(kind for kind in SECRET_KINDS if kind in wanted and _SECRETS[kind].search(text))
+
+
+def redact_secrets(text: str) -> str:
+    """Return ``text`` with every credential :func:`find_secrets` knows replaced; a private key up to its end."""
+
+    for kind, pattern in _SECRETS.items():
+        if kind != "private_key":
+            text = pattern.sub("[TOKEN]", text)
+    return _PRIVATE_KEY_BLOCK.sub("[PRIVATE KEY]", text)
 
 
 def _has_email(text: str) -> bool:

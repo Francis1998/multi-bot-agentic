@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from http.client import BadStatusLine, IncompleteRead
+from http.client import HTTPException, InvalidURL
 from typing import IO, Any
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -40,9 +40,9 @@ def post_json(
         Decoded JSON object.
 
     Raises:
-        ValueError: If ``url`` is not an ``http``/``https`` URL or the response is not a JSON object.
+        ValueError: If ``url`` is not a valid ``http``/``https`` URL or the response is not a JSON object.
         OSError: If the request fails or is answered with a redirect or an error status
-            (``urllib.error.HTTPError``), or the connection breaks before the whole answer arrived.
+            (``urllib.error.HTTPError``), or the connection breaks before a whole HTTP answer arrived.
     """
 
     if urlsplit(url).scheme not in ("http", "https"):
@@ -56,7 +56,10 @@ def post_json(
     try:
         with build_opener(_NoRedirect()).open(request, timeout=timeout_seconds) as response:
             body = response.read()
-    except (BadStatusLine, IncompleteRead) as error:
+    except InvalidURL:
+        # Its message repeats the URL, which can hold a key.
+        raise ValueError("the provider URL has a character or a port that is not allowed") from None
+    except HTTPException as error:
         if isinstance(error, OSError):
             raise
         raise ConnectionError(f"the provider closed the connection early ({type(error).__name__})") from error

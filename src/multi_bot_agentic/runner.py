@@ -49,12 +49,14 @@ from multi_bot_agentic.guardrails import rejection_observation as guardrail_refu
 from multi_bot_agentic.lifecycle import InvalidTransitionError, RunStateMachine
 from multi_bot_agentic.llm.base import BilledCallError, LLMAdapter
 from multi_bot_agentic.llm.fallback import (
+    CALL_ERRORS,
     FALLBACK_KEY,
     PROVIDER_ERROR_KEY,
     CallFailure,
     FailedAttempt,
     classify_error,
     failure_reason,
+    without_provider_text,
 )
 from multi_bot_agentic.memory.tools import MemoryCallContext, MemoryTool, MemoryToolkit, RecordedReads, guarded_text
 from multi_bot_agentic.models import (
@@ -553,6 +555,7 @@ class AgentRunner:
                 (or the recorded ones cannot be rebuilt), or only one of the run and this runner has skills.
         """
 
+        self.provider_error = None
         recorded = recorded_outcome(self.event_log, run_id)
         if recorded is not None:
             return recorded
@@ -757,7 +760,8 @@ class AgentRunner:
         )
         self.event_log.append(new_run_id, RunState.CREATED, EventType.RUN_FORKED, lineage)
         for event in plan.point.prefix:
-            self.event_log.append(new_run_id, RunState(event.state), EventType(event.event_type), event.payload)
+            payload = without_provider_text(event.payload)
+            self.event_log.append(new_run_id, RunState(event.state), EventType(event.event_type), payload)
         if plan.handoff is not None:
             self.event_log.append(new_run_id, RunState.CREATED, EventType.ACTION_RESULT, dict(plan.handoff))
         self._usage, limits = fork_usage(plan, self.safety_policy.usage_limits, reset=reset_usage_limits)
@@ -1233,7 +1237,7 @@ class AgentRunner:
                 "an approved call is never executed twice. If that resume crashed, fork the run after "
                 f"step {snapshot.step} to try again"
             )
-        payload = result.payload
+        payload = without_provider_text(result.payload)
         metadata = payload.get("metadata")
         observation = ToolResult(
             tool_name=str(payload.get("tool") or record.tool),
@@ -1467,11 +1471,11 @@ class AgentRunner:
                     raise _ModelCallHaltedError(breach)
             try:
                 output = provider.complete(request, timeout_seconds=self.safety_policy.timeout_seconds)
-            except (OSError, RuntimeError, ValueError) as error:
+            except CALL_ERRORS as error:
                 failure = classify_error(error)
                 following = providers[attempt].provider_name if failure.retryable and attempt < len(providers) else None
                 entries = self._failed_attempt_entries(state, provider, error, failure, step, attempt, following)
-                failed.append(FailedAttempt(provider.provider_name, failure, type(error).__name__, str(error)))
+                failed.append(FailedAttempt.from_error(provider.provider_name, failure, error))
                 if following is None:
                     # Written together with the end of the run, so a crash never leaves a failure that must
                     # stop the run in a run that can be resumed.
