@@ -1,13 +1,18 @@
 """Run A2A tasks as durable runs: one task is one run in the event log, with the same id.
 
 :class:`TaskStore` remembers which runs were started through A2A (table ``a2a_tasks`` in the event-log database).
-:class:`TaskService` starts them on a bounded pool of worker threads, reads their state back from the event log, and
-cancels them. Nothing about a task's outcome is kept in memory, so it can be read after a restart.
+:class:`TaskService` executes them on a bounded pool of worker threads, reads their state back from the event log, and
+cancels them. Three rules keep what callers read true:
+
+- A task is recorded as a run before it is acknowledged, so a crash never loses accepted work.
+- One service owns an event log at a time (:class:`LogLock`), so it knows which tasks nobody works on.
+- A task is reported as ended only when its run has recorded an end, and the first recorded end stays its state. A run
+  that lost its process gets a recorded end (``run_failed``) before anyone reads it as failed.
 """
 
 from __future__ import annotations
 
-import contextlib
+import json
 import os
 import socket
 import sqlite3
@@ -24,7 +29,7 @@ from uuid import uuid4
 from multi_bot_agentic.a2a import protocol
 from multi_bot_agentic.approval import ApprovalError, paused_interrupt
 from multi_bot_agentic.bots import BotSpec
-from multi_bot_agentic.event_log import EventRecord, RunLease, SQLiteEventLog
+from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
 from multi_bot_agentic.llm.base import LLMAdapter
 from multi_bot_agentic.models import EventType, RunState
 from multi_bot_agentic.pricing import PriceTable
@@ -35,8 +40,8 @@ from multi_bot_agentic.tools.base import ToolAdapter
 # The bot every served run is scoped to. Checkpoints record it, so a later ``resume`` or ``fork`` of the run cannot
 # silently continue with the wider tool allowlist of the command line.
 SERVED_BOT_ID = "a2a"
-# How often paused tasks are checked for a human's decision.
-APPROVAL_POLL_SECONDS = 0.5
+# How often tasks without a worker are looked at: paused ones for a human's decision, others for room or their end.
+POLL_SECONDS = 0.5
 # How long CancelTask waits for a running task to reach its next cancellation check.
 CANCEL_WAIT_SECONDS = 10.0
 
@@ -45,13 +50,17 @@ CREATE TABLE IF NOT EXISTS a2a_tasks (
   task_id TEXT PRIMARY KEY,
   context_id TEXT NOT NULL,
   message_id TEXT NOT NULL,
-  accepted_at TEXT NOT NULL,
-  pid INTEGER NOT NULL,
-  host TEXT NOT NULL
+  accepted_at TEXT NOT NULL
 )
 """
 
-_TERMINAL_EVENTS = frozenset({EventType.RUN_COMPLETED.value, EventType.RUN_FAILED.value, EventType.RUN_CANCELLED.value})
+# Events that end a task. A usage limit ends it although the run could be resumed: a failed task never starts again.
+_END_EVENTS = (
+    EventType.RUN_COMPLETED.value,
+    EventType.RUN_FAILED.value,
+    EventType.RUN_CANCELLED.value,
+    EventType.USAGE_LIMIT_EXCEEDED.value,
+)
 # Run state -> task state and the text the caller gets. The run's recorded reason is never sent: it can hold internal
 # error text, the name of a guardrail, or a path.
 _ENDED: dict[RunState, tuple[str, str]] = {
@@ -62,7 +71,7 @@ _ENDED: dict[RunState, tuple[str, str]] = {
     RunState.CANCELLED: (protocol.CANCELED, "The task was canceled."),
 }
 _USAGE_LIMIT_NOTE = "The task stopped at a usage limit set by the operator of this agent."
-_INTERRUPTED_NOTE = "The agent stopped before it finished this task."
+_ABANDONED_REASON = "the server stopped before the run finished"
 
 
 class BusyError(protocol.A2AError):
@@ -70,6 +79,43 @@ class BusyError(protocol.A2AError):
 
     def __init__(self, detail: str) -> None:
         super().__init__(-32603, f"{detail}; try again later")
+
+
+class LogInUseError(ValueError):
+    """Another server already serves this event log."""
+
+
+class LogLock:
+    """Exclusive use of an event log by one server, given up by the operating system when the process ends.
+
+    The lock is an open exclusive transaction on an empty SQLite file next to the log (``<log>.a2a-lock``), which works
+    on every platform. Other commands do not take it: they read the log, decide approvals, and hold run leases as usual.
+    """
+
+    def __init__(self, event_log: Path) -> None:
+        """Take the lock.
+
+        Raises:
+            LogInUseError: If another server holds it.
+            sqlite3.Error: If the lock file cannot be used.
+        """
+
+        path = f"{event_log.resolve()}.a2a-lock"
+        self._connection = sqlite3.connect(path, timeout=0, isolation_level=None, check_same_thread=False)
+        try:
+            self._connection.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as error:
+            self._connection.close()
+            if "locked" not in str(error):
+                raise
+            raise LogInUseError(
+                f"another a2a server uses the event log {event_log}; stop it, or give this one its own --event-log"
+            ) from None
+
+    def release(self) -> None:
+        """Give the lock up."""
+
+        self._connection.close()
 
 
 @dataclass(frozen=True)
@@ -121,14 +167,12 @@ class RunSettings:
 
 @dataclass(frozen=True)
 class TaskRecord:
-    """One accepted task. ``task_id`` is also the run id; ``pid`` and ``host`` name the process that accepted it."""
+    """One accepted task. ``task_id`` is also the run id."""
 
     task_id: str
     context_id: str
     message_id: str
     accepted_at: str
-    pid: int
-    host: str
 
 
 class TaskStore:
@@ -155,11 +199,11 @@ class TaskStore:
         self.events.close()
 
     def add(self, record: TaskRecord) -> None:
-        """Store an accepted task."""
+        """Mark a run as an A2A task. It becomes readable once its run is recorded."""
 
         self._connection.execute(
-            "INSERT INTO a2a_tasks (task_id, context_id, message_id, accepted_at, pid, host) VALUES (?, ?, ?, ?, ?, ?)",
-            (record.task_id, record.context_id, record.message_id, record.accepted_at, record.pid, record.host),
+            "INSERT INTO a2a_tasks (task_id, context_id, message_id, accepted_at) VALUES (?, ?, ?, ?)",
+            (record.task_id, record.context_id, record.message_id, record.accepted_at),
         )
         self._connection.commit()
 
@@ -167,47 +211,80 @@ class TaskStore:
         """Return the task, or ``None`` when no task has this id (also for a run that was not started over A2A)."""
 
         row = self._connection.execute(
-            "SELECT task_id, context_id, message_id, accepted_at, pid, host FROM a2a_tasks WHERE task_id = ?",
-            (task_id,),
+            "SELECT task_id, context_id, message_id, accepted_at FROM a2a_tasks WHERE task_id = ?", (task_id,)
         ).fetchone()
         return None if row is None else TaskRecord(*row)
 
-    def last_event(self, task_id: str) -> tuple[str, str] | None:
-        """Return the type and state of the run's latest event."""
+    def unfinished(self) -> list[str]:
+        """Return the tasks whose run is recorded and has not ended, oldest first."""
 
-        row = self._connection.execute(
-            "SELECT event_type, state FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1", (task_id,)
-        ).fetchone()
-        return None if row is None else (str(row[0]), str(row[1]))
-
-    def paused(self) -> list[str]:
-        """Return the tasks whose run waits for a human's decision."""
-
+        marks = ", ".join("?" for _ in _END_EVENTS)
         rows = self._connection.execute(
-            "SELECT task_id FROM a2a_tasks WHERE (SELECT state FROM events WHERE run_id = task_id "
-            "ORDER BY seq DESC LIMIT 1) = ?",
-            (RunState.AWAITING_APPROVAL.value,),
+            "SELECT task_id FROM a2a_tasks WHERE EXISTS (SELECT 1 FROM events WHERE run_id = task_id) AND NOT EXISTS "
+            f"(SELECT 1 FROM events WHERE run_id = task_id AND event_type IN ({marks})) "  # nosec B608 - only marks
+            "ORDER BY accepted_at",
+            _END_EVENTS,
         )
         return [str(row[0]) for row in rows.fetchall()]
 
-    def held_elsewhere(self, record: TaskRecord, events: Sequence[EventRecord]) -> bool:
-        """Return whether another live process works on the task (or accepted it and has not started it)."""
+    def waits_for_human(self, task_id: str) -> bool:
+        """Return whether the run is paused and nobody decided yet (without reading all of its events)."""
 
-        lease = self.events.current_lease(record.task_id)
-        if lease is None and not events:
-            lease = RunLease(record.task_id, "", record.pid, record.host, record.accepted_at)
-        if lease is None or (lease.pid == os.getpid() and lease.host == socket.gethostname()):
-            # A lease of this process id without a job here was left behind by an earlier process with the same id.
+        row = self._connection.execute(
+            "SELECT event_type, payload_json FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1", (task_id,)
+        ).fetchone()
+        # A pause ends with the checkpoint that names its interrupt; a decision is a later event.
+        return row is not None and row[0] == EventType.CHECKPOINT.value and "interrupt_id" in json.loads(row[1])
+
+    def clear_stale_lease(self, task_id: str) -> None:
+        """Remove a run lease of this process id. Call it only while this service works on the task.
+
+        An earlier server with the same process id left it behind, as happens when a container restarts; the event log
+        itself cannot tell that it is stale.
+        """
+
+        lease = self.events.current_lease(task_id)
+        if lease is not None and lease.pid == os.getpid() and lease.host == socket.gethostname():
+            self.events.release_lease(lease)
+
+    def end_abandoned(self, task_id: str) -> bool:
+        """Record the end of a started run that nobody works on, so it reads as failed from now on.
+
+        The run's lease is held meanwhile and its events are read again under it, so a run that another process
+        continues, or has just finished, is left alone.
+
+        Returns:
+            Whether the run has an end now.
+        """
+
+        lease, acquired = self.events.acquire_lease(task_id)
+        if not acquired:
             return False
-        return lease.holder_alive()
+        try:
+            events = self.events.list_events(task_id)
+            if _end_of(events) is not None:
+                return True
+            if paused_interrupt(events) is not None:
+                return False
+            steps = sum(1 for event in events if event.event_type == EventType.DECISION.value)
+            failed = RunState.FAILED
+            self.events.append_guarded(
+                task_id,
+                [
+                    (failed, EventType.STATE_TRANSITION, {"from": events[-1].state, "to": failed.value}),
+                    (failed, EventType.RUN_FAILED, {"reason": _ABANDONED_REASON, "steps": steps}),
+                ],
+            )
+            return True
+        finally:
+            self.events.release_lease(lease)
 
 
 class _Job:
-    """One pass of a task on a worker: a new run (``goal``), or the continuation of a paused one (``None``)."""
+    """The work this service does on one task right now. At most one job exists per task."""
 
-    def __init__(self, task_id: str, goal: str | None) -> None:
+    def __init__(self, task_id: str) -> None:
         self.task_id = task_id
-        self.goal = goal
         self.started = False
         self.cancel = threading.Event()
         self.done = threading.Event()
@@ -226,17 +303,18 @@ class TaskService:
         log: Callable[[str], None] = lambda line: None,
         cancel_wait: float = CANCEL_WAIT_SECONDS,
     ) -> None:
-        """Start the workers.
+        """Take the event log and start the workers; tasks an earlier server left unfinished are picked up.
 
         Args:
             path: Event log.
             settings: What every run uses.
             max_concurrent: Runs executed at the same time.
-            max_queued: Accepted tasks that may wait for a worker; one more is refused with :class:`BusyError`.
+            max_queued: Tasks that may wait for a worker; one more is refused with :class:`BusyError`.
             log: Receives one line per event for the operator, never message text.
             cancel_wait: Seconds ``cancel`` waits for a running task to stop.
 
         Raises:
+            LogInUseError: If another server uses the event log.
             sqlite3.Error: If ``path`` is not a usable SQLite database.
             OSError: If its directory cannot be created.
         """
@@ -249,12 +327,21 @@ class TaskService:
         self._changed = threading.Condition(threading.Lock())
         self._jobs: dict[str, _Job] = {}
         self._queue: deque[_Job] = deque()
+        # Tasks that are ready to run but found no room. New messages wait behind them.
+        self._backlog = 0
         self._closing = False
         self._stopped = threading.Event()
-        with TaskStore(path) as store:
-            self._paused = set(store.paused())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = LogLock(path)
+        try:
+            with TaskStore(path) as store:
+                # Unfinished tasks without a job, oldest first (a dict keeps the order).
+                self._unattended = dict.fromkeys(store.unfinished())
+        except BaseException:
+            self._lock.release()
+            raise
         threads = [threading.Thread(target=self._work, name=f"a2a-run-{n}", daemon=True) for n in range(max_concurrent)]
-        threads.append(threading.Thread(target=self._watch_approvals, name="a2a-approvals", daemon=True))
+        threads.append(threading.Thread(target=self._tend, name="a2a-tend", daemon=True))
         for thread in threads:
             thread.start()
 
@@ -268,7 +355,8 @@ class TaskService:
         """Start a task for a message, and wait until it ends or pauses unless the caller wants it back at once.
 
         Raises:
-            A2AError: For a message to an existing task (this agent takes one message per task).
+            A2AError: For a message to an existing task (this agent takes one message per task), or when the server
+                stops while the caller waits.
             BusyError: When no run slot or queue place is free.
         """
 
@@ -279,26 +367,32 @@ class TaskService:
             context_id=params.context_id or str(uuid4()),
             message_id=params.message_id,
             accepted_at=datetime.now(timezone.utc).isoformat(),
-            pid=os.getpid(),
-            host=socket.gethostname(),
         )
-        job = _Job(record.task_id, params.text)
+        job = _Job(record.task_id)
         with self._changed:
             if self._closing:
                 raise BusyError("the agent is shutting down")
-            if len(self._jobs) >= self._capacity:
+            if len(self._jobs) + self._backlog >= self._capacity:
                 raise BusyError("the agent is busy")
             self._jobs[job.task_id] = job
         try:
             with TaskStore(self._path) as store:
                 store.add(record)
+                self._settings.runner(store.events, job.cancel).accept(params.text, record.task_id)
         except BaseException:
             self._finish(job)
             raise
         self._enqueue(job)
-        if not params.return_immediately:
-            job.done.wait()
-        return self.get(record.task_id, params.history_length)
+        if params.return_immediately:
+            return self.get(record.task_id, params.history_length)
+        job.done.wait()
+        task = self.get(record.task_id, params.history_length)
+        while task["status"]["state"] in protocol.ACTIVE_STATES:
+            # The server stops, or a command line works on the run right now.
+            if self._stopped.wait(POLL_SECONDS):
+                raise protocol.task_interrupted(record.task_id)
+            task = self.get(record.task_id, params.history_length)
+        return task
 
     def get(self, task_id: str, history_length: int | None = None) -> dict[str, Any]:
         """Return the task as the event log has it now.
@@ -308,14 +402,12 @@ class TaskService:
         """
 
         with self._changed:
-            job = self._jobs.get(task_id)
-            live = job is not None
+            live = task_id in self._jobs
         with TaskStore(self._path) as store:
             record = store.get(task_id)
-            if record is None:
-                raise protocol.task_not_found()
-            events = store.events.list_events(task_id)
-            live = live or store.held_elsewhere(record, events)
+            events = store.events.list_events(task_id) if record is not None else []
+        if record is None or not events:
+            raise protocol.task_not_found()
         return task_view(record, events, live=live, history_length=history_length)
 
     def cancel(self, task_id: str) -> dict[str, Any]:
@@ -334,7 +426,8 @@ class TaskService:
             state = self.get(task_id)["status"]["state"]
             if state in protocol.TERMINAL_STATES:
                 raise protocol.task_not_cancelable("it has already ended")
-            job, inline = self._claim_for_cancel(task_id, paused=state == protocol.AUTH_REQUIRED)
+            idle = state in (protocol.AUTH_REQUIRED, protocol.SUBMITTED)
+            job, inline = self._claim_for_cancel(task_id, idle=idle)
             if job is None:
                 continue
             if inline:
@@ -344,18 +437,18 @@ class TaskService:
             state = task["status"]["state"]
             if state in protocol.TERMINAL_STATES - {protocol.CANCELED}:
                 raise protocol.task_not_cancelable("it ended before it could be canceled")
-            if state != protocol.AUTH_REQUIRED:
+            if state == protocol.CANCELED or not job.done.is_set():
                 return task
         raise protocol.task_not_cancelable("another process works on it, or this server cannot continue its run")
 
     def close(self, timeout: float) -> int:
-        """Cancel every queued and running task, and wait for them to stop.
+        """Cancel every queued and running task, and wait for them to stop. Paused tasks stay paused.
 
         Args:
             timeout: Seconds to wait.
 
         Returns:
-            Tasks that did not stop in time. Their runs have no recorded end, so they read as failed afterwards.
+            Tasks that did not stop in time. The next server on this event log records them as failed.
         """
 
         deadline = time.monotonic() + timeout
@@ -370,6 +463,9 @@ class TaskService:
         self._stopped.set()
         for job in left:
             job.done.set()
+        if not left:
+            # Otherwise a run is still being written; the lock then lasts until the process ends.
+            self._lock.release()
         return len(left)
 
     def _refuse_follow_up(self, task_id: str, context_id: str | None) -> None:
@@ -380,20 +476,20 @@ class TaskService:
             "a task takes one message; send a new message without taskId to start another task"
         )
 
-    def _claim_for_cancel(self, task_id: str, *, paused: bool) -> tuple[_Job | None, bool]:
+    def _claim_for_cancel(self, task_id: str, *, idle: bool) -> tuple[_Job | None, bool]:
         """Ask the task's job to stop. The second value says whether the calling thread must execute the job."""
 
         with self._changed:
             job = self._jobs.get(task_id)
             if job is None:
-                if not paused:
+                if not idle or self._closing:
                     return None, False
-                job = _Job(task_id, None)
+                job = _Job(task_id)
                 self._jobs[task_id] = job
-                self._paused.discard(task_id)
+                self._unattended.pop(task_id, None)
                 inline = True
             else:
-                # A queued task is not left waiting for a worker: its run is recorded and canceled right here.
+                # A queued task is not left waiting for a worker: its run is canceled right here.
                 inline = job in self._queue
                 if inline:
                     self._queue.remove(job)
@@ -408,11 +504,11 @@ class TaskService:
             self._queue.append(job)
             self._changed.notify_all()
 
-    def _finish(self, job: _Job, *, paused: bool = False) -> None:
+    def _finish(self, job: _Job, *, unattended: bool = False) -> None:
         with self._changed:
             self._jobs.pop(job.task_id, None)
-            if paused:
-                self._paused.add(job.task_id)
+            if unattended:
+                self._unattended[job.task_id] = None
             self._changed.notify_all()
         job.done.set()
 
@@ -428,55 +524,114 @@ class TaskService:
             self._execute(job)
 
     def _execute(self, job: _Job) -> None:
-        """Run or continue the task's run in this thread. Never raises: the event log holds the outcome."""
+        """Execute the task's recorded run in this thread. Never raises: the event log holds the outcome."""
 
-        paused = False
+        unattended = False
         try:
             with TaskStore(self._path) as store:
+                store.clear_stale_lease(job.task_id)
                 runner = self._settings.runner(store.events, job.cancel)
-                result = runner.resume(job.task_id) if job.goal is None else runner.run(job.goal, run_id=job.task_id)
+                result = runner.resume(job.task_id)
                 if result.state is RunState.AWAITING_APPROVAL and job.cancel.is_set():
                     result = runner.resume(job.task_id)
-                paused = result.state is RunState.AWAITING_APPROVAL
+                unattended = result.state is RunState.AWAITING_APPROVAL
             self._log(f"task {job.task_id} {result.state.value} (steps: {result.steps})")
         except RunBusyError:
-            # Someone looks at the run from the command line right now; the approval watcher tries again.
-            paused = job.goal is None
-        except (ResumeError, ApprovalError) as error:
-            self._log(f"task {job.task_id} was not continued: {error}")
+            # A command line works on the run right now; look again later.
+            unattended = True
         except Exception as error:
-            # The message may repeat what the caller or a provider sent, so only the type is logged.
-            self._log(f"task {job.task_id} stopped by {type(error).__name__}")
+            # Only these two explain a wrong setting; other messages may repeat what the caller or a provider sent.
+            detail = f": {error}" if isinstance(error, (ResumeError, ApprovalError)) else ""
+            self._log(f"task {job.task_id} stopped by {type(error).__name__}{detail}")
+            unattended = not self._settle(job.task_id)
         finally:
-            self._finish(job, paused=paused)
+            self._finish(job, unattended=unattended)
 
-    def _watch_approvals(self) -> None:
-        """Continue paused tasks once a human decided (``approve`` or ``reject`` in another terminal)."""
+    def _settle(self, task_id: str) -> bool:
+        """After an error, record the end of the task's run. Returns whether nothing is left to do for it.
 
-        while not self._stopped.wait(APPROVAL_POLL_SECONDS):
-            with self._changed:
-                waiting = list(self._paused)
-            if not waiting:
-                continue
-            with contextlib.suppress(sqlite3.Error), TaskStore(self._path) as store:
-                for task_id in waiting:
-                    self._continue_if_decided(task_id, store.last_event(task_id))
+        A paused task that could not be continued keeps its approval: a server with the right settings can continue it.
+        """
 
-    def _continue_if_decided(self, task_id: str, last: tuple[str, str] | None) -> None:
-        if last is not None and last[1] == RunState.AWAITING_APPROVAL.value:
-            if last[0] != EventType.APPROVAL_DECISION.value:
+        try:
+            with TaskStore(self._path) as store:
+                return paused_interrupt(store.events.list_events(task_id)) is not None or store.end_abandoned(task_id)
+        except (sqlite3.Error, OSError) as error:
+            self._log(f"task {task_id} could not be recorded as failed yet: {type(error).__name__}")
+            return False
+
+    def _tend(self) -> None:
+        """Look after unfinished tasks that have no job, until the service stops."""
+
+        while True:
+            try:
+                self._tend_once()
+            except Exception as error:
+                self._log(f"unfinished tasks could not be checked: {type(error).__name__}")
+            if self._stopped.wait(POLL_SECONDS):
                 return
-            job = _Job(task_id, None)
-            with self._changed:
-                if self._closing or task_id in self._jobs or task_id not in self._paused:
-                    return
-                self._jobs[task_id] = job
-                self._paused.discard(task_id)
-            self._enqueue(job)
-            return
-        # The operator continued or canceled the run from the command line.
+
+    def _tend_once(self) -> None:
         with self._changed:
-            self._paused.discard(task_id)
+            waiting = list(self._unattended)
+        backlog = 0
+        if waiting:
+            with TaskStore(self._path) as store:
+                for task_id in waiting:
+                    if not store.waits_for_human(task_id):
+                        backlog += self._attend(store, task_id)
+        with self._changed:
+            self._backlog = backlog
+
+    def _attend(self, store: TaskStore, task_id: str) -> int:
+        """Queue a task that can run, or record the end of one that lost its process.
+
+        Returns:
+            ``1`` when the task could run and there is no room for it, else ``0``.
+        """
+
+        events = store.events.list_events(task_id)
+        pending = paused_interrupt(events)
+        if _end_of(events) is not None:
+            with self._changed:
+                self._unattended.pop(task_id, None)
+            return 0
+        if pending is not None and pending.decision is None:
+            return 0
+        runnable = pending is not None or not _started(events)
+        job = _Job(task_id)
+        with self._changed:
+            if self._closing or task_id in self._jobs or task_id not in self._unattended:
+                return 0
+            if runnable and len(self._jobs) >= self._capacity:
+                return 1
+            self._unattended.pop(task_id)
+            self._jobs[task_id] = job
+            job.started = not runnable
+        if runnable:
+            self._enqueue(job)
+            return 0
+        ended = False
+        try:
+            store.clear_stale_lease(task_id)
+            ended = store.end_abandoned(task_id)
+        finally:
+            self._finish(job, unattended=not ended)
+        if ended:
+            self._log(f"task {task_id} had no process and is recorded as failed")
+        return 0
+
+
+def _end_of(events: Sequence[EventRecord]) -> int | None:
+    """Return the index of the first event that ended the task, if any."""
+
+    return next((index for index, event in enumerate(events) if event.event_type in _END_EVENTS), None)
+
+
+def _started(events: Sequence[EventRecord]) -> bool:
+    """Return whether a worker took a step of the run; a recorded run without one only waits."""
+
+    return any(event.event_type == EventType.STATE_TRANSITION.value for event in events)
 
 
 def task_view(
@@ -486,52 +641,51 @@ def task_view(
 
     Args:
         record: The accepted task.
-        events: Every event of its run, in order; empty when the run has not started.
-        live: Whether a worker of this server, or another live process, has the task.
+        events: Every event of its run, in order; at least one. Those after the event that ended the task are ignored.
+        live: Whether this server works on the task.
         history_length: Most messages to return; ``0`` leaves the history out, ``None`` returns all.
     """
 
-    state, note = _task_state(events, live)
-    status: dict[str, Any] = {
-        "state": state,
-        "timestamp": _timestamp(events[-1].timestamp if events else record.accepted_at),
-    }
+    end = _end_of(events)
+    seen = events if end is None else events[: end + 1]
+    last = seen[-1]
+    state, note = _open_state(seen, live) if end is None else _end_state(last)
+    status: dict[str, Any] = {"state": state, "timestamp": _timestamp(last.timestamp)}
     ids = {"contextId": record.context_id, "taskId": record.task_id}
     if note:
         parts = [{"text": note, "mediaType": protocol.TEXT_PLAIN}]
-        message_id = f"{record.task_id}-status-{len(events)}"
+        message_id = f"{record.task_id}-status-{len(seen)}"
         status["message"] = {"messageId": message_id, **ids, "role": "ROLE_AGENT", "parts": parts}
     task: dict[str, Any] = {"id": record.task_id, "contextId": record.context_id, "status": status}
     if state == protocol.COMPLETED:
-        answer = {"text": str(events[-1].payload.get("answer", "")), "mediaType": protocol.TEXT_PLAIN}
+        answer = {"text": str(last.payload.get("answer", "")), "mediaType": protocol.TEXT_PLAIN}
         task["artifacts"] = [{"artifactId": "answer", "name": "answer", "parts": [answer]}]
-    if events and history_length != 0:
+    if history_length != 0:
         goal = [{"text": str(events[0].payload.get("goal", "")), "mediaType": protocol.TEXT_PLAIN}]
         task["history"] = [{"messageId": record.message_id, **ids, "role": "ROLE_USER", "parts": goal}]
     return task
 
 
-def _task_state(events: Sequence[EventRecord], live: bool) -> tuple[str, str]:
-    """Return the task state and the text for the caller (empty when the state says it all)."""
+def _end_state(event: EventRecord) -> tuple[str, str]:
+    """Return the task state and the text for the caller of a task that ended with ``event``."""
 
-    if not events:
-        return (protocol.SUBMITTED, "") if live else (protocol.FAILED, _INTERRUPTED_NOTE)
-    last = events[-1]
-    if last.event_type in _TERMINAL_EVENTS:
-        return _ENDED[terminal_state(last)]
-    if live:
-        return protocol.WORKING, ""
+    if event.event_type == EventType.USAGE_LIMIT_EXCEEDED.value:
+        return protocol.FAILED, _USAGE_LIMIT_NOTE
+    return _ENDED[terminal_state(event)]
+
+
+def _open_state(events: Sequence[EventRecord], live: bool) -> tuple[str, str]:
+    """Return the task state and the text for the caller of a task that has not ended."""
+
     pending = paused_interrupt(events)
-    if pending is not None:
+    if pending is not None and not live:
         # The specification names human approval of an action as a case for auth-required (section 7.6), and asks for
         # a message that says what must be authorized. The arguments of the call stay with the operator.
         return protocol.AUTH_REQUIRED, (
             f"A person who operates this agent must approve its call to the tool {pending.tool}. The approval is "
             "given on the agent's side; read the task again later."
         )
-    if last.state == RunState.USAGE_LIMIT_EXCEEDED.value:
-        return protocol.FAILED, _USAGE_LIMIT_NOTE
-    return protocol.FAILED, _INTERRUPTED_NOTE
+    return (protocol.WORKING if _started(events) else protocol.SUBMITTED), ""
 
 
 def _timestamp(value: str) -> str:

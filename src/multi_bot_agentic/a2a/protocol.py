@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
@@ -49,6 +49,7 @@ CANCELED = "TASK_STATE_CANCELED"
 REJECTED = "TASK_STATE_REJECTED"
 AUTH_REQUIRED = "TASK_STATE_AUTH_REQUIRED"
 TERMINAL_STATES = frozenset({COMPLETED, FAILED, CANCELED, REJECTED})
+ACTIVE_STATES = frozenset({SUBMITTED, WORKING})
 
 # Identifiers a caller sends are stored and echoed, so they are limited to short printable ASCII.
 _IDENTIFIER = re.compile(r"[!-~]{1,128}")
@@ -113,10 +114,18 @@ def invalid_params(field: str, description: str) -> A2AError:
     return A2AError(-32602, f"Invalid parameters: {field}: {description}", [details])
 
 
-def internal_error(message: str = "Internal error") -> A2AError:
-    """Return the error for a failure on this side; ``message`` must be safe to send."""
+def internal_error() -> A2AError:
+    """Return the error for a failure on this side."""
 
-    return A2AError(-32603, message)
+    return A2AError(-32603, "Internal error")
+
+
+def task_interrupted(task_id: str) -> A2AError:
+    """Return the error for a caller that waits for a task when the server stops before the task has ended."""
+
+    return _a2a_error(
+        -32603, "TASK_INTERRUPTED", "The agent stopped before the task ended; read it later", taskId=task_id
+    )
 
 
 def task_not_found() -> A2AError:
@@ -239,6 +248,31 @@ def _no_constant(name: str) -> NoReturn:
     raise ValueError(f"not JSON: {name}")
 
 
+def check_optional(
+    source: Mapping[str, Any], field: str = "", *, objects: Sequence[str], lists: Sequence[str] = ()
+) -> None:
+    """Refuse a known optional field of the wrong type, although this server does not use its value.
+
+    Args:
+        source: The object that holds the fields.
+        field: Its path, for the error.
+        objects: Names of the fields that must be objects.
+        lists: Names of the fields that must be lists of strings.
+
+    Raises:
+        A2AError: ``InvalidParamsError``.
+    """
+
+    prefix = f"{field}." if field else ""
+    for name in objects:
+        if source.get(name) is not None and not isinstance(source[name], dict):
+            raise invalid_params(f"{prefix}{name}", "must be an object")
+    for name in lists:
+        value = source.get(name)
+        if value is not None and not (isinstance(value, list) and all(isinstance(item, str) for item in value)):
+            raise invalid_params(f"{prefix}{name}", "must be a list of strings")
+
+
 def parse_send(params: Mapping[str, Any], *, max_chars: int) -> SendParams:
     """Check the parameters of ``SendMessage``.
 
@@ -252,9 +286,11 @@ def parse_send(params: Mapping[str, Any], *, max_chars: int) -> SendParams:
     """
 
     _check_tenant(params)
+    check_optional(params, objects=("metadata",))
     message = params.get("message")
     if not isinstance(message, dict):
         raise invalid_params("message", "a message object is required")
+    check_optional(message, "message", objects=("metadata",), lists=("extensions", "referenceTaskIds"))
     message_id = _identifier(message, "messageId")
     if message_id is None:
         raise invalid_params("message.messageId", "is required")
@@ -296,6 +332,7 @@ def parse_task_id(params: Mapping[str, Any]) -> str:
     """
 
     _check_tenant(params)
+    check_optional(params, objects=("metadata",))
     task_id = params.get("id")
     if not isinstance(task_id, str) or not task_id:
         raise invalid_params("id", "a task id is required")
@@ -343,6 +380,9 @@ def _text(parts: Any) -> str:
         field = f"message.parts[{index}]"
         if not isinstance(part, dict):
             raise invalid_params(field, "must be an object")
+        check_optional(part, field, objects=("metadata",))
+        if part.get("filename") is not None and not isinstance(part["filename"], str):
+            raise invalid_params(f"{field}.filename", "must be a string")
         # In proto JSON a null field is unset, except ``data``, whose value may be null.
         content = [name for name in _CONTENT_FIELDS if name in part and (name == "data" or part[name] is not None)]
         if len(content) != 1:

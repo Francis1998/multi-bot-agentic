@@ -161,7 +161,11 @@ def serve(args: argparse.Namespace, event_log: Path, settings: RunSettings) -> i
         left = serve_until_stopped(server, ready=ready)
     except KeyboardInterrupt:
         return 130
-    _log("stopped" if not left else f"stopped with {left} unfinished tasks; they read as failed from now on")
+    _log(
+        "stopped"
+        if not left
+        else f"stopped with {left} unfinished tasks; the next server on this event log records them as failed"
+    )
     return 0
 
 

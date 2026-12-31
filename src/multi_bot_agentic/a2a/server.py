@@ -28,7 +28,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from multi_bot_agentic.a2a import protocol
-from multi_bot_agentic.a2a.service import BusyError, TaskService
+from multi_bot_agentic.a2a.service import BusyError, LogInUseError, TaskService
 
 DEFAULT_MAX_REQUEST_BYTES = 256 * 1024
 # One deadline for the request line, headers, and body together, so a slow sender cannot hold a connection longer.
@@ -500,4 +500,4 @@ def serve_until_stopped(server: A2AServer, *, ready: Callable[[], None]) -> int:
             signal.signal(number, handler)
 
 
-STARTUP_ERRORS = (ServeError, OSError, sqlite3.Error)
+STARTUP_ERRORS = (ServeError, LogInUseError, OSError, sqlite3.Error)

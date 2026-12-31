@@ -156,9 +156,12 @@ with -32004.
 | waits for a human's approval (`awaiting_approval`) | `TASK_STATE_AUTH_REQUIRED` | the name of the tool that needs approval |
 | was stopped by a guardrail (`guardrail_tripped`) | `TASK_STATE_REJECTED` | "A safety check of this agent refused the task." |
 | reached a usage limit (`usage_limit_exceeded`) | `TASK_STATE_FAILED` | "The task stopped at a usage limit …" |
-| failed, or ran out of steps | `TASK_STATE_FAILED` | "The agent could not finish this task." |
+| failed | `TASK_STATE_FAILED` | "The agent could not finish this task." |
 | was canceled | `TASK_STATE_CANCELED` | "The task was canceled." |
-| has no end and no live process (a crash) | `TASK_STATE_FAILED` | "The agent stopped before it finished this task." |
+| lost its server while it was working (a crash) | `TASK_STATE_FAILED` once a server runs again | "The agent could not finish this task." |
+
+A task that has ended never changes again. With a small `--max-steps`, a run whose model has not finished when the steps
+run out still succeeds: the task is completed, and its answer is the model's last text. Give runs enough steps.
 
 The texts are fixed. The reason the run recorded can hold a provider's error message, the name of a guardrail, or a path,
 so it is never sent; you find it with `report`.
@@ -181,31 +184,38 @@ multi-bot-agentic approve --event-log data/runs.sqlite --run-id TASK_ID --by ops
 ```
 
 The server notices the decision within half a second and continues the run; you do not need the `resume` command that
-`approve` suggests. A `reject` continues it too: the model hears the reason and plans again. The caller sees the result
-with `GetTask`. Paused tasks survive a restart of the server.
+`approve` suggests. When all runs and queue places are taken, an approved task waits for room, ahead of new messages, and
+reads as auth-required until then. A `reject` continues the run too: the model hears the reason and plans again. The
+caller sees the result with `GetTask`. Paused tasks survive a restart, and a decision made while no server runs is picked
+up by the next one. If that server has other settings that do not fit the run (for example other guardrails), it logs
+`stopped by …` and the task stays paused.
 
 ## Restart, shutdown, and cancellation
 
 - **Ctrl+C** (or SIGTERM) stops new requests, cancels queued and running tasks, waits up to 10 seconds for them, answers
-  callers that still wait, and exits with 0. A second Ctrl+C exits at once.
+  callers that still wait, and exits with 0. A second Ctrl+C exits at once. A caller whose task did not stop in time gets
+  the error -32603 with the task id, and the next server records the task as failed.
 - **Cancellation** takes effect before the next step of a run, or before the next fallback provider. A model call in
   flight is not aborted. When that takes longer than 10 seconds, `CancelTask` returns the task as still working; it ends
   as canceled later.
-- **After a crash** a task that was running reads as failed. It is not started again on its own. You can continue it with
-  `resume`. A task that reached a usage limit can be continued the same way, with a higher limit:
+- **After a crash** nothing you accepted is lost: a task is recorded as a run before its caller gets an answer. The next
+  server on the event log executes the tasks that were still waiting. A task that was already working is not executed a
+  second time; the server records its run as failed.
+- **To try a failed task again**, fork its run under a new id. This also works for a task that reached a usage limit:
 
 ```bash
 echo '{"bots": {"a2a": {"allowed_tools": ["checklist"]}}}' > a2a-bots.json
-multi-bot-agentic resume --event-log data/runs.sqlite --run-id TASK_ID --provider openai \
-  --bots a2a-bots.json --max-cost-usd 1.00
+multi-bot-agentic history --event-log data/runs.sqlite --run-id TASK_ID   # lists the steps you can fork after
+multi-bot-agentic fork --event-log data/runs.sqlite --run-id TASK_ID --at-step 1 --new-run-id retry-1 \
+  --provider openai --bots a2a-bots.json --max-cost-usd 1.00
 ```
 
-  Served runs are scoped to a bot named `a2a`. The command line refuses to resume one until you say which tools that bot
-  may use, so it never gets more tools than you decide. After a `resume`, a task that read as failed can read as working
-  and completed.
-- Several servers can share one event log. A task can be read through each of them, but only the server that runs it can
-  cancel it at that time. A paused task is continued by whichever server sees the decision first, with that server's
-  settings, so start them with the same ones.
+  Served runs are scoped to a bot named `a2a`. The command line refuses to continue one until you say which tools that bot
+  may use, so it never gets more tools than you decide. The fork is your run: the caller does not see it, and the task
+  stays failed. It also stays failed if you `resume` a run that reached a usage limit instead of forking it.
+- **One server per event log.** A second `a2a serve` on the same event log is refused. The lock is the file
+  `<event log>.a2a-lock`; the operating system frees it when the server ends, also after a crash, so never delete it by
+  hand. All other commands work while the server runs.
 
 ## Security
 
@@ -279,6 +289,9 @@ The others offer more of the protocol: streaming in particular.
 
 - No streaming, push notifications, task listing, gRPC, or REST binding, and no clients of version 0.3.
 - One message per task, and no memory between tasks: tasks with the same `contextId` do not see each other.
+- One server per event log, so it does not scale out to several processes.
+- If the process id of a crashed server was taken by another program, its last task reads as working until that program
+  ends.
 - A repeated `messageId` starts another run. A caller that retries after a lost answer pays twice.
 - Limits apply to one run. There is no limit on the number of runs over time: put rate limits in the proxy, and set a
   budget at your model provider.
@@ -295,10 +308,11 @@ The others offer more of the protocol: streaming in particular.
 | HTTP 403, `The Host header does not name this agent` | A proxy or alias uses another name | Add `--public-url` with that name |
 | HTTP 401 | The token is missing or wrong | Send `Authorization: Bearer …` |
 | HTTP 415 | `curl -d` without a content type | Add `-H 'Content-Type: application/json'` |
+| `error: another a2a server uses the event log` | One server per event log | Stop the other one, or use another `--event-log` |
 | HTTP 503 | All runs and queue places are taken | Try again later, or raise `--max-concurrent-runs` |
 | `error: --host … a token is required` | A non-loopback address without a token | Set `MULTIBOT_A2A_TOKEN` |
-| A task stays in `TASK_STATE_AUTH_REQUIRED` after `approve` | No server with this event log is running, or it logged `was not continued` | Start it with the settings the run began with |
-| `checkpoint active bot is not registered: a2a` | `resume` of a served run | Add `--bots` as shown [above](#restart-shutdown-and-cancellation) |
+| A task stays in `TASK_STATE_AUTH_REQUIRED` after `approve` | No server with this event log is running, or it logged `stopped by` for this task | Start it with the settings the run began with |
+| `checkpoint active bot is not registered: a2a` | `resume` or `fork` of a served run | Add `--bots` as shown [above](#restart-shutdown-and-cancellation) |
 
 ## How the demo was recorded
 

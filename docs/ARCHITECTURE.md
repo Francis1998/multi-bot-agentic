@@ -306,9 +306,12 @@ See `docs/guides/LONG_TERM_MEMORY_GUIDE.md`.
 - `a2a/protocol.py` holds the A2A 1.0 wire format: the agent card, the JSON-RPC envelope, request checks, and errors. It
   does no I/O.
 - `a2a/service.py` maps tasks to runs. A task is one run with the same id. `TaskStore` adds the table `a2a_tasks` to the
-  event-log database (task id, context id, message id, and the process that accepted it); everything else about a task
-  is read from the run's events. `TaskService` runs tasks on a fixed number of worker threads with a bounded queue, each
-  with its own `AgentRunner` and SQLite connections, and continues a paused run once an `approval_decision` event appears.
+  event-log database (task id, context id, message id, time); everything else about a task is read from the run's events.
+  `AgentRunner.accept` records a run with a checkpoint before its first step, and only then the caller gets an answer.
+  `TaskService` executes recorded runs with `AgentRunner.resume` on a fixed number of worker threads with a bounded queue.
+  One thread looks after unfinished tasks nobody works on: it queues waiting runs and paused ones a human decided, and
+  records `run_failed` for a run that lost its process. A task reads as ended only from a recorded end, and its first one
+  counts. `LogLock` lets one service use an event log at a time, so it knows which tasks nobody works on.
 - `a2a/server.py` is the HTTP side on `http.server`: one request per connection, and the checks on host, token, size, and
   time before anything is parsed.
 - Every served run is scoped to a bot named `a2a` that holds the tool allowlist. Checkpoints record the active bot, so

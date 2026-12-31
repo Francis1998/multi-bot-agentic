@@ -463,37 +463,78 @@ class AgentRunner:
                     f"run {selected_run_id} already exists in event log {self.event_log.path}; "
                     "choose a new run id (resume continues an interrupted run)"
                 )
-            self._restore_initial_scope()
-            self._contract, self._output_failures = output_contract, 0
             state_machine = RunStateMachine()
             observations: tuple[Observation, ...] = (Observation(source="user", content=goal),)
-            created: dict[str, Any] = {"goal": goal, "provider": self.provider.provider_name}
-            if self.fallback_providers:
-                created[FALLBACK_KEY] = self._fallback_names()
-            if self.safety_policy.require_approval:
-                created["require_approval"] = sorted(self.safety_policy.require_approval)
-            if output_contract is not None:
-                created[CONTRACT_KEY] = output_contract.to_payload()
-            if self.safety_policy.usage_limits.active:
-                created["usage_limits"] = self.safety_policy.usage_limits.to_dict()
-            if self.memory is not None:
-                created["memory"] = self.memory.describe()
-            self._guardrails = self._initial_guardrails
-            self._skills = self.skills.session() if self.skills is not None else None
-            catalog_checks = []
-            if self._skills is not None:
-                catalog_checks = self._check_catalog(selected_run_id, self._skills)
-                created[SKILLS_KEY] = self._skills.describe()
-            if self._guardrails:
-                created[GUARDRAILS_KEY] = self._guardrails.to_record()
-            self._usage = UsageTotals()
-            self._recorded_reads = None
-            first = (state_machine.state, EventType.RUN_CREATED, created)
-            self.event_log.append_guarded(selected_run_id, [first, *catalog_checks])
+            self.event_log.append_guarded(
+                selected_run_id, self._creation_entries(selected_run_id, goal, output_contract)
+            )
             tripped = self._check_input(selected_run_id, state_machine, goal, step=0)
             if tripped is not None:
                 return tripped
             return self._run_loop(selected_run_id, goal, observations, state_machine, start_step=0)
+
+    def accept(self, goal: str, run_id: str) -> None:
+        """Record a run without executing it; ``resume`` executes it, also in another process after a crash.
+
+        The creation event and a checkpoint before the first step are one transaction, so a run that is waiting to
+        be executed is never lost and never half recorded. The goal's input guardrails run when it is executed.
+
+        Args:
+            goal: User goal.
+            run_id: Identifier of the new run.
+
+        Raises:
+            SafetyError: If the goal is empty or too long.
+            RunExistsError: If the event log already holds events for ``run_id``.
+            SkillError: As for :meth:`run`.
+        """
+
+        self.safety_policy.validate_goal(goal)
+        with self._sole_owner(run_id):
+            if self.event_log.list_events(run_id):
+                raise RunExistsError(f"run {run_id} already exists in event log {self.event_log.path}")
+            entries = self._creation_entries(run_id, goal, None)
+            start = CheckpointSnapshot(
+                run_id=run_id,
+                goal=goal,
+                step=0,
+                state=RunState.CREATED,
+                observations=(Observation(source="user", content=goal),),
+                active_bot_id=self.active_bot_id,
+                require_approval=tuple(sorted(self.safety_policy.require_approval)),
+                usage_limits=self.safety_policy.usage_limits,
+            )
+            self.event_log.append_guarded(run_id, [*entries, (start.state, EventType.CHECKPOINT, start.to_payload())])
+
+    def _creation_entries(
+        self, run_id: str, goal: str, output_contract: OutputContract | None
+    ) -> list[tuple[RunState, EventType, dict[str, Any]]]:
+        """Reset this runner for a new run and return the run's first events: its settings and catalog checks."""
+
+        self._restore_initial_scope()
+        self._contract, self._output_failures = output_contract, 0
+        created: dict[str, Any] = {"goal": goal, "provider": self.provider.provider_name}
+        if self.fallback_providers:
+            created[FALLBACK_KEY] = self._fallback_names()
+        if self.safety_policy.require_approval:
+            created["require_approval"] = sorted(self.safety_policy.require_approval)
+        if output_contract is not None:
+            created[CONTRACT_KEY] = output_contract.to_payload()
+        if self.safety_policy.usage_limits.active:
+            created["usage_limits"] = self.safety_policy.usage_limits.to_dict()
+        if self.memory is not None:
+            created["memory"] = self.memory.describe()
+        self._guardrails = self._initial_guardrails
+        self._skills = self.skills.session() if self.skills is not None else None
+        catalog_checks: list[tuple[RunState, EventType, dict[str, Any]]] = []
+        if self._skills is not None:
+            catalog_checks = self._check_catalog(run_id, self._skills)
+            created[SKILLS_KEY] = self._skills.describe()
+        if self._guardrails:
+            created[GUARDRAILS_KEY] = self._guardrails.to_record()
+        self._usage = UsageTotals()
+        self._recorded_reads = None
+        return [(RunState.CREATED, EventType.RUN_CREATED, created), *catalog_checks]
 
     def resume(self, run_id: str, *, reset_usage_limits: bool = False) -> RunResult:
         """Resume an interrupted run from its latest checkpoint.

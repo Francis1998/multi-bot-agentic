@@ -380,7 +380,7 @@ run recorded and need `--skills DIR` only for text it has not loaded yet. See th
 
 `a2a serve` answers other agents over the Agent2Agent protocol. `--provider`, `--fallback-provider`, `--event-log`,
 `--max-steps`, `--require-approval`, `--guardrails`, and the `--max-*` limits mean the same as for `run` and apply to
-every served run. The other settings:
+every served run. One server can use an event log at a time. The other settings:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

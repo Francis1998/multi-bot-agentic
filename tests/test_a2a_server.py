@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -160,6 +161,33 @@ def start(tmp_path: Path) -> Iterator[Start]:
         agent.stop()
 
 
+def _foreign_lease(path: Path, run_id: str, *, held: bool) -> None:
+    """Let another live process (the parent of this one) hold the run's lease, or give it back."""
+
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("DELETE FROM run_leases WHERE run_id = ?", (run_id,))
+        if held:
+            row = (run_id, "foreign", os.getppid(), socket.gethostname(), "2026-12-31T00:00:00+00:00")
+            connection.execute("INSERT INTO run_leases VALUES (?, ?, ?, ?, ?)", row)
+        connection.commit()
+
+
+def _started_task(path: Path, task_id: str) -> None:
+    """Record a task whose run took a step and has no end, as a killed server leaves it."""
+
+    with TaskStore(path) as store:
+        store.add(TaskRecord(task_id, "ctx", "msg", "2026-12-31T00:00:00+00:00"))
+        store.events.append(task_id, RunState.CREATED, EventType.RUN_CREATED, {"goal": GOAL})
+        store.events.append(
+            task_id, RunState.OBSERVING, EventType.STATE_TRANSITION, {"from": "created", "to": "observing"}
+        )
+
+
+def _approve(path: Path, run_id: str) -> None:
+    with closing(SQLiteEventLog(path)) as log:
+        decide_interrupt(log, None, ApprovalDecision.APPROVED, decided_by="ops", run_id=run_id)
+
+
 def _events(path: Path, run_id: str) -> list[str]:
     with closing(SQLiteEventLog(path)) as log:
         return [event.event_type for event in log.list_events(run_id)]
@@ -220,6 +248,9 @@ def test_message_runs_once_and_is_readable_after_a_restart(
     # The task is an ordinary run: the command line reads it by the same id.
     assert cli.main(["report", "--event-log", str(tmp_path / "runs.sqlite"), "--run-id", task["id"]]) == 0
     assert json.loads(capsys.readouterr().out)["runs"][0]["final_state"] == "succeeded"
+    trace = ["trace", "--event-log", str(tmp_path / "runs.sqlite"), "--run-id", task["id"], "--format", "mermaid"]
+    assert cli.main(trace) == 0
+    assert "resumed" not in capsys.readouterr().out
 
 
 def test_return_immediately_and_context(start: Start) -> None:
@@ -279,6 +310,13 @@ def test_specified_errors_for_methods(start: Start) -> None:
         ({"message": _message(), "configuration": {"historyLength": -1}}, -32602),
         ({"message": _message(), "configuration": {"historyLength": 10**400}}, -32602),
         ({"message": _message(), "configuration": {"returnImmediately": "yes"}}, -32602),
+        ({"message": _message(), "metadata": 42}, -32602),
+        ({"message": _message(metadata=[])}, -32602),
+        ({"message": _message(referenceTaskIds="task")}, -32602),
+        ({"message": _message(referenceTaskIds=[1])}, -32602),
+        ({"message": _message(extensions={"a": 1})}, -32602),
+        ({"message": _message(parts=[{"text": "a", "metadata": "x"}])}, -32602),
+        ({"message": _message(parts=[{"text": "a", "filename": 0}])}, -32602),
         ({"message": _message(parts=[{"raw": "aGk="}])}, -32005),
         ({"message": _message(parts=[{"text": "a"}, {"url": "file:///etc/passwd"}])}, -32005),
         ({"message": _message(parts=[{"data": None}])}, -32005),
@@ -330,6 +368,7 @@ def test_only_version_1_0_is_served(start: Start) -> None:
 def test_message_to_an_existing_task_is_refused(start: Start) -> None:
     agent = start()
     task = agent.send()
+    assert agent.call("CancelTask", {"id": task["id"], "metadata": 42})["error"]["code"] == -32602
     follow_up = agent.call("SendMessage", {"message": _message(taskId=task["id"])})
     assert follow_up["error"]["code"] == -32004
     mismatch = agent.call("SendMessage", {"message": _message(taskId=task["id"], contextId="other")})
@@ -370,13 +409,12 @@ def test_approval_pause_continues_after_a_human_decides(start: Start) -> None:
     # The pause outlives the server; the decision is made on the command line.
     second = start(policy=policy)
     assert second.state(task["id"]) == "TASK_STATE_AUTH_REQUIRED"
-    with closing(SQLiteEventLog(second.path)) as log:
-        decide_interrupt(log, None, ApprovalDecision.APPROVED, decided_by="ops", run_id=task["id"])
-        # A command line that holds the run right then only delays the continuation.
-        lease, _ = log.acquire_lease(task["id"])
-        time.sleep(0.7)
-        assert second.state(task["id"]) == "TASK_STATE_AUTH_REQUIRED"
-        log.release_lease(lease)
+    # A command line that holds the run right then only delays the continuation.
+    _foreign_lease(second.path, task["id"], held=True)
+    _approve(second.path, task["id"])
+    time.sleep(0.7)
+    assert second.state(task["id"]) == "TASK_STATE_AUTH_REQUIRED"
+    _foreign_lease(second.path, task["id"], held=False)
     done = second.wait_for(task["id"], "TASK_STATE_COMPLETED")
     assert done["artifacts"][0]["parts"][0]["text"].startswith("synthesized plan")
 
@@ -386,14 +424,18 @@ def test_approval_pause_continues_after_a_human_decides(start: Start) -> None:
 
 
 def test_failure_guardrail_and_limit_states_hide_internal_text(start: Start, tmp_path: Path) -> None:
-    failed = start(_FailingProvider()).send("a private goal")
+    failing = start(_FailingProvider())
+    failed = failing.send("a private goal")
+    failing.stop()
     assert failed["status"]["state"] == "TASK_STATE_FAILED"
     assert SECRET not in json.dumps(failed) and "internal.example" not in json.dumps(failed)
 
     config = tmp_path / "guardrails.json"
     check = {"type": "max_chars", "name": "no-secret-project", "stages": ["input"], "max_chars": 5, "action": "block"}
     config.write_text(json.dumps({"guardrails": [check]}), encoding="utf-8")
-    blocked = start(policy=SafetyPolicy(guardrails=GuardrailSet.load(config))).send("tell me about falcon")
+    guarded = start(policy=SafetyPolicy(guardrails=GuardrailSet.load(config)))
+    blocked = guarded.send("tell me about falcon")
+    guarded.stop()
     assert blocked["status"]["state"] == "TASK_STATE_REJECTED"
     assert "no-secret-project" not in json.dumps(blocked)
 
@@ -402,32 +444,170 @@ def test_failure_guardrail_and_limit_states_hide_internal_text(start: Start, tmp
     assert "usage limit" in limited["status"]["message"]["parts"][0]["text"]
 
 
-def test_task_of_a_dead_or_foreign_process(start: Start) -> None:
+CRASHING_SERVER = """
+import os, sys, threading
+from pathlib import Path
+from multi_bot_agentic.a2a import protocol
+from multi_bot_agentic.a2a.service import RunSettings, TaskService
+from multi_bot_agentic.llm.fake import FakeLLMAdapter
+from multi_bot_agentic.runner import build_default_tools
+from multi_bot_agentic.safety import SafetyPolicy
+
+entered = threading.Event()
+
+class Blocked(FakeLLMAdapter):
+    def complete(self, request, timeout_seconds):
+        entered.set()
+        threading.Event().wait()
+
+policy = SafetyPolicy()
+settings = RunSettings(
+    policy=policy,
+    allowed_tools=policy.allowed_tools,
+    build_providers=lambda: (Blocked(),),
+    build_tools=lambda: build_default_tools(root=Path.cwd()),
+)
+service = TaskService(Path(sys.argv[1]), settings, max_concurrent=1)
+for goal in ("first", "second"):
+    message = {"messageId": goal, "role": "ROLE_USER", "parts": [{"text": goal}]}
+    params = {"message": message, "configuration": {"returnImmediately": True}}
+    print(service.send(protocol.parse_send(params, max_chars=100))["id"], flush=True)
+    assert entered.wait(10)
+os._exit(9)
+"""
+
+
+def test_crash_loses_no_accepted_task(start: Start, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    log = tmp_path / "runs.sqlite"
+    environment = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+    crashed = subprocess.run(
+        [sys.executable, "-c", CRASHING_SERVER, str(log)], env=environment, capture_output=True, text=True, timeout=30
+    )
+    assert crashed.returncode == 9, crashed.stderr
+    running, queued = crashed.stdout.split()
+
+    # The queued task is a recorded run although no worker ever took it.
+    assert cli.main(["report", "--event-log", str(log), "--run-id", queued]) == 0
+    assert json.loads(capsys.readouterr().out)["runs"][0]["run_id"] == queued
     agent = start()
-    host = socket.gethostname()
-    child = subprocess.Popen([sys.executable, "-c", "pass"])
-    child.wait()
-    records = {
-        "dead": TaskRecord("dead", "c", "m", "2026-12-31T00:00:00+00:00", child.pid, host),
-        "live": TaskRecord("live", "c", "m", "2026-12-31T00:00:00+00:00", os.getppid(), host),
-        # A restarted container often gets the process id of the server that died.
-        "same-pid": TaskRecord("same-pid", "c", "m", "2026-12-31T00:00:00+00:00", os.getpid(), host),
-        "crashed": TaskRecord("crashed", "c", "m", "2026-12-31T00:00:00+00:00", child.pid, host),
-    }
-    with TaskStore(agent.path) as store:
-        for record in records.values():
-            store.add(record)
-        store.events.append("crashed", RunState.CREATED, EventType.RUN_CREATED, {"goal": GOAL})
+    assert agent.wait_for(queued, "TASK_STATE_COMPLETED")["history"][0]["parts"][0]["text"] == "second"
+    # The task that was running is not executed twice: its run gets a recorded end.
+    agent.wait_for(running, "TASK_STATE_FAILED")
+    assert _events(log, running)[-1] == "run_failed"
+    assert cli.main(["resume", "--event-log", str(log), "--run-id", running, "--provider", "fake"]) != 0
+    assert agent.state(running) == "TASK_STATE_FAILED"
+
+
+def test_failed_is_reported_only_after_a_recorded_end(start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = start()
+    for task_id in ("finishing", "dead"):
+        _started_task(agent.path, task_id)
+        _foreign_lease(agent.path, task_id, held=True)
+    agent.stop()
+    acquire = SQLiteEventLog.acquire_lease
+
+    def finish_first(self: SQLiteEventLog, run_id: str) -> Any:
+        # The other process ends its run and gives the lease back right before this server looks at the lease.
+        if run_id == "finishing" and "run_completed" not in _events(agent.path, run_id):
+            with closing(SQLiteEventLog(agent.path)) as other:
+                other.append(run_id, RunState.SUCCEEDED, EventType.RUN_COMPLETED, {"answer": "done", "steps": 1})
+            _foreign_lease(agent.path, run_id, held=False)
+        return acquire(self, run_id)
+
+    again = start()
+    assert {again.state("finishing"), again.state("dead")} == {"TASK_STATE_WORKING"}
+    monkeypatch.setattr(SQLiteEventLog, "acquire_lease", finish_first)
+    seen: list[str] = []
+    while "TASK_STATE_COMPLETED" not in seen and len(seen) < 5000:
+        seen.append(again.state("finishing"))
+    assert set(seen) <= {"TASK_STATE_WORKING", "TASK_STATE_COMPLETED"} and seen[-1] == "TASK_STATE_COMPLETED"
+    assert _events(agent.path, "finishing").count("run_failed") == 0
+
+    assert again.state("dead") == "TASK_STATE_WORKING"
+    assert again.call("CancelTask", {"id": "dead"})["error"]["code"] == -32002
+    _foreign_lease(agent.path, "dead", held=False)
+    again.wait_for("dead", "TASK_STATE_FAILED")
+    assert _events(agent.path, "dead")[-1] == "run_failed"
+
+
+def test_lease_left_by_an_earlier_process_with_the_same_id(start: Start, tmp_path: Path) -> None:
+    # A restarted container often gives the server the process id of the one that died.
+    log = tmp_path / "runs.sqlite"
+    _started_task(log, "crashed")
+    with TaskStore(log) as store:
+        assert store.events.acquire_lease("crashed")[1]
         store.events.append("operator-run", RunState.CREATED, EventType.RUN_CREATED, {"goal": "private"})
-    assert {task_id: agent.state(task_id) for task_id in records} == {
-        "dead": "TASK_STATE_FAILED",
-        "live": "TASK_STATE_SUBMITTED",
-        "same-pid": "TASK_STATE_FAILED",
-        "crashed": "TASK_STATE_FAILED",
-    }
-    assert agent.call("CancelTask", {"id": "live"})["error"]["code"] == -32002
+    agent = start()
+    agent.wait_for("crashed", "TASK_STATE_FAILED")
     # Runs the operator started without A2A stay invisible.
     assert agent.call("GetTask", {"id": "operator-run"})["error"]["code"] == -32001
+
+
+def test_one_server_per_event_log(
+    start: Start, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("MULTIBOT_A2A_TOKEN", raising=False)
+    first = start()
+    (tmp_path / "alias.sqlite").symlink_to(first.path)
+    for name in ("runs.sqlite", "alias.sqlite"):
+        assert cli.main(["a2a", "serve", "--port", "0", "--event-log", str(tmp_path / name)]) == 2
+        assert "another a2a server uses the event log" in capsys.readouterr().err
+    # Other commands keep working next to the server, and stopping it frees the log.
+    task = first.send()
+    assert cli.main(["report", "--event-log", str(first.path), "--run-id", task["id"]]) == 0
+    first.stop()
+    assert start().state(task["id"]) == "TASK_STATE_COMPLETED"
+
+
+def test_decision_made_while_no_server_runs_is_picked_up(start: Start) -> None:
+    policy = SafetyPolicy(require_approval=frozenset({"checklist"}))
+    first = start(policy=policy)
+    task_id = first.send()["id"]
+    first.stop()
+    _approve(first.path, task_id)
+    start(policy=policy).wait_for(task_id, "TASK_STATE_COMPLETED")
+
+
+def test_approved_tasks_wait_for_room(start: Start) -> None:
+    provider = _GatedProvider()
+    provider.release.set()
+    policy = SafetyPolicy(require_approval=frozenset({"checklist"}))
+    agent = start(provider, policy=policy, max_concurrent=1, max_queued=0)
+    paused = [agent.send(f"goal {n}")["id"] for n in range(4)]
+    provider.release.clear()
+    for task_id in paused:
+        _approve(agent.path, task_id)
+    _until(lambda: agent.service._backlog == 3)
+    assert len(agent.service._jobs) == 1
+    # New messages wait behind the approved tasks, also when a run has just ended.
+    body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "SendMessage", "params": {"message": _message()}}).encode()
+    assert agent.post(body)[0] == 503
+    most = [0]
+
+    def all_completed() -> bool:
+        most.append(len(agent.service._jobs))
+        return all(agent.state(task_id) == "TASK_STATE_COMPLETED" for task_id in paused)
+
+    provider.release.set()
+    _until(all_completed)
+    assert max(most) <= 1
+    _until(lambda: agent.post(body)[0] == 200)
+
+
+def test_waiting_caller_gets_an_error_when_the_server_stops_first(start: Start) -> None:
+    provider = _GatedProvider()
+    agent = start(provider, max_concurrent=1)
+    with ThreadPoolExecutor(2) as pool:
+        waiting = [pool.submit(agent.call, "SendMessage", {"message": _message(text)}) for text in ("first", "second")]
+        assert provider.entered.wait(5)
+        _until(lambda: len(agent.service._jobs) == 2)
+        agent.stopped = True
+        assert agent.server.stop(0.2) == 2
+        for answer in waiting:
+            error = answer.result(10)["error"]
+            assert error["code"] == -32603 and error["data"][0]["reason"] == "TASK_INTERRUPTED"
+            assert error["data"][0]["metadata"]["taskId"]
+        provider.release.set()
 
 
 def test_caller_cannot_choose_provider_tools_or_files(start: Start) -> None:
@@ -446,18 +626,21 @@ def test_caller_cannot_choose_provider_tools_or_files(start: Start) -> None:
     assert not [event for event in events if event.payload.get("kind") == "tool"]
 
 
-def test_command_line_resume_needs_the_served_scope(
-    start: Start, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_failed_task_never_starts_again(start: Start, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     agent = start(policy=SafetyPolicy(usage_limits=UsageLimits(max_requests=1)))
-    task_id = agent.send()["id"]
-    argv = ["resume", "--event-log", str(agent.path), "--run-id", task_id, "--provider", "fake", "--max-requests", "9"]
-    assert cli.main(argv) != 0
+    failed = agent.send()
+    assert failed["status"]["state"] == "TASK_STATE_FAILED"
+    log = ["--event-log", str(agent.path), "--run-id", failed["id"], "--provider", "fake", "--max-requests", "9"]
+    # The command line does not continue a served run with its own, wider tool allowlist.
+    assert cli.main(["resume", *log]) != 0
     assert "active bot is not registered: a2a" in capsys.readouterr().err
     bots = tmp_path / "bots.json"
     bots.write_text(json.dumps({"bots": {"a2a": {"allowed_tools": ["checklist"]}}}), encoding="utf-8")
-    assert cli.main([*argv, "--bots", str(bots)]) == 0
-    assert agent.state(task_id) == "TASK_STATE_COMPLETED"
+    assert cli.main(["fork", *log, "--at-step", "1", "--new-run-id", "retry", "--bots", str(bots)]) == 0
+    # Even when the operator resumes the run, the ended task keeps the state its caller was told.
+    assert cli.main(["resume", *log, "--bots", str(bots)]) == 0
+    assert _events(agent.path, failed["id"])[-1] == "run_completed"
+    assert agent.call("GetTask", {"id": failed["id"]})["result"] == failed
 
 
 def test_host_origin_token_and_content_type_are_checked(start: Start) -> None:
