@@ -106,6 +106,7 @@ log, so `replay` shows it and a `fork` reuses it after the store has changed
 | Deterministic ODA loop | Rule-based decisions with rationale traces and an explicit run state machine | `runner.py`, `decision.py`, `lifecycle.py` | [Architecture](docs/ARCHITECTURE.md) |
 | Durable event log | Append-only SQLite log per run. `replay` and `report` never call providers | `event_log.py`, `cli.py` | [Replay diff](docs/guides/RUN_REPLAY_DIFF_GUIDE.md) |
 | **OpenTelemetry trace export** | `trace` turns any recorded run into OTLP/JSON with GenAI semantic conventions (`invoke_agent`, `chat`, `execute_tool` spans with rationale attributes), pushes it to Jaeger, Tempo, or Langfuse, or draws a Mermaid sequence diagram. Deterministic ids, content off by default | `tracing/` | [Trace export](docs/guides/OTEL_TRACE_EXPORT_GUIDE.md) |
+| **HTML run viewer** | `view` writes any recorded run, finished or not, as one HTML page: why it stopped or whom it waits for, every step with its rule, calls, approvals, and guardrails, and running tokens and cost. Opens offline, without a server, an account, or JavaScript. Content off by default | `html_view.py`, `cli.py` | [HTML run viewer](docs/guides/HTML_RUN_VIEWER_GUIDE.md) ([demo GIF](assets/demo/html-run-viewer.gif)) |
 | Checkpoint & resume | Resume an interrupted run; the active bot's tool scope is restored | `checkpoint.py` | [Checkpoint resume](docs/guides/CHECKPOINT_RESUME_GUIDE.md) |
 | **Time-travel forks** | `fork` branches any recorded run after any step into a new run, with a new goal, provider, bot, or budget. The state is rebuilt from the log, and bot scopes are re-checked. `history` lists the forkable steps. Lineage shows up in `report`, and `trace` adds a span link to the parent run | `fork.py`, `cli.py` | [Run fork](docs/guides/RUN_FORK_GUIDE.md) |
 | **Compare recorded runs** | `compare` shows where two decision paths first diverge, with rules, actions and outcomes side by side. Read-only, with JSON and an optional CI exit code | `compare.py`, `cli.py` | [Compare two forks offline](docs/guides/COMPARE_RUNS_GUIDE.md) |
@@ -161,6 +162,7 @@ See [`.env.example`](.env.example) for other overrides.
 - **Concepts:** [Architecture](docs/ARCHITECTURE.md), [Safety](docs/SAFETY.md)
 - **Core guides:** [MCP tools](docs/guides/MCP_TOOLS_GUIDE.md),
   [OpenTelemetry trace export](docs/guides/OTEL_TRACE_EXPORT_GUIDE.md),
+  [HTML run viewer](docs/guides/HTML_RUN_VIEWER_GUIDE.md),
   [Bot handoff](docs/guides/BOT_HANDOFF_GUIDE.md),
   [Checkpoint resume](docs/guides/CHECKPOINT_RESUME_GUIDE.md),
   [Run fork (time travel)](docs/guides/RUN_FORK_GUIDE.md),
@@ -180,7 +182,8 @@ See [`.env.example`](.env.example) for other overrides.
 - **Catalogs:** [Built-in tools](docs/TOOLS.md), [Advisor & guard catalog](docs/ADVISOR_CATALOG.md),
   [All guides](docs/guides/), [Use cases](docs/use-cases/README.md)
 - **Project:** [CHANGELOG](CHANGELOG.md) and demo assets ([`assets/demo/`](assets/demo/); `docs/demo.gif` is
-  rendered by `scripts/render_demo_gif.py`, tool-guide demos by `scripts/render_guide_demos.py`, and
+  rendered by `scripts/render_demo_gif.py`, tool-guide demos by `scripts/render_guide_demos.py`, HTML pages by
+  `scripts/render_page_gif.py`, and
   `docs/demo.svg` is a static architecture card)
 
 ## Use Cases

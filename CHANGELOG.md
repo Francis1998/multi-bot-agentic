@@ -4,6 +4,14 @@
 
 ### Added
 
+- [HTML run viewer](docs/guides/HTML_RUN_VIEWER_GUIDE.md) (demo `assets/demo/html-run-viewer.gif`): `view --event-log LOG
+  --output run.html` writes one recorded run, finished or not, as a self-contained page that opens offline. It shows why
+  the run stopped or which approval it waits for, every step with its rule, model and tool calls, approvals, guardrails,
+  fallbacks, memory reads, skill loads, delegations, and fork lineage, and running tokens and cost that match `report`.
+  The page has no JavaScript and forbids scripts and requests in its Content-Security-Policy. The event log is opened
+  read-only. Goals, answers, arguments, results, and error messages of providers and tools are left out unless
+  `--include-content` is given. Runs with more than 600 timeline entries show the first 200 and the last 400 and say
+  how many are left out.
 - [Fallback providers](docs/guides/FALLBACK_PROVIDERS_GUIDE.md) (demo `assets/demo/fallback-providers.gif`):
   `--fallback-provider NAME` on `run`, `resume`, and `fork` (repeatable, `AgentRunner(fallback_providers=...)`) sends a
   model call that failed with a connection error, a timeout, or HTTP 408, 429, or 5xx to the next provider. Every call

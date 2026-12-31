@@ -47,13 +47,23 @@ multi-bot-agentic report --event-log data/runs.sqlite
 
 These commands only read the log. If the `--event-log` path does not exist, they print
 `error: event log not found: <path>` and exit with code `2` instead of creating an empty log, as do `resume`,
-`history`, `trace`, and `fork`. Only `run` and `eval` create a log.
+`history`, `trace`, `view`, and `fork`. Only `run` and `eval` create a log.
 
 `replay` and `report` read every run, or one run with `--run-id`. A `--run-id` that the log doesn't hold
 is an error in every command that takes one (`replay`, `report`, `resume`, `history`, `trace`, and
 `fork`): one `error: run <id> not found in event log data/runs.sqlite (recent runs: ...)` line on stderr
 that names the log's five most recently active runs, exit code 2, and nothing written. A
 `replay --event-type` filter that matches no events prints nothing and exits 0.
+
+## Open A Run In A Browser
+
+```bash
+multi-bot-agentic view --event-log data/runs.sqlite --output demo-output/run.html
+```
+
+The page is one file that opens offline: why the run stopped, every step, and its tokens and cost. Prompts, outputs,
+and tool payloads are only included with `--include-content`, redacted. See the
+[HTML Run Viewer Guide](guides/HTML_RUN_VIEWER_GUIDE.md).
 
 ## Export A Run As A Trace
 
