@@ -247,6 +247,9 @@
   `provider_error`. The CLI shows the text once on stderr. `trace` no longer exports the text that older logs hold,
   unless `--include-content` is given. The `error.type` of such runs is now `connection_error` or `tls_verification`
   where it was `_OTHER`, and it no longer depends on the wording of an exception.
+- `fork` ran the guardrails on every skill of the catalog twice, so a custom guardrail was called twice per text.
+- An approved `read_skill_file` call whose skill folder was replaced by a symlink is refused with status `changed`. It
+  was refused before too, but as `missing`, with the advice to pass `--skills`.
 - A provider answer that is cut off midway fails the run with a recorded reason. Before, `run`, `resume`, and `fork`
   ended with a traceback and left the run unfinished.
 - A Claude Code command that prints its JSON result and then hangs until the timeout keeps the cost of that result in

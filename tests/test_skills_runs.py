@@ -475,6 +475,30 @@ def test_an_approved_read_waits_for_the_recorded_file(log: SQLiteEventLog, skill
     assert _loads(log, "r")[1]["content"] == "Be brief."
 
 
+@pytest.mark.parametrize("tool", ["load_skill", "read_skill_file"])
+def test_a_skill_folder_replaced_by_a_symlink_is_reported_as_changed(
+    log: SQLiteEventLog, skills_dir: Path, tmp_path: Path, tool: str
+) -> None:
+    toolkit = SkillToolkit(SkillLibrary.discover([skills_dir]))
+    provider = _Scripted("TOOL:load_skill:notes", READ_STYLE, "DONE: ok")
+    runner = _runner(log, toolkit, provider, require_approval=frozenset({tool}))
+    paused = runner.run(GOAL, run_id="r")
+    assert paused.interrupt is not None
+    decide_interrupt(log, paused.interrupt.interrupt_id, ApprovalDecision.APPROVED, decided_by="alice")
+    before = log.list_events("r")
+
+    folder = skills_dir / "notes"
+    folder.rename(tmp_path / "moved")
+    folder.symlink_to(tmp_path / "moved")
+    with pytest.raises(ApprovalError, match=f"{tool} changed: skill notes changed after the run recorded it .*symlink"):
+        runner.resume("r")
+    assert log.list_events("r") == before
+
+    folder.unlink()
+    (tmp_path / "moved").rename(folder)
+    assert runner.resume("r").state is RunState.SUCCEEDED
+
+
 def test_edited_arguments_are_checked_before_the_file_is_read(log: SQLiteEventLog, skills_dir: Path) -> None:
     guardrails = _deny("style", stage="tool_call", action="reject_call")
     (skills_dir / "notes" / "other.md").write_text("Other.")
@@ -665,6 +689,36 @@ def test_cli_fork_prints_no_skill_name_before_its_guardrails_accept_it(
         assert not [name for name in (recorded, new) if name in err]
     code, _, err = _cli(capsys, *fork, "--skills", str(skills_dir), "--dry-run")
     assert (code, recorded in err, new in err) == (0, True, False)
+
+
+def test_cli_fork_checks_each_catalog_text_once(
+    tmp_path: Path, skills_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = ("--event-log", str(tmp_path / "cli.sqlite"))
+    calls = tmp_path / "calls.txt"
+    (tmp_path / "guard.py").write_text(
+        "from multi_bot_agentic.guardrails import GuardrailResult\n"
+        "def check(context):\n"
+        f"    with open({str(calls)!r}, 'a') as stream:\n"
+        "        print(context.run_id, context.step, ascii(context.text), file=stream)\n"
+        "    return GuardrailResult(passed=True)\n"
+    )
+    config = tmp_path / "guardrails.json"
+    entry = {"name": "counting", "type": "custom", "stages": ["tool_result"], "check": "guard.py:check"}
+    config.write_text(json.dumps({"guardrails": [entry]}))
+    shutil.copytree(skills_dir / "notes", skills_dir / "gone")
+    (skills_dir / "gone" / "SKILL.md").write_text(f"---\nname: gone\ndescription: Another text.\n---\n{BODY}\n")
+    run = ("run", "--goal", "Plan", "--provider", "fake", *log, "--run-id", "one", "--skills", str(skills_dir))
+    assert _cli(capsys, *run)[0] == 0
+    shutil.rmtree(skills_dir / "gone")
+
+    fork = ("fork", *log, "--run-id", "one", "--at-step", "0", "--provider", "fake", "--skills", str(skills_dir))
+    for new_run_id, extra in (("dry", ("--dry-run",)), ("two", ())):
+        code, _, err = _cli(capsys, *fork, "--new-run-id", new_run_id, "--guardrails", str(config), *extra)
+        assert (code, "gone" in err) == (0, True)
+        checked = [line for line in calls.read_text().splitlines() if line.startswith(f"{new_run_id} 0 ")]
+        assert checked
+        assert sorted(checked) == sorted(set(checked))
 
 
 def test_cli_reports_invalid_skills_with_useful_exit_codes(

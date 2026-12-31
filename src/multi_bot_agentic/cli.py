@@ -1813,14 +1813,15 @@ def fork_command(args: argparse.Namespace) -> int:
                 raise ValueError(f"run {args.run_id} has no output schema, so --output-file needs --output-schema PATH")
             provider = build_llm_adapter(config.provider)
             fallbacks = build_fallback_adapters(config.provider, args.fallback_provider)
-            offered = skills.session() if skills is not None else None
+            offered = skills.session() if skills is not None and args.dry_run else None
             if offered is not None:
+                # Only a dry run checks the skills here: a real fork checks them itself, and records the results.
                 check_catalog(offered, plan.guardrails, run_id=args.new_run_id, bot=plan.bot)
-            for note in skill_notes:
-                print(f"note: {note}", file=diagnostics)
         except ValueError as error:
             return _report_fork_error(error, diagnostics)
         if args.dry_run:
+            for note in skill_notes:
+                print(f"note: {note}", file=diagnostics)
             dry_run = plan.to_dict()
             inherited, limits = fork_usage(plan, safety_policy.usage_limits, reset=args.reset_usage_limits)
             if inherited.requests or limits.active:
@@ -1857,6 +1858,9 @@ def fork_command(args: argparse.Namespace) -> int:
         except RunBusyError as error:
             print(f"error: {error}", file=diagnostics)
             return EXIT_RUN_BUSY
+        # The notes can name a skill, so they wait until the fork's guardrails accepted all of them.
+        for note in skill_notes:
+            print(f"note: {note}", file=diagnostics)
     overrides = plan.lineage.get("overrides", {})
     changed = f"; new {', '.join(sorted(overrides))}" if overrides else ""
     print(
