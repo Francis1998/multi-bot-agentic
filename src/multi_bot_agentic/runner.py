@@ -760,8 +760,7 @@ class AgentRunner:
         )
         self.event_log.append(new_run_id, RunState.CREATED, EventType.RUN_FORKED, lineage)
         for event in plan.point.prefix:
-            payload = without_provider_text(event.payload)
-            self.event_log.append(new_run_id, RunState(event.state), EventType(event.event_type), payload)
+            self.event_log.append(new_run_id, RunState(event.state), EventType(event.event_type), event.payload)
         if plan.handoff is not None:
             self.event_log.append(new_run_id, RunState.CREATED, EventType.ACTION_RESULT, dict(plan.handoff))
         self._usage, limits = fork_usage(plan, self.safety_policy.usage_limits, reset=reset_usage_limits)

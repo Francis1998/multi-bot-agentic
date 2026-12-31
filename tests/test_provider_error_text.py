@@ -16,7 +16,7 @@ from urllib.error import URLError
 import pytest
 
 from multi_bot_agentic.approval import ApprovalDecision, decide_interrupt
-from multi_bot_agentic.cli import main
+from multi_bot_agentic.cli import build_run_report, main
 from multi_bot_agentic.delegation import SpecialistSpec, SubagentDelegationTool
 from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
 from multi_bot_agentic.llm.base import BilledCallError, LLMAdapter
@@ -317,6 +317,9 @@ def test_continuing_an_old_managers_run_repeats_none_of_its_specialists_text(
     if not approved:
         assert _runner(log, spy).fork("old", 2, "fork").state is RunState.SUCCEEDED
         assert "vendor-text" not in _recorded(log, "fork")
+        # The fork's record of what it inherited describes the cleaned copies.
+        report = build_run_report(log.list_events("fork"))["runs"][0]
+        assert report["lineage"]["parent"]["inherited_events_verified"] is True
         spy.replies = ["DONE: ok"]
     assert _runner(log, spy).resume("old").state is RunState.SUCCEEDED
     assert "vendor-text" not in json.dumps([event.payload for event in log.list_events("old")[len(events) :]])
@@ -431,6 +434,10 @@ def test_vendor_text_in_place_of_a_model_id_or_a_finish_reason_is_neither_stored
         ('error: api_key="plain:value"', 'error: api_key="[REDACTED]"'),
         ("failed: localhost:4318/v1 token=plainvalue", "failed: localhost:4318/v1 token=[REDACTED]"),
         ('{"error": "password: plainvalue"}', '{"error": "password: [REDACTED]"}'),
+        (r'{"error": "api_key=\"plainvalue x\", y"}', r'{"error": "api_key=\"[REDACTED]\", y"}'),
+        (r'{"error": "{\"api_key\": \"plainvalue x\"}"}', r'{"error": "{\"api_key\": \"[REDACTED]\"}"}'),
+        (r'{"e": "{\"e\": \"api_key=\\\"plainvalue\\\" y\"}"}', r"api_key=\\\"[REDACTED]\\\" y"),
+        (r'{"error": "api_key=\"plainvalue x', r'{"error": "api_key=\"[REDACTED]'),
         ('error: api_key="' + "plain: " * 1_000 + '"', 'error: api_key="[REDACTED]'),
     ],
 )

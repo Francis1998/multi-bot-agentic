@@ -34,10 +34,10 @@ _REDACTED: Final[str] = "[REDACTED]"
 _MAX_DEPTH: Final[int] = 32
 
 # ``key: value``, ``key=value``, and ``"key": "value"`` pairs inside free text. A quoted value whose closing quote
-# is missing (the text was cut) ends with its line.
+# is missing (the text was cut) ends with its line. Quotes can be escaped, as in JSON inside a JSON string.
 _KEY_VALUE: Final[re.Pattern[str]] = re.compile(
-    r"""(?P<key>["']?[A-Za-z][A-Za-z0-9_.-]{0,63}["']?)(?P<separator>\s*[:=]\s*)(?!//)"""
-    r"""(?P<value>"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|\[[A-Z_]+\]|[^\s"',;&}\])]+)"""
+    r"""(?P<key>["']?[A-Za-z][A-Za-z0-9_.-]{0,63}(?:\\{0,8}["'])?)(?P<separator>\s*[:=]\s*)(?!//)"""
+    r"""(?P<value>(?P<escaped>\\{1,8}["'])[^\n]*?(?:(?P=escaped)|(?=\n)|\Z)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|\[[A-Z_]+\]|[^\s"',;&}\])]+)"""
 )
 
 # Values in a URL's query, the user and password before its host, and HTTP credentials.
@@ -151,8 +151,8 @@ def _redact_pairs(text: str) -> str:
         value = match.group("value")
         parts.append(text[position : match.start("value")])
         position = match.start("value")
-        if is_sensitive_key(match.group("key").strip("\"'")):
-            quote = value[0] if value[0] in "\"'" else ""
+        if is_sensitive_key(match.group("key").strip("\\\"'")):
+            quote = match.group("escaped") or (value[0] if value[0] in "\"'" else "")
             parts.append(f"{quote}{_REDACTED}{quote}")
             position = match.end()
     return "".join([*parts, text[position:]])
