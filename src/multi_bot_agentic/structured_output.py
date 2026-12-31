@@ -1371,11 +1371,20 @@ def write_output_file(path: Path, value: Any) -> None:
         OSError: If the file cannot be written.
     """
 
+    write_text_atomically(path, json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def write_text_atomically(path: Path, text: str) -> None:
+    """Write UTF-8 text to a temporary file next to ``path`` and rename it over ``path``.
+
+    Raises:
+        OSError: If the file cannot be written; an existing ``path`` is then unchanged.
+    """
+
     import os
     import tempfile
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:

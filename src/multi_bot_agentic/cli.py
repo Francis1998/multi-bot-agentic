@@ -51,6 +51,7 @@ from multi_bot_agentic.guardrails import (
     recorded_guardrails,
     recorded_trip,
 )
+from multi_bot_agentic.html_view import add_view_parser, check_not_sqlite, load_run, render_html
 from multi_bot_agentic.llm.fallback import fallback_summary, recorded_fallback_providers
 from multi_bot_agentic.mcp import McpConfigError, McpServerStatus, McpToolset, load_mcp_config
 from multi_bot_agentic.memory.cli import (
@@ -102,6 +103,7 @@ from multi_bot_agentic.structured_output import (
     recorded_contract,
     recorded_output,
     write_output_file,
+    write_text_atomically,
 )
 from multi_bot_agentic.tools.base import ToolAdapter
 from multi_bot_agentic.usage import UsageLimits, UsageTotals, format_number, usage_summary
@@ -183,6 +185,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return trace_command(args)
     if args.command == "history":
         return history_command(args)
+    if args.command == "view":
+        return view_command(args)
     if args.command == "compare":
         return compare_command(args)
     if args.command == "fork":
@@ -328,6 +332,8 @@ def build_parser() -> argparse.ArgumentParser:
     history_parser.add_argument("--event-log", type=Path, required=True, help="sqlite event log path")
     history_parser.add_argument("--run-id", default=None, help="run id (default: the most recently active run)")
     history_parser.add_argument("--format", choices=("text", "json"), default="text", help="output format")
+
+    add_view_parser(subparsers)
 
     compare_parser = subparsers.add_parser("compare", help="compare two recorded decision paths without executing them")
     compare_parser.add_argument("--event-log", type=Path, required=True, help="closed SQLite event log or backup")
@@ -1206,7 +1212,7 @@ def _report_unknown_run(path: Path, run_id: str) -> int:
         Exit code 2.
     """
 
-    event_log = SQLiteEventLog(path)
+    event_log = SQLiteEventLog.open_read_only(path)
     try:
         latest = event_log.last_event_timestamps()
     finally:
@@ -1651,6 +1657,36 @@ def history_command(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(format_history_text(history, trip))
+    return 0
+
+
+def view_command(args: argparse.Namespace) -> int:
+    """Execute the view subcommand: write one recorded run as a self-contained HTML page.
+
+    Returns:
+        0 on success, 2 for a refused output path, a missing or unreadable log, or an unknown run.
+    """
+
+    path: Path = args.event_log
+    if _event_log_missing(path):
+        return 2
+    try:
+        check_output_file(args.output, path, flag="--output")
+        check_not_sqlite(args.output)
+        run = load_run(path, args.run_id)
+        if run is None:
+            raise ValueError(f"event log {path} has no runs")
+        if not run.events:
+            return _report_unknown_run(path, run.run_id)
+        report = build_run_report(run.events, forks=run.first_events)["runs"][0]
+        page = render_html(run.events, report, include_content=args.include_content)
+        write_text_atomically(args.output, page)
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, OverflowError, RecursionError) as error:
+        print(f"error: cannot write a view of {path}: {error}", file=sys.stderr)
+        return 2
+    if args.run_id is None:
+        print(f"note: --run-id not given; showing the most recent run {run.run_id}", file=sys.stderr)
+    print(f"wrote HTML view of run {run.run_id} to {args.output}", file=sys.stderr)
     return 0
 
 

@@ -91,6 +91,13 @@ class RunLease:
         return True
 
 
+def log_in_use(path: Path) -> bool:
+    """Return whether SQLite's ``-wal`` or ``-journal`` file exists: a process has the log open, or crashed."""
+
+    path = path.resolve()
+    return any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-journal"))
+
+
 class SQLiteEventLog:
     """Append-only sqlite event log with per-run monotonic sequence numbers."""
 
@@ -107,6 +114,29 @@ class SQLiteEventLog:
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.executescript(SCHEMA_SQL)
         self._connection.commit()
+
+    @classmethod
+    def open_read_only(cls, path: Path) -> SQLiteEventLog:
+        """Open an existing event log for reading without creating, migrating, or writing anything.
+
+        A closed log (no ``-wal`` or ``-journal`` file beside it) is opened as immutable, so SQLite does not
+        create those files either. A log another process has open is read through its WAL.
+
+        Args:
+            path: Path to an existing sqlite database.
+
+        Raises:
+            OSError: If the file does not exist.
+            sqlite3.DatabaseError: If it cannot be opened.
+        """
+
+        path = path.resolve(strict=True)
+        log = cls.__new__(cls)
+        log.path = path
+        log._connection = sqlite3.connect(
+            f"{path.as_uri()}?mode=ro" + ("" if log_in_use(path) else "&immutable=1"), uri=True
+        )
+        return log
 
     def append(
         self,
@@ -268,17 +298,17 @@ class SQLiteEventLog:
                 "WHERE run_id = ? ORDER BY seq",
                 (run_id,),
             )
-        return [
-            EventRecord(
-                run_id=row[0],
-                seq=row[1],
-                timestamp=row[2],
-                event_type=row[3],
-                state=row[4],
-                payload=json.loads(row[5]),
+        return _records(cursor)
+
+    def list_first_events(self) -> list[EventRecord]:
+        """Return the first event of every run, which records the parent of a fork, ordered by run."""
+
+        return _records(
+            self._connection.execute(
+                "SELECT run_id, seq, timestamp, event_type, state, payload_json FROM events "
+                "WHERE seq = 1 ORDER BY run_id"
             )
-            for row in cursor.fetchall()
-        ]
+        )
 
     def close(self) -> None:
         """Close the sqlite connection."""
@@ -314,3 +344,19 @@ class SQLiteEventLog:
             (run_id,),
         ).fetchone()
         return int(row[0])
+
+
+def _records(cursor: sqlite3.Cursor) -> list[EventRecord]:
+    """Read ``(run_id, seq, timestamp, event_type, state, payload_json)`` rows as event records."""
+
+    return [
+        EventRecord(
+            run_id=row[0],
+            seq=row[1],
+            timestamp=row[2],
+            event_type=row[3],
+            state=row[4],
+            payload=json.loads(row[5]),
+        )
+        for row in cursor.fetchall()
+    ]
