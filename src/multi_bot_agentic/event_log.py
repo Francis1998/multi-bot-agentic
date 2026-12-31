@@ -290,6 +290,14 @@ class SQLiteEventLog:
         self._connection.commit()
         return lease, True
 
+    def current_lease(self, run_id: str) -> RunLease | None:
+        """Return the lease recorded for ``run_id``, if any (its holder may have exited: see ``holder_alive``)."""
+
+        row = self._connection.execute(
+            "SELECT token, pid, host, acquired_at FROM run_leases WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return None if row is None else RunLease(run_id, str(row[0]), int(row[1]), str(row[2]), str(row[3]))
+
     def release_lease(self, lease: RunLease) -> None:
         """Give up a lease taken with :meth:`acquire_lease`.
 
