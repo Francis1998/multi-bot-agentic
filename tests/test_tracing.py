@@ -678,9 +678,9 @@ def test_redacting_a_long_chain_of_pairs_takes_linear_time() -> None:
     """``approvals show`` scrubs whole arguments, so ``a:a:a:...`` must not read the rest of the text per pair."""
 
     text = "a:" * 40_000
-    started = time.perf_counter()
+    started = time.process_time()
     assert redact_text(text + " password:x", limit=None) == text + " password:[REDACTED]"
-    assert time.perf_counter() - started < 1
+    assert time.process_time() - started < 1
 
 
 def test_redaction_reuses_the_repository_scrubbers() -> None:

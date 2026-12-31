@@ -70,9 +70,9 @@ def test_non_string_raises() -> None:
 def test_redaction_time_does_not_grow_with_the_square_of_a_long_word(text: str) -> None:
     """MCP results and memory writes can hold long words; the email search must not restart at each character."""
 
-    started = time.perf_counter()
+    started = time.process_time()
     assert ObservationRedactor().redact(text).redacted_text == text
-    assert time.perf_counter() - started < 1
+    assert time.process_time() - started < 1
 
 
 def test_redact_emails_finds_exactly_what_the_email_pattern_matches() -> None:
