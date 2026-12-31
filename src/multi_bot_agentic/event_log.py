@@ -132,13 +132,19 @@ class SQLiteEventLog:
     _copy: tempfile.TemporaryDirectory[str] | None = None
     # False for a log read as immutable or copied: SQLite then does not notice a process that writes meanwhile.
     sees_writers: bool = True
+    # Set by __init__ only: a log opened with open_read_only takes no leases.
+    _lease_prefix: str = ""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, lease_prefix: str = "") -> None:
         """Initialize the event log.
 
         Args:
             path: Path to sqlite database.
+            lease_prefix: Start of the token of every lease taken through this object, so its owner can tell its
+                leases from those of other programs.
         """
+
+        self._lease_prefix = lease_prefix
 
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
@@ -275,7 +281,7 @@ class SQLiteEventLog:
                     return holder, False
             lease = RunLease(
                 run_id=run_id,
-                token=uuid4().hex,
+                token=f"{self._lease_prefix}{uuid4().hex}",
                 pid=os.getpid(),
                 host=socket.gethostname(),
                 acquired_at=datetime.now(timezone.utc).isoformat(),
@@ -289,6 +295,14 @@ class SQLiteEventLog:
             raise
         self._connection.commit()
         return lease, True
+
+    def current_lease(self, run_id: str) -> RunLease | None:
+        """Return the lease recorded for ``run_id``, if any (its holder may have exited: see ``holder_alive``)."""
+
+        row = self._connection.execute(
+            "SELECT token, pid, host, acquired_at FROM run_leases WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        return None if row is None else RunLease(run_id, str(row[0]), int(row[1]), str(row[2]), str(row[3]))
 
     def release_lease(self, lease: RunLease) -> None:
         """Give up a lease taken with :meth:`acquire_lease`.

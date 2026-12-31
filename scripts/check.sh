@@ -227,3 +227,29 @@ skill_loads=$(PYTHONPATH=src python -m multi_bot_agentic.cli replay \
   --event-type skill_load \
   --format text)
 grep "source=recorded from=check-skills#" <<< "$skill_loads"
+
+# A2A server: another agent's message (curl) starts one durable run; Ctrl+C stops the server cleanly (exit 0).
+a2a_ready=/tmp/multi-bot-agentic-check.sqlite.a2a
+: > "$a2a_ready"
+env -u MULTIBOT_A2A_TOKEN PYTHONPATH=src python -m multi_bot_agentic.cli a2a serve \
+  --port 0 \
+  --provider fake \
+  --event-log /tmp/multi-bot-agentic-check.sqlite > "$a2a_ready" &
+a2a_pid=$!
+trap 'kill "$a2a_pid" 2>/dev/null || true' EXIT
+until grep -q "serving at" "$a2a_ready"; do
+  kill -0 "$a2a_pid"
+  sleep 0.1
+done
+a2a_url=$(sed -E 's/.*serving at ([^ ]+) .*/\1/' "$a2a_ready")
+curl -sf --max-time 20 "${a2a_url}.well-known/agent-card.json" | grep '"protocolVersion": "1.0"'
+a2a_task=$(curl -sf --max-time 20 "$a2a_url" -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' -d '{
+  "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+  "params": {"message": {"messageId": "check", "role": "ROLE_USER", "parts": [{"text": "Plan the launch"}]}}}')
+grep "TASK_STATE_COMPLETED" <<< "$a2a_task"
+kill -INT "$a2a_pid"
+wait "$a2a_pid"
+trap - EXIT
+PYTHONPATH=src python -m multi_bot_agentic.cli report \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --run-id "$(python -c 'import json, sys; print(json.loads(sys.argv[1])["result"]["task"]["id"])' "$a2a_task")"

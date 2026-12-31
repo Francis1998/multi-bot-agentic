@@ -12,6 +12,16 @@
   read-only. Goals, answers, arguments, results, and error messages of providers and tools are left out unless
   `--include-content` is given. Runs with more than 600 timeline entries show the first 200 and the last 400 and say
   how many are left out.
+- [A2A server](docs/guides/A2A_SERVER_GUIDE.md) (demo `assets/demo/a2a-server.gif`): `a2a serve` answers other agents over
+  the Agent2Agent protocol 1.0 (specification 1.0.1, JSON-RPC binding) with `SendMessage`, `GetTask`, and `CancelTask`,
+  and an agent card at `/.well-known/agent-card.json`. Every message starts one durable run with the task's id in the
+  event log, so `report`, `replay`, and `trace` work on it and a task can be read after a restart. Approval pauses show as
+  `TASK_STATE_AUTH_REQUIRED` and continue once a human decides; guardrail blocks show as rejected; failures and usage
+  limits show as failed, without internal error text, and an ended task never changes again. A task is recorded before it
+  is acknowledged, so a crash loses no accepted work (`AgentRunner.accept` records a run that `resume` executes later).
+  One server uses an event log at a time, and `claude_code` is not served. The server binds to loopback, needs `MULTIBOT_A2A_TOKEN` for any
+  other address, checks the `Host` header, and bounds request size, receive time, connections, runs, and the queue.
+  Callers cannot choose the provider, tools, limits, or files. Standard library only.
 - [Fallback providers](docs/guides/FALLBACK_PROVIDERS_GUIDE.md) (demo `assets/demo/fallback-providers.gif`):
   `--fallback-provider NAME` on `run`, `resume`, and `fork` (repeatable, `AgentRunner(fallback_providers=...)`) sends a
   model call that failed with a connection error, a timeout, or HTTP 408, 429, or 5xx to the next provider. Every call

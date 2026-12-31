@@ -289,6 +289,28 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
   changed since the run recorded it, `resume` stops and the approval stays valid.
 - **Retention.** The event log keeps the loaded text. See the [Agent Skills Guide](guides/AGENT_SKILLS_GUIDE.md#permissions-and-safety).
 
+## A2A Server
+
+`a2a serve` is the only command that listens on the network.
+
+- **Loopback by default.** Another address, or a public `--public-url`, needs a token in `MULTIBOT_A2A_TOKEN` (at least 16 characters, compared in
+  constant time, declared in the agent card). The server speaks plain HTTP: put a TLS proxy in front of it.
+- **Callers supply text only.** The provider, tools, limits, and files come from the operator's flags; other fields of a
+  request are ignored or refused. Files, URLs, and structured data in a message are refused, never fetched.
+- **No Claude Code CLI.** The `claude_code` provider is refused: that program has its own tools and file access, which
+  this runner cannot limit.
+- **Narrower tools.** `readonly_file` is off by default, so another agent cannot read files through the model.
+  `regex` and `regex_replace` are off because one slow pattern would stop the whole process.
+- **Web pages are kept out.** Requests with an unknown `Host` header (DNS rebinding), with an `Origin` header, or without
+  `Content-Type: application/json` are refused.
+- **Bounded.** Body size, time to receive a request, open connections, concurrent runs, and queued messages have limits.
+- **No internal text leaves.** A failed, blocked, or limited task has a fixed message; the recorded reason, which can hold
+  provider errors, guardrail names, or paths, stays in the event log. The access log has no message text.
+- **Tasks are not listed.** A task is read by its random id only, and runs started without A2A are never visible. All
+  holders of the token are one caller to this server: whoever has the token and a task id can read or cancel the task.
+
+See the [A2A Server Guide](guides/A2A_SERVER_GUIDE.md#security).
+
 ## Long-Term Memory
 
 - **Off by default.** Without `--memory-db` (or `MULTIBOT_MEMORY_DB`) no memory tools exist and nothing is stored.
@@ -375,7 +397,7 @@ The few accepted false positives are marked in the code with `# nosec`, one rule
 
 ## Known Limits
 
-This repo does not expose a network service or remote terminal control. If adapted into a server, add authentication, authorization, request auditing, workspace isolation, and per-user quota enforcement before exposing it beyond localhost.
+The only network service is [`a2a serve`](#a2a-server), and there is no remote terminal control. It has one shared token: add per-user authentication, TLS, rate limits, and workspace isolation in front of it before you expose it to callers you do not trust.
 - `yaml_to_json`: converts a constrained safe YAML subset to canonical JSON (sorted keys, 2-space indent) via the same stdlib-only subset parser as `yaml_format` (no PyYAML); rejects anchors, aliases, tags, constructors, oversized input/results, and non-finite numbers; never executes code.
 - `csv_diff`: compares two CSV documents by one or more primary-key columns via stdlib `csv` and returns JSON key maps for added, removed, and changed rows (`left`+`right`+`key`, or `<<<CSV_DIFF>>>`/`<<<CSV_DIFF_KEY>>>`); rejects empty/oversized/malformed input, missing/duplicate/empty keys, and row/column overages; never executes code or makes network requests.
 - `json_flatten`: flattens nested JSON objects/arrays into dotted/bracket keys via stdlib `json` (optional `separator` default `.`; max 20_000 chars input, 2000 keys); rejects empty/oversized/malformed/over-expanded input; never executes code or makes network requests.

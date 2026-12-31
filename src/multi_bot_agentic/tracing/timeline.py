@@ -559,6 +559,7 @@ class _TimelineBuilder:
     pending_handoff: DecisionRef | None = None
     open_action: _OpenAction | None = None
     seen_checkpoint: bool = False
+    started: bool = False
     outcome: Outcome | None = None
     final_decision: DecisionRef | None = None
     fork_starting: bool = False
@@ -690,7 +691,8 @@ class _TimelineBuilder:
         """Track step boundaries and detect resumes (a fresh state machine after a checkpoint, or a
         run leaving ``awaiting_approval``).
 
-        The first fresh state machine after a fork point starts the fork's own steps, not a resume.
+        The first fresh state machine after a fork point starts the fork's own steps, not a resume. So does the first
+        one of a run that was recorded with a checkpoint before it was executed (``AgentRunner.accept``).
         """
 
         if event.payload.get("from") in {"awaiting_approval", "usage_limit_exceeded"}:
@@ -700,7 +702,7 @@ class _TimelineBuilder:
         self.observations = []
         if event.payload.get("from") == "created" and self.fork_starting:
             self.fork_starting = False
-        elif event.payload.get("from") == "created" and self.seen_checkpoint:
+        elif event.payload.get("from") == "created" and self.seen_checkpoint and self.started:
             if self.open_action is not None:
                 self._close_open_action(
                     ended_at=self.open_action.requested.timestamp,
@@ -709,6 +711,7 @@ class _TimelineBuilder:
                 )
             self.pending_handoff = None
             self.steps.append(Resume(seq=event.seq, at=event.timestamp))
+        self.started = True
 
     def _on_decision(self, decision: DecisionRef) -> None:
         """Record terminal decisions and remember pending ones."""

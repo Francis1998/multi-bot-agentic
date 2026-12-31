@@ -196,6 +196,21 @@ multi-bot-agentic history --event-log data/runs.sqlite --run-id leak
 
 See the [Guardrails Guide](guides/GUARDRAILS_GUIDE.md).
 
+## Let Another Agent Call This One
+
+```bash
+# Serve the agent over A2A 1.0 on http://127.0.0.1:8765/ (Ctrl+C stops it)
+multi-bot-agentic a2a serve --provider fake --event-log data/runs.sqlite
+
+# In another terminal: its card, and one message that starts one run
+curl -s http://127.0.0.1:8765/.well-known/agent-card.json
+curl -s http://127.0.0.1:8765/ -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' -d '{
+  "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+  "params": {"message": {"messageId": "m1", "role": "ROLE_USER", "parts": [{"text": "Plan the launch"}]}}}'
+```
+
+See the [A2A Server Guide](guides/A2A_SERVER_GUIDE.md).
+
 ## Regenerate The README GIF
 
 ```bash

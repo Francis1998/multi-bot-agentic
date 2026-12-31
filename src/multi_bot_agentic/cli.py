@@ -18,6 +18,8 @@ from io import StringIO
 from pathlib import Path
 from typing import Any, TextIO
 
+from multi_bot_agentic.a2a.cli import add_a2a_parser, check_providers, serve, served_tools
+from multi_bot_agentic.a2a.service import RunSettings
 from multi_bot_agentic.approval import (
     ApprovalDecision,
     ApprovalError,
@@ -202,6 +204,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return memory_command(args)
     if args.command == "skills":
         return skills_command(args)
+    if args.command == "a2a":
+        return a2a_serve_command(args)
     parser.print_help()
     return 1
 
@@ -453,6 +457,11 @@ def build_parser() -> argparse.ArgumentParser:
             )
     add_memory_parser(subparsers)
     add_skills_parser(subparsers)
+    a2a_parser = add_a2a_parser(subparsers)
+    add_fallback_flag(a2a_parser)
+    a2a_parser.add_argument("--require-approval", action="append", metavar="TOOL[,TOOL]", help=REQUIRE_APPROVAL_HELP)
+    a2a_parser.add_argument("--guardrails", type=Path, default=None, metavar="FILE", help=GUARDRAILS_HELP)
+    add_usage_limit_flags(a2a_parser, " (per run)")
     return parser
 
 
@@ -710,6 +719,45 @@ def run_command(args: argparse.Namespace) -> int:
     note_failed_attempts(runner, result.run_id, config.event_log)
     note_provider_error(runner)
     return print_result(result, config.event_log, args.output_file)
+
+
+def a2a_serve_command(args: argparse.Namespace) -> int:
+    """Check the operator's settings for ``a2a serve`` once, then serve runs that use them."""
+
+    try:
+        config = with_guardrails(
+            AppConfig.from_env(
+                provider=args.provider,
+                event_log=args.event_log,
+                max_steps=args.max_steps,
+                require_approval=approval_flag_values(args.require_approval),
+                usage_limits=usage_limits_from_args(args),
+            ),
+            load_guardrails_flag(args.guardrails),
+        )
+        check_providers([config.provider, *args.fallback_provider])
+        build_fallback_adapters(config.provider, args.fallback_provider)
+        tools = build_default_tools(root=Path.cwd())
+        allowed = served_tools(args.allow_tool, config.safety, set(tools))
+        check_approval_policy(config.safety, {name: tool for name, tool in tools.items() if name in allowed})
+        check_guardrail_tools(config.safety.guardrails, tools)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    prices = _price_table(config)
+    if prices is None:
+        return 2
+    settings = RunSettings(
+        policy=config.safety,
+        allowed_tools=allowed,
+        build_providers=lambda: (
+            build_llm_adapter(config.provider),
+            *build_fallback_adapters(config.provider, args.fallback_provider),
+        ),
+        build_tools=lambda: build_default_tools(root=Path.cwd()),
+        price_table=prices,
+    )
+    return serve(args, config.event_log, settings)
 
 
 def load_guardrails_flag(path: Path | None) -> GuardrailSet:
