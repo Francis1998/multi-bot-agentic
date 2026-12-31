@@ -1,0 +1,31 @@
+$ multi-bot-agentic a2a serve --provider fake --event-log demo-output/a2a/runs.sqlite --require-approval checklist &
+a2a: serving at http://127.0.0.1:8765/ (card: http://127.0.0.1:8765/.well-known/agent-card.json)
+$ curl -s http://127.0.0.1:8765/.well-known/agent-card.json | jq -c '.supportedInterfaces[0], .capabilities'
+{"url":"http://127.0.0.1:8765/","protocolBinding":"JSONRPC","protocolVersion":"1.0"}
+{"streaming":false,"pushNotifications":false,"extendedAgentCard":false}
+$ a2a() { curl -s http://127.0.0.1:8765/ -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' -d "$1"; }
+$ a2a '{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"Plan the launch"}]}}}' > demo-output/a2a/task.json
+$ jq '.result.task.status | .state, .message.parts[0].text' demo-output/a2a/task.json
+"TASK_STATE_AUTH_REQUIRED"
+"A person who operates this agent must approve its call to the tool checklist. The approval is given on the agent's side; read the task again later."
+$ TASK=$(jq -r .result.task.id demo-output/a2a/task.json)
+$ multi-bot-agentic approve --event-log demo-output/a2a/runs.sqlite --run-id $TASK --by ops | jq -c '{tool, status}'
+note: approved interrupt int-952d756ade0c; continue the run with 'resume --run-id b6c11b84-daa5-4f63-9d69-957b503ade4d --event-log demo-output/a2a/runs.sqlite --bots PATH'
+{"tool":"checklist","status":"approved"}
+$ a2a '{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"'$TASK'"}}' | jq -c '.result | .status.state, .artifacts[0].parts[0]'
+"TASK_STATE_COMPLETED"
+{"text":"synthesized plan from 3 observations","mediaType":"text/plain"}
+$ kill -INT %1   # Ctrl+C, then start it again: the task is still there
+$ multi-bot-agentic a2a serve --provider fake --event-log demo-output/a2a/runs.sqlite --require-approval checklist &
+a2a: serving at http://127.0.0.1:8765/ (card: http://127.0.0.1:8765/.well-known/agent-card.json)
+$ a2a '{"jsonrpc":"2.0","id":2,"method":"GetTask","params":{"id":"'$TASK'"}}' | jq -c '.result | .status.state, .artifacts[0].parts[0]'
+"TASK_STATE_COMPLETED"
+{"text":"synthesized plan from 3 observations","mediaType":"text/plain"}
+$ a2a '{"jsonrpc":"2.0","id":3,"method":"CancelTask","params":{"id":"'$TASK'"}}' | jq -c '.error | {code, message}'
+{"code":-32002,"message":"Task cannot be canceled: it has already ended"}
+$ a2a '{"jsonrpc":"2.0","id":4,"method":"ListTasks"}' | jq -c '.error | {code, message}'
+{"code":-32004,"message":"This operation is not supported: tasks are read by id with GetTask"}
+$ curl -s http://127.0.0.1:8765/ -H 'Host: evil.example' -d x | jq -c .error
+{"code":-32600,"message":"The Host header does not name this agent"}
+$ multi-bot-agentic report --event-log demo-output/a2a/runs.sqlite --run-id $TASK | jq -c '.runs[0] | {final_state, tool_calls, interrupts: [.interrupts[] | {tool, bot, by: .decision.decided_by}]}'
+{"final_state":"succeeded","tool_calls":[{"tool":"checklist","ok":true}],"interrupts":[{"tool":"checklist","bot":"a2a","by":"ops"}]}

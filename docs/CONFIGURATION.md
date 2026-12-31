@@ -376,6 +376,24 @@ search falls back to `LIKE` matching. See the [Long-Term Memory Guide](guides/LO
 run recorded and need `--skills DIR` only for text it has not loaded yet. See the
 [Agent Skills Guide](guides/AGENT_SKILLS_GUIDE.md).
 
+## A2A Server
+
+`a2a serve` answers other agents over the Agent2Agent protocol. `--provider`, `--fallback-provider`, `--event-log`,
+`--max-steps`, `--require-approval`, `--guardrails`, and the `--max-*` limits mean the same as for `run` and apply to
+every served run. The other settings:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `--host`, `--port` | `127.0.0.1`, `8765` | Address to bind. Port `0` picks a free one |
+| `MULTIBOT_A2A_TOKEN` | not set | Bearer token every request must carry; required for a non-loopback `--host` |
+| `--allow-tool TOOL[,TOOL]` | built-in tools except `readonly_file`, `regex`, `regex_replace` | Tools a run may call; `none` allows none |
+| `--name`, `--description` | `multi-bot-agentic`, a generic text | What the agent card says |
+| `--public-url URL` | the bound address | URL in the card when the server is behind a proxy |
+| `--max-concurrent-runs`, `--max-queued-runs` | `2`, `8` | Runs at the same time, and messages that may wait |
+| `--max-request-bytes` | `262144` | Largest request body |
+
+See the [A2A Server Guide](guides/A2A_SERVER_GUIDE.md).
+
 ## Guardrails
 
 Did a tool disappear after a bot switch? [Run the offline handoff drill](guides/BOT_HANDOFF_GUIDE.md#diagnose-a-skipped-tool-after-handoff)

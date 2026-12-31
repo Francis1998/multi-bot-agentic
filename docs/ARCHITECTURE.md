@@ -55,7 +55,7 @@ fail, or cancel. A tool request may first pause for approval. The LLM never invo
 
 ## Durable Event Log
 
-The sqlite event log stores every lifecycle transition, observation, decision, action request, action result, model call's usage and cost (`llm_usage`), failed attempt of a run with fallback providers (`llm_attempt_failed`), usage-limit stop, human-approval interrupt and decision, output-schema validation (`output_validation_failed`, `final_output`), long-term memory read and write (`memory_read`, `memory_write`), skill load (`skill_load`), guardrail check (`guardrail_result`), and failure with a per-run sequence number. A run can be replayed without calling a provider. Its `run_leases` table holds the lease of the process currently continuing each run (see [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts)); it is operational state, not part of the replayed history.
+The sqlite event log stores every lifecycle transition, observation, decision, action request, action result, model call's usage and cost (`llm_usage`), failed attempt of a run with fallback providers (`llm_attempt_failed`), usage-limit stop, human-approval interrupt and decision, output-schema validation (`output_validation_failed`, `final_output`), long-term memory read and write (`memory_read`, `memory_write`), skill load (`skill_load`), guardrail check (`guardrail_result`), and failure with a per-run sequence number. A run can be replayed without calling a provider. Its `run_leases` table holds the lease of the process currently continuing each run (see [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts)); it is operational state, not part of the replayed history. `a2a serve` adds an `a2a_tasks` table that marks the runs other agents may read (see [A2A Server](#a2a-server)).
 
 `run` creates the log file and its directory when they are missing. Commands that read a log (`replay`, `report`, `resume`, `history`, `trace`, `view`, and `fork`) never create one: a missing `--event-log` fails with `error: event log not found: <path>` and exit code 2, so a mistyped path is not mistaken for a run that recorded nothing.
 
@@ -300,6 +300,22 @@ TOOL:memory_*:<args> -> decision engine (allowlist) -> approval gate -> runner._
   spans and `ok (search: N hits, live|recorded)` to Mermaid replies.
 
 See `docs/guides/LONG_TERM_MEMORY_GUIDE.md`.
+
+## A2A Server
+
+- `a2a/protocol.py` holds the A2A 1.0 wire format: the agent card, the JSON-RPC envelope, request checks, and errors. It
+  does no I/O.
+- `a2a/service.py` maps tasks to runs. A task is one run with the same id. `TaskStore` adds the table `a2a_tasks` to the
+  event-log database (task id, context id, message id, and the process that accepted it); everything else about a task
+  is read from the run's events. `TaskService` runs tasks on a fixed number of worker threads with a bounded queue, each
+  with its own `AgentRunner` and SQLite connections, and continues a paused run once an `approval_decision` event appears.
+- `a2a/server.py` is the HTTP side on `http.server`: one request per connection, and the checks on host, token, size, and
+  time before anything is parsed.
+- Every served run is scoped to a bot named `a2a` that holds the tool allowlist. Checkpoints record the active bot, so
+  `resume` and `fork` cannot continue such a run with the wider allowlist of the command line by accident.
+- Cancellation sets a flag that `ServedPolicy.is_cancelled` reads where the runner checks its cancellation file.
+
+See `docs/guides/A2A_SERVER_GUIDE.md`.
 
 ## Agent Skills
 
