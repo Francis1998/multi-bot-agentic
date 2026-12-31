@@ -100,6 +100,21 @@ def log_in_use(path: Path) -> bool:
     return any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-journal"))
 
 
+def log_files(path: Path) -> tuple[tuple[int, ...] | None, ...]:
+    """Return what tells the current files of a log from any later version of them."""
+
+    path = path.resolve()
+    states: list[tuple[int, ...] | None] = []
+    for suffix in ("", "-wal", "-journal"):
+        try:
+            state = os.stat(f"{path}{suffix}")
+        except FileNotFoundError:
+            states.append(None)
+        else:
+            states.append((state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns))
+    return tuple(states)
+
+
 def _copy_database(path: Path, folder: Path) -> Path:
     """Copy a database with its ``-wal`` or ``-journal`` file into ``folder``, and return the copy's path."""
 
@@ -115,6 +130,8 @@ class SQLiteEventLog:
 
     # Holds the copy that a log opened with open_read_only is read from, if it needed one.
     _copy: tempfile.TemporaryDirectory[str] | None = None
+    # False for a log read as immutable or copied: SQLite then does not notice a process that writes meanwhile.
+    sees_writers: bool = True
 
     def __init__(self, path: Path) -> None:
         """Initialize the event log.
@@ -138,7 +155,8 @@ class SQLiteEventLog:
         such file either. A log another process has open is read through its WAL. A copied or crashed log, whose
         WAL has no ``-shm`` file beside it, is read from a temporary copy, because SQLite would create that file.
 
-        Everything read until :meth:`close` comes from the moment of the first read.
+        Everything read until :meth:`close` comes from the moment of the first read. That is only certain when
+        ``sees_writers`` is true; otherwise compare :func:`log_files` before and after reading.
 
         Args:
             path: Path to an existing sqlite database.
@@ -151,10 +169,12 @@ class SQLiteEventLog:
         path = path.resolve(strict=True)
         log = cls.__new__(cls)
         log.path = path
+        log.sees_writers = False
         if not log_in_use(path):
             source = f"{path.as_uri()}?mode=ro&immutable=1"
         elif Path(f"{path}-shm").exists():
             source = f"{path.as_uri()}?mode=ro"
+            log.sees_writers = True
         else:
             log._copy = tempfile.TemporaryDirectory(prefix="multi-bot-agentic-")
             source = _copy_database(path, Path(log._copy.name)).as_uri()

@@ -52,7 +52,8 @@ while the page is being written, `view` leaves that file alone and reports an er
 
 `view` writes nothing to the event log and creates no file next to it. A run that another process is still writing can be
 viewed: the whole page comes from one moment. A copied or crashed log that has a `-wal` but no `-shm` file is read from
-a temporary copy, which needs as much disk space as the log.
+a temporary copy, which needs as much disk space as the log. If a process changes a closed log during the read, `view`
+reads it again, up to five times.
 
 The exit code is 0 when the page was written. It is 2, with one `error:` line, for an unknown run, a missing or damaged
 log, or an output path that was refused.
@@ -97,9 +98,10 @@ By default the page can be shared with people who may not see the prompt or the 
 For what is left out, the page states the length, for example `Goal: not shown (50 characters)`.
 
 `--include-content` is the same switch as in `trace`, and the same redaction applies: emails, phone numbers, tokens,
-and values under keys such as `password` are replaced. Redaction finds known patterns only, so treat a page with content
-like the event log itself. The page is stricter than `trace` about error messages: `trace` shows the redacted
-message of a failed tool call by default, and the page does not.
+and values under keys such as `password` are replaced. If a text holds a JSON document with such a key, the document
+is shown with new indentation; otherwise texts are shown as recorded. Redaction finds known patterns only, so treat a
+page with content like the event log itself. The page is stricter than `trace` about error messages: `trace` shows the
+redacted message of a failed tool call by default, and the page does not.
 
 Two things to check before you share a page: the name of the person who approved a call is shown as it was recorded
 (`--by`, by default the operating system user), and so are the names you gave to runs, bots, and tools. On macOS and

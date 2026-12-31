@@ -222,6 +222,111 @@ def test_content_is_hidden_by_default_and_redacted_with_the_flag(tmp_path: Path)
     assert "sk-FAKE" not in shown and "ops@example.com" not in shown
 
 
+@pytest.mark.parametrize(
+    ("result", "shown"),
+    [
+        ('{"password": ["swordfish"], "user": "dana"}', "[REDACTED]"),
+        ('[{"token": {"value": "swordfish"}}]', "[REDACTED]"),
+        ('{"user": {"password": ["swordfish"]}, "user": "dana"}', "[repeated keys: only the last value is shown]"),
+    ],
+)
+def test_json_content_is_redacted_by_key(tmp_path: Path, result: str, shown: str) -> None:
+    """A secret in a list or an object under a sensitive key is not visible to patterns that scan text."""
+
+    call = _decision("call_tool", "echo", {"text": "x"})
+    ask = _decision("call_llm", "fake", {})
+    events = [
+        *START,
+        (RunState.DECIDING, EventType.DECISION, call),
+        (RunState.ACTING, EventType.ACTION_REQUESTED, call),
+        (RunState.ACTING, EventType.ACTION_RESULT, {"kind": "tool", "tool": "echo", "ok": True, "content": result}),
+        (RunState.ACTING, EventType.CHECKPOINT, {"step": 1}),
+        (RunState.DECIDING, EventType.DECISION, ask),
+        (RunState.ACTING, EventType.ACTION_REQUESTED, ask),
+        (RunState.ACTING, EventType.ACTION_RESULT, {"kind": "llm", "output": f"DONE: {result}"}),
+        (RunState.SUCCEEDED, EventType.RUN_COMPLETED, {"answer": result, "steps": 2}),
+    ]
+    log = tmp_path / "runs.sqlite"
+    _record(log, "r", events)
+
+    page = _view(log, "r", "--include-content")
+
+    assert "swordfish" not in page
+    # The answer, the model's output, and the tool result.
+    assert page.count(shown) == 3
+
+
+def test_harmless_json_is_shown_as_recorded(tmp_path: Path) -> None:
+    result = '{"b": 1.50,   "a": [1e3]}'
+    log = tmp_path / "runs.sqlite"
+    _record(log, "r", [*START, (RunState.SUCCEEDED, EventType.RUN_COMPLETED, {"answer": result, "steps": 0})])
+
+    assert "{&quot;b&quot;: 1.50,   &quot;a&quot;: [1e3]}" in _view(log, "r", "--include-content")
+
+
+def test_skill_file_names_are_redacted_in_the_step_summary(tmp_path: Path) -> None:
+    log = tmp_path / "runs.sqlite"
+    call = _decision("call_tool", "read_skill_file", {"text": "x"})
+    skill = {
+        "op": "read_file",
+        "skill": "s",
+        "path": "references/ops@example.com.txt",
+        "status": "ok",
+        "sha256": "0" * 64,
+    }
+    result = {"kind": "tool", "tool": "read_skill_file", "ok": True, "content": "x", "metadata": {"skill": skill}}
+    decided = [(RunState.DECIDING, EventType.DECISION, call), (RunState.ACTING, EventType.ACTION_REQUESTED, call)]
+    closed = (RunState.ACTING, EventType.CHECKPOINT, {"step": 1})
+    _record(log, "r", [*START, *decided, (RunState.ACTING, EventType.ACTION_RESULT, result), closed])
+
+    page = _view(log, "r", "--include-content")
+
+    assert "ops@example.com" not in page and "references/[EMAIL]" in page
+
+
+@pytest.mark.parametrize("cached", ["7", [7], True, -7, None])
+def test_malformed_cached_tokens_do_not_stop_the_export(tmp_path: Path, cached: Any) -> None:
+    ask = _decision("call_llm", "fake", {})
+    usage = {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7, "cached_input_tokens": cached}
+    log = tmp_path / "runs.sqlite"
+    events = [
+        *START,
+        (RunState.DECIDING, EventType.DECISION, ask),
+        (RunState.ACTING, EventType.ACTION_REQUESTED, ask),
+        (RunState.ACTING, EventType.LLM_USAGE, {"usage": usage, "cost": {"usd": 1}}),
+        (RunState.ACTING, EventType.ACTION_RESULT, {"kind": "llm", "output": "DONE: x"}),
+    ]
+    _record(log, "r", events)
+
+    assert "5 input tokens, 2 output tokens" in _Parsed(_view(log, "r")).text
+
+
+def test_table_cells_state_how_many_calls_they_leave_out(tmp_path: Path) -> None:
+    """A failed attempt, a complete answer, and one without its input tokens share a row."""
+
+    log = tmp_path / "runs.sqlite"
+    events = list(START)
+    full = {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7, "cached_input_tokens": 0}
+    failed = {"provider": "p", "model": "m", "error_class": "timeout", "attempt": 1, "usage_reported": False}
+    for number, usage in enumerate((full, {"output_tokens": 3}), start=1):
+        ask = _decision("call_llm", "p", {})
+        events.append((RunState.DECIDING, EventType.DECISION, ask))
+        events.append((RunState.ACTING, EventType.ACTION_REQUESTED, ask))
+        if number == 1:
+            events.append((RunState.ACTING, EventType.LLM_ATTEMPT_FAILED, failed | {"next_provider": "p"}))
+        events.append(
+            (RunState.ACTING, EventType.LLM_USAGE, {"provider": "p", "model": "m", "usage": usage, "cost": {"usd": 1}})
+        )
+        events.append((RunState.ACTING, EventType.ACTION_RESULT, {"kind": "llm", "output": "x"}))
+        events.append((RunState.ACTING, EventType.CHECKPOINT, {"step": number}))
+    _record(log, "r", events)
+
+    text = _Parsed(_view(log, "r")).text
+
+    cells = "3 5 + 2 calls not reported 0 5 + 1 call not reported 7 + 2 calls not reported $2 + 1 call not reported"
+    assert f"Model: p / m {cells}" in text and f"This run's own calls {cells}" in text
+
+
 def test_skill_file_names_count_as_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MULTIBOT_FAKE_TOOL", "load_skill")
     log = tmp_path / "runs.sqlite"
@@ -525,6 +630,29 @@ def test_backup_with_unmerged_changes_is_read_without_touching_it(tmp_path: Path
 
     assert "No end recorded" in (tmp_path / "live.html").read_text(encoding="utf-8")
     assert {path.name: path.read_bytes() for path in backup.iterdir()} == before
+
+
+def test_log_written_by_a_short_lived_process_during_the_read_is_read_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The writer is gone before and after the read, so no -wal file gives it away."""
+
+    log = tmp_path / "runs.sqlite"
+    _record(log, "r", START)
+    read = SQLiteEventLog.list_events
+    calls = []
+
+    def interrupted(self: SQLiteEventLog, run_id: str | None = None) -> list[EventRecord]:
+        events = read(self, run_id)
+        calls.append(run_id)
+        if len(calls) == 1:
+            writer = SQLiteEventLog(log)
+            writer.append("r", RunState.FAILED, EventType.RUN_FAILED, {"reason": "step budget exhausted"})
+            writer.close()
+        return events
+
+    monkeypatch.setattr(SQLiteEventLog, "list_events", interrupted)
+    assert "step budget exhausted" in _view(log, "r")
 
 
 def test_one_page_shows_one_moment_of_a_live_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

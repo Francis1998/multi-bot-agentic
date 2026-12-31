@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from multi_bot_agentic.approval import InterruptRecord, collect_interrupts
-from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog, log_in_use
+from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog, log_files
 from multi_bot_agentic.fork import HistoryStep, RunHistory, build_history
 from multi_bot_agentic.structured_output import write_text_atomically
 from multi_bot_agentic.tracing.privacy import MAX_CONTENT_CHARS, MAX_ERROR_CHARS, redact_text, redact_value
@@ -81,6 +81,8 @@ _EVENT_ENTRIES: Final[frozenset[str]] = frozenset(
 )
 SQLITE_SIDE_FILES: Final[tuple[str, ...]] = ("-wal", "-shm", "-journal")
 NOT_REPORTED: Final[str] = "not reported"
+# How often a log is read again when a process that started and ended during the read changed it.
+READ_ATTEMPTS: Final[int] = 5
 _BAR_UNITS: Final[int] = 1000
 _EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -150,7 +152,7 @@ max-height:24rem;overflow:auto;white-space:pre-wrap;font:.875rem/1.45 ui-monospa
 table{border-collapse:collapse;width:100%;font-size:.9rem;overflow-wrap:break-word}
 caption{text-align:left;color:var(--muted);padding:.25rem 0}
 th,td{border-bottom:1px solid var(--line);padding:.35rem .75rem .35rem 0;text-align:left;vertical-align:top}
-.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.num{text-align:right;font-variant-numeric:tabular-nums}
 ol.steps,ul.entries{list-style:none;margin:0;padding:0}
 .steps>li{border:1px solid var(--line);border-radius:.5rem;margin:.5rem 0}
 .steps>li.gap{border-style:dashed;padding:.6rem .75rem;color:var(--muted)}
@@ -300,37 +302,37 @@ def load_run(path: Path, run_id: str | None) -> RecordedRun | None:
     Raises:
         OSError: If the log does not exist.
         sqlite3.DatabaseError: If it cannot be read.
-        ValueError: If an event is not a JSON object.
+        ValueError: If an event is not a JSON object, or other processes changed the log during every attempt.
     """
 
-    in_use = log_in_use(path)
-    try:
-        run = _read_run(path, run_id)
-    except (sqlite3.DatabaseError, FileNotFoundError):
-        if in_use == log_in_use(path):
-            raise
-    else:
-        if in_use or not log_in_use(path):
+    for _ in range(READ_ATTEMPTS):
+        before = log_files(path)
+        try:
+            run, consistent = _read_run(path, run_id)
+        except (sqlite3.DatabaseError, FileNotFoundError):
+            if log_files(path) == before:
+                raise
+            continue
+        if consistent or log_files(path) == before:
             return run
-    # A process opened or closed the log while it was read: read it again in its new state.
-    return _read_run(path, run_id)
+    raise ValueError("other processes keep changing the event log; try again")
 
 
-def _read_run(path: Path, run_id: str | None) -> RecordedRun | None:
-    """Read one run, see :func:`load_run`."""
+def _read_run(path: Path, run_id: str | None) -> tuple[RecordedRun | None, bool]:
+    """Read one run, and return whether SQLite kept writers from changing it meanwhile (see :func:`load_run`)."""
 
     log = SQLiteEventLog.open_read_only(path)
     try:
         selected = run_id if run_id is not None else select_latest_run(log.last_event_timestamps())
         if selected is None:
-            return None
+            return None, log.sees_writers
         run = RecordedRun(selected, log.list_events(selected), log.list_first_events())
     finally:
         log.close()
     for event in (*run.events, *run.first_events):
         if not isinstance(event.payload, dict):
             raise ValueError(f"event {event.seq} of run {event.run_id} is not a JSON object")
-    return run
+    return run, log.sees_writers
 
 
 def check_page_target(path: Path) -> os.stat_result | None:
@@ -619,8 +621,7 @@ class _Page:
         totals, silent, unrecorded = spent.totals, spent.silent, spent.unrecorded
         for event in events:
             totals = totals.add_event(event)
-            if event.event_type == "llm_attempt_failed" and event.payload.get("usage_reported") is not True:
-                silent += 1
+            silent += _is_silent(event)
             if event.seq in self.unrecorded:
                 unrecorded += 1
         return _Spent(totals, silent, unrecorded)
@@ -635,6 +636,9 @@ class _Page:
             return parts[0] + "\n<p>No model call was recorded.</p>\n</section>"
         rows: list[list[str]] = []
         by_bot = False
+        boundary = self.timeline.inherited_through_seq
+        silent = [event for event in self.events if _is_silent(event)]
+        own = [event.payload for event in silent if event.seq > boundary]
         for title, key in (("model", "by_model"), ("bot", "by_bot")):
             entries = [_mapping(row) for row in _list(usage, key)]
             by_bot = key == "by_bot" and any(entry.get("bot") is not None for entry in entries)
@@ -645,11 +649,14 @@ class _Page:
                 shown = _name(str(label)) if label is not None else f"no {title} recorded"
                 if key == "by_model":
                     shown = f"{_name(str(entry.get('provider')))} / {shown}"
-                rows.append([f"{title.capitalize()}: {shown}", *_usage_cells(entry)])
-        rows.append(["This run's own calls", *_usage_cells(usage)])
-        for label, key in (("Calls copied from the parent run", "inherited"), ("Total with copied calls", "running")):
+                names = ("provider", "model") if key == "by_model" else ("bot",)
+                missing = sum(all(payload.get(name) == entry.get(name) for name in names) for payload in own)
+                rows.append([f"{title.capitalize()}: {shown}", *_usage_cells(entry, missing)])
+        rows.append(["This run's own calls", *_usage_cells(usage, len(own))])
+        copied = (("Calls copied from the parent run", "inherited", len(silent) - len(own)),)
+        for label, key, missing in (*copied, ("Total with copied calls", "running", len(silent))):
             if isinstance(usage.get(key), Mapping):
-                rows.append([label, *_usage_cells(usage[key])])
+                rows.append([label, *_usage_cells(usage[key], missing)])
         head = ("Calls of", "Calls", "Input", "Cached", "Output", "Total tokens", "Cost")
         note = " Rows by bot count the same calls as rows by model." if by_bot else ""
         if any(len(_list(usage, key)) > MAX_TABLE_ROWS for key in ("by_model", "by_bot")):
@@ -797,7 +804,7 @@ class _Page:
         if not self.include_content and step.action == "call_tool":
             # For a skill file the outcome names the file, which counts as content.
             outcome = outcome.partition(" (")[0]
-        line = [f"<span>{_name(outcome)}</span>"] if step.step else []
+        line = [f"<span>{_name(redact_text(outcome))}</span>"] if step.step else []
         if step.bot is not None:
             line.append(f'<span class="muted">bot {_name(step.bot)}</span>')
         if step.inherited:
@@ -974,6 +981,7 @@ class _Page:
             spent = "Tokens and cost not reported."
         else:
             cached = usage.get("cached_input_tokens")
+            cached = cached if isinstance(cached, int) and not isinstance(cached, bool) and cached > 0 else None
             spent = (
                 f"{_number(usage.get('input_tokens'))} input tokens{f' ({cached:,} cached)' if cached else ''}, "
                 f"{_number(usage.get('output_tokens'))} output tokens, "
@@ -1078,7 +1086,7 @@ class _Page:
         size = _count(len(text), "character")
         if not self.include_content:
             return f'<p class="muted">{label}: not shown ({size}).</p>'
-        redacted = redact_text(text)
+        redacted = _redact_content(text)
         cut = redacted.endswith(_TRUNCATED) and max(len(text), len(redacted)) > MAX_CONTENT_CHARS
         note = f'<p class="muted">Cut here: the full text has {size}.</p>' if cut else ""
         return f'<p class="label">{label}</p><pre dir="auto" tabindex="0">{escape_text(redacted)}</pre>{note}'
@@ -1136,6 +1144,35 @@ def _calls_without_usage(timeline: RunTimeline, events: Sequence[EventRecord]) -
         if index == len(recorded) or recorded[index] > following:
             missing.add(start)
     return frozenset(missing)
+
+
+def _redact_content(text: str) -> str:
+    """Redact text, and the JSON document in it, if any, by its keys as well.
+
+    Patterns in plain text do not cover a list or an object under a key such as ``password``. A document without
+    such a key is shown as it was recorded.
+    """
+
+    start = min((index for index in (text.find("{"), text.find("[")) if index >= 0), default=-1)
+    end = max(text.rfind("}"), text.rfind("]"))
+    if 0 <= start < end:
+        repeated: list[bool] = []
+
+        def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+            if len(dict(items)) != len(items):
+                repeated.append(True)
+            return dict(items)
+
+        try:
+            document = json.loads(text[start : end + 1], object_pairs_hook=pairs)
+        except (ValueError, RecursionError):
+            return redact_text(text)
+        redacted = redact_value(document)
+        if repeated or redacted != document:
+            # Python keeps the last value of a repeated key, so the earlier ones could not be checked.
+            note = "\n[repeated keys: only the last value is shown]" if repeated else ""
+            text = text[:start] + json.dumps(redacted, indent=2, ensure_ascii=False) + text[end + 1 :] + note
+    return redact_text(text)
 
 
 def _by_step(ends: Sequence[int | None], items: Sequence[Any]) -> list[list[Any]]:
@@ -1232,13 +1269,31 @@ def _shown(caption: str, total: int) -> str:
     return caption if total <= MAX_TABLE_ROWS else f"{caption} (first {MAX_TABLE_ROWS} of {total:,})"
 
 
-def _usage_cells(row: Mapping[str, Any]) -> list[str]:
-    """Return calls, tokens, and cost of one row of ``report``'s usage."""
+def _is_silent(event: EventRecord) -> bool:
+    """Return whether the event is a failed attempt that ``report`` counts as a call without tokens or cost."""
 
-    names = ("requests", "input_tokens", "cached_input_tokens", "output_tokens", "total_tokens")
+    return event.event_type == "llm_attempt_failed" and event.payload.get("usage_reported") is not True
+
+
+def _usage_cells(row: Mapping[str, Any], silent: int) -> list[str]:
+    """Return calls, tokens, and cost of one row of ``report``'s usage, with the calls each number leaves out."""
+
+    unreported = _mapping(row.get("unreported"))
+
+    def partial(value: str, missing: int) -> str:
+        return value if not missing or value == NOT_REPORTED else f"{value} + {_count(missing, 'call')} not reported"
+
+    def tokens(name: str) -> str:
+        return partial(_number(row.get(name)), int(unreported.get(name, 0)) + silent)
+
+    cost = _with_unpriced(row.get("cost_usd"), row.get("unpriced_requests"))
     return [
-        *(_number(row.get(name)) for name in names),
-        _with_unpriced(row.get("cost_usd"), row.get("unpriced_requests")),
+        _number(row.get("requests")),
+        tokens("input_tokens"),
+        _number(row.get("cached_input_tokens")),
+        tokens("output_tokens"),
+        tokens("total_tokens"),
+        partial(cost, silent),
     ]
 
 
