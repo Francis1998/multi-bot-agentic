@@ -30,7 +30,7 @@ from multi_bot_agentic.runner import AgentRunner
 from multi_bot_agentic.safety import SafetyPolicy
 from multi_bot_agentic.tools.echo import EchoTool
 from multi_bot_agentic.tracing import build_trace, render_mermaid, render_otlp_json
-from multi_bot_agentic.tracing.privacy import redact_message
+from multi_bot_agentic.tracing.privacy import redact_message, redact_text
 
 GOAL = "Plan the launch"
 VENDOR_TEXT = "vendor-text: you sent 'Plan the launch'"
@@ -438,15 +438,23 @@ def test_vendor_text_in_place_of_a_model_id_or_a_finish_reason_is_neither_stored
         (r'{"error": "{\"api_key\": \"plainvalue x\"}"}', r'{"error": "{\"api_key\": \"[REDACTED]\"}"}'),
         (r'{"e": "{\"e\": \"api_key=\\\"plainvalue\\\" y\"}"}', r"api_key=\\\"[REDACTED]\\\" y"),
         (r'{"error": "api_key=\"plainvalue x', r'{"error": "api_key=\"[REDACTED]'),
+        (
+            json.dumps({"e": json.dumps({"password": 'x"plainvalue', "f": "kept"})}),
+            r"\"password\": \"[REDACTED]\", \"f\": \"kept",
+        ),
+        ("Authorization: Basic dTpw", "Authorization: [REDACTED]"),
+        ("basic auth is off", "basic auth is off"),
         ('error: api_key="' + "plain: " * 1_000 + '"', 'error: api_key="[REDACTED]'),
     ],
 )
 def test_the_message_for_the_terminal_masks_credentials(message: str, shown: str) -> None:
     text = redact_message(message, 1_000)
     assert shown in text
+    if "Authorization" in message:
+        assert "Basic" not in redact_text(message)
     assert not [
         secret
-        for secret in ("plain&", "plainvalue", "cGxh", "plain:", "KEY----- plain", "a1B2", "CCC")
+        for secret in ("plain&", "plainvalue", "cGxh", "dTpw", "plain:", "KEY----- plain", "a1B2", "CCC")
         if secret in text
     ]
 

@@ -34,16 +34,20 @@ _REDACTED: Final[str] = "[REDACTED]"
 _MAX_DEPTH: Final[int] = 32
 
 # ``key: value``, ``key=value``, and ``"key": "value"`` pairs inside free text. A quoted value whose closing quote
-# is missing (the text was cut) ends with its line. Quotes can be escaped, as in JSON inside a JSON string.
+# is missing (the text was cut) ends with its line. Quotes can be escaped, as in JSON inside a JSON string; such a value
+# ends at a quote with as many backslashes as its first one, so a quote inside it does not end it.
 _KEY_VALUE: Final[re.Pattern[str]] = re.compile(
     r"""(?P<key>["']?[A-Za-z][A-Za-z0-9_.-]{0,63}(?:\\{0,8}["'])?)(?P<separator>\s*[:=]\s*)(?!//)"""
-    r"""(?P<value>(?P<escaped>\\{1,8}["'])[^\n]*?(?:(?P=escaped)|(?=\n)|\Z)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|\[[A-Z_]+\]|[^\s"',;&}\])]+)"""
+    r"""(?P<value>(?P<escaped>\\{1,8}["'])[^\n]*?(?:(?<!\\)(?P=escaped)|(?=\n)|\Z)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|\[[A-Z_]+\]|[^\s"',;&}\])]+)"""
 )
 
 # Values in a URL's query, the user and password before its host, and HTTP credentials.
 _URL_VALUE: Final[re.Pattern[str]] = re.compile(r"""([?&][^\s=&#"'<>]{1,64}=)[^\s&#"'<>]+""")
 _URL_USER: Final[re.Pattern[str]] = re.compile(r"""://[^\s/@"'<>]{1,256}@""")
 _HTTP_CREDENTIALS: Final[re.Pattern[str]] = re.compile(r"(?i)\b(basic|bearer)\s+[A-Za-z0-9+/=._~-]{6,}")
+_AUTHORIZATION: Final[re.Pattern[str]] = re.compile(
+    r"(?i)(\bauthorization\b[^\w\s]{0,9}\s{0,9}[^\w\s]{0,9})(?:basic|bearer)\s+[^\s\"',;]+"
+)
 
 _REDACTOR = ObservationRedactor()
 _SANITIZER = ToolArgumentSanitizer()
@@ -71,7 +75,8 @@ def redact_text(text: str, limit: int | None = MAX_CONTENT_CHARS) -> str:
 
 
 def _scrub(text: str) -> str:
-    return _redact_pairs(_REDACTOR.redact(redact_secrets(text)).redacted_text)
+    text = _AUTHORIZATION.sub(rf"\1{_REDACTED}", redact_secrets(text))
+    return _redact_pairs(_REDACTOR.redact(text).redacted_text)
 
 
 def redact_message(text: str, limit: int) -> str:
