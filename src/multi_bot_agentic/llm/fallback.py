@@ -133,8 +133,9 @@ def classify_error(error: BaseException) -> CallFailure:
 
 
 def _http_failure(status: Any) -> CallFailure:
-    if type(status) is not int:
+    if not isinstance(status, int):
         return CallFailure(OTHER)
+    status = int(status)  # An adapter may use http.HTTPStatus.
     return CallFailure(HTTP_ERROR, status, retryable=status in _RETRYABLE_STATUSES or 500 <= status <= 599)
 
 

@@ -11,6 +11,7 @@ import sys
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from email.message import Message
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
 from pathlib import Path
@@ -112,6 +113,7 @@ def http_error(status: int) -> HTTPError:
     ("error", "error_class", "status", "retryable"),
     [
         (http_error(408), "http_error", 408, True),
+        (http_error(HTTPStatus.SERVICE_UNAVAILABLE), "http_error", 503, True),
         (http_error(429), "http_error", 429, True),
         (http_error(500), "http_error", 500, True),
         (http_error(529), "http_error", 529, True),
