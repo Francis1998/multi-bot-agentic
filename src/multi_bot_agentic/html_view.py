@@ -17,17 +17,20 @@ import base64
 import hashlib
 import html
 import json
+import os
 import re
 import sqlite3
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Final
 
 from multi_bot_agentic.approval import InterruptRecord, collect_interrupts
 from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog, log_in_use
-from multi_bot_agentic.fork import HistoryStep, build_history
+from multi_bot_agentic.fork import HistoryStep, RunHistory, build_history
+from multi_bot_agentic.structured_output import write_text_atomically
 from multi_bot_agentic.tracing.privacy import MAX_CONTENT_CHARS, MAX_ERROR_CHARS, redact_text, redact_value
 from multi_bot_agentic.tracing.spans import (
     OTHER_ERROR,
@@ -51,6 +54,7 @@ from multi_bot_agentic.tracing.timeline import (
     Outcome,
     OutputValidation,
     Resume,
+    RunTimeline,
     Step,
     ToolCall,
     UsageLimitStop,
@@ -59,7 +63,7 @@ from multi_bot_agentic.tracing.timeline import (
     select_latest_run,
     timestamp_to_unix_nanos,
 )
-from multi_bot_agentic.usage import UsageTotals, format_number
+from multi_bot_agentic.usage import UsageTotals, continue_hint, format_number
 
 # A longer timeline keeps its start and its end (where the run stopped); the page states what it left out.
 HEAD_ENTRIES: Final[int] = 200
@@ -75,6 +79,8 @@ _TRUNCATED: Final[str] = "...[truncated]"
 _EVENT_ENTRIES: Final[frozenset[str]] = frozenset(
     {"decision", "memory_read", "memory_write", "skill_load", "subagent_delegated", "subagent_completed"}
 )
+SQLITE_SIDE_FILES: Final[tuple[str, ...]] = ("-wal", "-shm", "-journal")
+NOT_REPORTED: Final[str] = "not reported"
 _BAR_UNITS: Final[int] = 1000
 _EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -100,7 +106,7 @@ STATE_TEXT: Final[Mapping[str, tuple[str, str, str]]] = {
     "usage_limit_exceeded": (
         "warn",
         "Stopped at a usage limit",
-        "Resume the run with a higher limit to continue it.",
+        "The run reached a limit on its model usage before it was done.",
     ),
     "unfinished": (
         "warn",
@@ -184,11 +190,69 @@ class RecordedRun:
 
 
 @dataclass(frozen=True)
+class _ForkPoint:
+    """Where copied events end: the fork, the event that recorded it, and the run that was forked."""
+
+    fork: Fork
+    event: EventRecord
+    run_id: str
+
+
+@dataclass(frozen=True)
 class _Happened:
     """One thing that happened, before it is rendered: an event, a typed timeline step, or the outcome."""
 
     seq: int
-    item: EventRecord | Step | Outcome
+    item: EventRecord | Step | Outcome | _ForkPoint
+
+
+@dataclass(frozen=True)
+class _Spent:
+    """Tokens and cost of some model calls, with the calls these numbers leave out.
+
+    Attributes:
+        totals: The recorded usage, summed as ``report`` does.
+        silent: Failed attempts, counted in ``totals.requests``, that reported no usage.
+        unrecorded: Calls without any usage event, such as one that failed in a run without fallback providers.
+    """
+
+    totals: UsageTotals = field(default_factory=UsageTotals)
+    silent: int = 0
+    unrecorded: int = 0
+
+    @property
+    def calls(self) -> int:
+        """Return the number of model calls."""
+
+        return self.totals.requests + self.unrecorded
+
+    def tokens(self) -> str:
+        """Return the total tokens, and how many calls reported none."""
+
+        missing = self.totals.unreported.get("total_tokens", 0) + self.silent + self.unrecorded
+        return self._with_missing(_number(self.totals.total_tokens) if self.calls else "0", missing)
+
+    def cost(self) -> str:
+        """Return the cost, and how many calls have no price or reported none."""
+
+        if not self.calls:
+            return "$0"
+        priced = _with_unpriced(self.totals.cost_usd, self.totals.unpriced_requests)
+        return self._with_missing(priced, self.silent + self.unrecorded)
+
+    def in_words(self) -> str:
+        """Return tokens and cost for a sentence."""
+
+        number, plus, missing = self.tokens().partition(" + ")
+        tokens = f"tokens {number}" if number == NOT_REPORTED else f"{number} tokens{plus}{missing}"
+        cost = self.cost()
+        return f"{tokens}, cost {cost}" if cost == NOT_REPORTED else f"{tokens}, {cost}"
+
+    @staticmethod
+    def _with_missing(value: str, missing: int) -> str:
+        if not missing or value == NOT_REPORTED:
+            return value
+        return f"{value} + {_count(missing, 'call')} that reported none"
 
 
 @dataclass(frozen=True)
@@ -242,13 +306,13 @@ def load_run(path: Path, run_id: str | None) -> RecordedRun | None:
     in_use = log_in_use(path)
     try:
         run = _read_run(path, run_id)
-    except sqlite3.DatabaseError:
-        if in_use or not log_in_use(path):
+    except (sqlite3.DatabaseError, FileNotFoundError):
+        if in_use == log_in_use(path):
             raise
     else:
         if in_use or not log_in_use(path):
             return run
-    # A process opened the closed log while it was read as immutable: read it again through its WAL.
+    # A process opened or closed the log while it was read: read it again in its new state.
     return _read_run(path, run_id)
 
 
@@ -269,17 +333,85 @@ def _read_run(path: Path, run_id: str | None) -> RecordedRun | None:
     return run
 
 
-def check_not_sqlite(path: Path) -> None:
-    """Refuse to replace a SQLite database, such as a memory store or another event log.
+def check_page_target(path: Path) -> os.stat_result | None:
+    """Refuse an output path that is, or belongs to, a SQLite database such as a memory store or another log.
+
+    Returns:
+        The state of the file the page will replace, or ``None`` when there is none (see :func:`write_page`).
 
     Raises:
-        ValueError: If ``path`` is an existing SQLite file.
+        ValueError: If writing to ``path`` could destroy a database.
     """
 
-    if path.is_file():
+    names = {path.name.casefold(), path.resolve().name.casefold()}
+    if any(name.endswith(SQLITE_SIDE_FILES) for name in names):
+        raise ValueError(f"--output {path} is named like a file SQLite keeps beside a database; choose another path")
+    if any(Path(f"{path}{suffix}").exists() for suffix in SQLITE_SIDE_FILES):
+        raise ValueError(f"--output {path} is a SQLite database; choose another path")
+    try:
+        state = path.lstat()
+    except FileNotFoundError:
+        return None
+    if path.exists():
+        if not path.is_file():
+            raise ValueError(f"--output {path} is not a regular file; choose another path")
         with path.open("rb") as stream:
             if stream.read(16) == b"SQLite format 3\x00":
                 raise ValueError(f"--output {path} is a SQLite database; choose another path")
+    return state
+
+
+def write_page(path: Path, page: str, replaced: os.stat_result | None) -> None:
+    """Write the page as a whole, and only where :func:`check_page_target` found nothing else.
+
+    Args:
+        path: HTML file to write.
+        page: The page.
+        replaced: What :func:`check_page_target` returned for ``path`` before the page was rendered.
+
+    Raises:
+        ValueError: If something was created at ``path``, or changed there, since that check.
+        OSError: If the file cannot be written.
+    """
+
+    changed = f"--output {path} was created or changed by another process while the page was being written"
+
+    def publish(temporary: Path, target: Path) -> None:
+        if replaced is not None and os.path.lexists(target):
+            if _identity(target.lstat()) != _identity(replaced):
+                raise ValueError(changed)
+            check_page_target(target)
+            os.replace(temporary, target)
+            return
+        try:
+            os.link(temporary, target)
+        except FileExistsError as error:
+            raise ValueError(changed) from error
+        except OSError:
+            _create(target, temporary.read_bytes(), changed)
+
+    write_text_atomically(path, page, publish)
+
+
+def _create(path: Path, data: bytes, exists: str) -> None:
+    """Write a new file on a file system without hard links; a reader can see it before it is complete."""
+
+    try:
+        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    except FileExistsError as error:
+        raise ValueError(exists) from error
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _identity(state: os.stat_result) -> tuple[int, ...]:
+    """Return what tells a file from another, or from a later version of itself."""
+
+    return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns
 
 
 def escape_text(text: str) -> str:
@@ -320,6 +452,8 @@ class _Page:
         self.timeline = parse_run(events)
         self.events = sorted(events, key=lambda event: event.seq)
         self.history = build_history(events)
+        self.steps, self.step_ends = _recorded_steps(self.history, self.events)
+        self.unrecorded = _calls_without_usage(self.timeline, self.events)
         self.interrupts = {record.interrupt_id: record for record in collect_interrupts(events)}
         self.tone, self.state_label, self.state_text = STATE_TEXT.get(
             self.timeline.final_state, ("warn", self.timeline.final_state, "")
@@ -372,7 +506,7 @@ class _Page:
     # Summary -----------------------------------------------------------------------------------------
 
     def _stop_step(self) -> int:
-        return self.history.last_step
+        return self.steps[-1].step
 
     def _summary(self) -> str:
         """Return why the run stopped, its goal and answer, and the key facts."""
@@ -392,19 +526,21 @@ class _Page:
         if timeline.outcome is not None and timeline.outcome.answer is not None:
             parts.append(self._content("Answer", timeline.outcome.answer))
         start, end = nanos_between(timeline.started_at, timeline.ended_at)
-        usage = self._running_totals()
+        usage = self._spent(self.events)
         models = [_mapping(row) for row in _list(self.report.get("usage"), "by_model")]
         names = sorted({str(row["model"]) for row in models if row.get("model") is not None})
+        cut_off = self._stop_step() > self.history.last_step
+        finished = f" finished, step {self._stop_step()} cut off" if cut_off else ""
         copied = ", copied calls included" if timeline.fork is not None else ""
         facts = [
             ("Provider", _name(timeline.provider or "not recorded")),
             ("Model", _names(names) or "not recorded"),
-            ("Steps", f"{self.history.last_step:,}"),
+            ("Steps", f"{self.history.last_step:,}{finished}"),
             ("Duration, first to last event", _duration(end - start)),
             ("Started", _time(timeline.started_at)),
             ("Last event", _time(timeline.ended_at)),
-            (f"Tokens{copied}", _tokens(usage)),
-            (f"Cost{copied}", _cost(usage)),
+            (f"Tokens{copied}", usage.tokens()),
+            (f"Cost{copied}", usage.cost()),
         ]
         fallback = self.report.get("fallback")
         if isinstance(fallback, Mapping):
@@ -437,7 +573,11 @@ class _Page:
         stops = [item for item in timeline.steps if isinstance(item, UsageLimitStop)]
         reason = _limit_message(stops[-1]) if timeline.usage_limit_exceeded and stops else self._outcome_reason()
         if reason:
-            return f"<p><strong>Reason:</strong> {reason} (last step: {link})</p>"
+            how = ""
+            if timeline.usage_limit_exceeded and stops:
+                hint = _name(continue_hint(stops[-1].limit, stops[-1].value))
+                how = f"<p>To continue with <code>multi-bot-agentic resume</code>: {hint}.</p>"
+            return f"<p><strong>Reason:</strong> {reason} (last step: {link})</p>{how}"
         return f"<p>Last step: {link}.</p>"
 
     def _outcome_reason(self) -> str:
@@ -472,17 +612,26 @@ class _Page:
         shown = "not classified" if kind == OTHER_ERROR else f"HTTP {kind}" if kind.isdigit() else kind
         return f"{_name(shown)}. Its message is not shown ({_count(len(message), 'character')})."
 
-    def _running_totals(self) -> UsageTotals:
-        """Return the totals after the last event: a fork's include the calls it inherited, as its limits do."""
+    def _spent(self, events: Sequence[EventRecord], before: _Spent | None = None) -> _Spent:
+        """Return what ``events`` add to ``before``. All events of a fork include the calls it inherited."""
 
-        return UsageTotals.from_events(self.events)
+        spent = before or _Spent()
+        totals, silent, unrecorded = spent.totals, spent.silent, spent.unrecorded
+        for event in events:
+            totals = totals.add_event(event)
+            if event.event_type == "llm_attempt_failed" and event.payload.get("usage_reported") is not True:
+                silent += 1
+            if event.seq in self.unrecorded:
+                unrecorded += 1
+        return _Spent(totals, silent, unrecorded)
 
     def _usage(self) -> str:
         """Return tokens and cost by model and by bot, as computed by ``report``."""
 
         usage = _mapping(self.report.get("usage"))
         parts = ['<section aria-labelledby="usage"><h2 id="usage">Tokens and cost</h2>']
-        if not self._running_totals().requests:
+        spent = self._spent(self.events)
+        if not spent.calls:
             return parts[0] + "\n<p>No model call was recorded.</p>\n</section>"
         rows: list[list[str]] = []
         by_bot = False
@@ -505,7 +654,15 @@ class _Page:
         note = " Rows by bot count the same calls as rows by model." if by_bot else ""
         if any(len(_list(usage, key)) > MAX_TABLE_ROWS for key in ("by_model", "by_bot")):
             note += f" Only the first {MAX_TABLE_ROWS} models and bots are listed."
-        parts.append(_table(f"Cached tokens are part of the input.{note}", head, rows))
+        if spent.totals.requests:
+            parts.append(_table(f"Cached tokens are part of the input.{note}", head, rows))
+        unknown = [f"{_count(spent.unrecorded, 'model call')} without a usage record"] if spent.unrecorded else []
+        unknown += [f"{_count(spent.silent, 'failed call')} that reported no usage"] if spent.silent else []
+        if unknown:
+            parts.append(
+                f"<p>Unknown: {' and '.join(unknown)}. No total includes their tokens and cost, and the provider may "
+                "still bill for them.</p>"
+            )
         if self._has_children():
             parts.append(
                 "<p>Sub-agent runs record their own calls. Their tokens and cost are listed under Related runs and are "
@@ -579,21 +736,20 @@ class _Page:
     def _steps(self) -> str:
         """Return every step with what happened in it, or the start and the end of a long run."""
 
-        steps = self.history.steps or (HistoryStep(0, None, None, None, None, "start", False, False, None),)
+        steps = self.steps
         happened = self._happened()
         long = len(happened) > HEAD_ENTRIES + TAIL_ENTRIES
         omitted = happened[HEAD_ENTRIES : len(happened) - TAIL_ENTRIES] if long else []
         left_out = {id(item) for item in omitted}
-        groups = _by_step(steps, happened)
-        event_groups = _by_step(steps, self.events)
+        groups = _by_step(self.step_ends, happened)
+        event_groups = _by_step(self.step_ends, self.events)
         run_start, run_end = nanos_between(self.timeline.started_at, self.timeline.ended_at)
-        totals = UsageTotals()
+        totals = _Spent()
         items: list[str] = []
         gap_marked = False
         for step, group, events in zip(steps, groups, event_groups, strict=True):
             before = totals
-            for event in events:
-                totals = totals.add_event(event)
+            totals = self._spent(events, before)
             shown = [self._entry(item) for item in group if id(item) not in left_out]
             if group and not shown:
                 if not gap_marked:
@@ -624,8 +780,8 @@ class _Page:
         entries: Sequence[_Entry],
         missing: int,
         events: Sequence[EventRecord],
-        before: UsageTotals,
-        after: UsageTotals,
+        before: _Spent,
+        after: _Spent,
         run_start: int,
         run_end: int,
     ) -> str:
@@ -651,20 +807,20 @@ class _Page:
             start, end = nanos_between(events[0].timestamp, events[-1].timestamp)
             line.append(f'<span class="muted">{_duration(end - start)}</span>')
             bar = _bar(start - run_start, end - run_start, run_end - run_start)
-        spent = UsageTotals.from_events(events)
-        if spent.requests:
-            line.append(f'<span class="muted">{_tokens(spent)} tokens, {_cost(spent)}</span>')
+        spent = self._spent(events)
+        if spent.calls:
+            line.append(f'<span class="muted">{spent.in_words()}</span>')
         if last:
             line.append(f'<strong class="{self.tone}">{escape_text(self.state_label)}</strong>')
         opened = " open" if last or any(entry.tone in {"bad", "warn"} for entry in entries) else ""
         body = [f'<ul class="entries">{"".join(_item(entry) for entry in entries)}</ul>'] if entries else []
         if missing:
             body.append(f'<p class="muted">{_count(missing, "entry")} of this step left out.</p>')
-        if after.requests:
+        if after.calls:
             changed = "" if after != before else " (unchanged)"
             body.append(
-                f'<p class="total">Running total after this step{changed}: {_count(after.requests, "model call")}, '
-                f"{_tokens(after)} tokens, {_cost(after)}.</p>"
+                f'<p class="total">Running total after this step{changed}: {_count(after.calls, "model call")}, '
+                f"{after.in_words()}.</p>"
             )
         return (
             f'<li id="step-{step.step}"><details{opened}><summary><h3>{title}</h3>'
@@ -681,12 +837,31 @@ class _Page:
         for step in self.timeline.steps:
             if isinstance(step, (ModelCall, ToolCall)):
                 items.append(_Happened(step.requested_seq, step))
-            elif not isinstance(step, (Checkpoint, FinalDecision)):
+            elif not isinstance(step, (Checkpoint, FinalDecision, Fork)):
                 items.append(_Happened(step.seq, step))
+        items += [_Happened(point.fork.seq, point) for point in self._fork_points()]
         if self.timeline.outcome is not None:
             items.append(_Happened(self.timeline.outcome.seq, self.timeline.outcome))
         # The sort is stable, so a decision event stays ahead of a refused handoff that shares its number.
         return sorted(items, key=lambda item: item.seq)
+
+    def _fork_points(self) -> list[_ForkPoint]:
+        """Return this run's fork point and those of its ancestors, whose ``run_forked`` events it copied."""
+
+        forks = [step for step in self.timeline.steps if isinstance(step, Fork)]
+        points: list[_ForkPoint] = []
+        run_id = self.timeline.run_id
+        for event in self.events:
+            if event.event_type != "run_forked":
+                continue
+            fork = next((item for item in forks if item.seq == event.seq + item.inherited_events), None)
+            if fork is not None:
+                forks.remove(fork)
+                points.append(_ForkPoint(fork, event, run_id))
+            # A copied fork event belongs to the parent: the next one tells where that parent was forked from.
+            run_id = str(event.payload.get("parent_run_id"))
+        # Oldest first where several end at the same event.
+        return points[::-1]
 
     def _entry(self, happened: _Happened) -> _Entry:
         """Render one item."""
@@ -694,6 +869,12 @@ class _Page:
         item = happened.item
         if isinstance(item, EventRecord):
             return self._event_entry(item)
+        if isinstance(item, _ForkPoint):
+            fork, whose = item.fork, "This run" if item.fork.own else _name(item.run_id)
+            title = f"{whose} was forked from {_name(fork.parent_run_id)} after step {fork.fork_step}"
+            changed = _names(fork.overrides) or "nothing"
+            body = f"<p>{_count(fork.inherited_events, 'event')} copied. Changed: {changed}.</p>"
+            return _Entry(item.event.seq, item.event.timestamp, title, body)
         if isinstance(item, Outcome):
             reason = f"<p>{self._outcome_reason()}</p>" if item.reason else ""
             return _Entry(item.seq, item.at, f"Run ended: {_name(item.state)}", reason, self.tone)
@@ -777,12 +958,6 @@ class _Page:
             return _Entry(
                 item.seq, item.at, f"Usage limit {_name(item.limit)}", f"<p>{_limit_message(item)}</p>", "warn"
             )
-        if isinstance(item, Fork):
-            changed = _names(item.overrides) or "nothing"
-            whose = "This run" if item.own else "Its parent"
-            title = f"{whose} was forked from {_name(item.parent_run_id)} after step {item.fork_step}"
-            body = f"<p>{_count(item.inherited_events, 'event')} copied. Changed: {changed}.</p>"
-            return _Entry(item.seq, item.at, title, body)
         if isinstance(item, Resume):
             return _Entry(item.seq, item.at, "Run resumed")
         raise TypeError(f"no view for {type(item).__name__}")
@@ -909,14 +1084,68 @@ class _Page:
         return f'<p class="label">{label}</p><pre dir="auto" tabindex="0">{escape_text(redacted)}</pre>{note}'
 
 
-def _by_step(steps: Sequence[HistoryStep], items: Sequence[Any]) -> list[list[Any]]:
-    """Split items with a ``seq`` into the steps whose recorded end they come before; the rest join the last step."""
+def _recorded_steps(history: RunHistory, events: Sequence[EventRecord]) -> tuple[list[HistoryStep], list[int | None]]:
+    """Return the steps of ``history`` and the event that first ended each one.
 
-    groups: list[list[Any]] = [[] for _ in steps]
+    A step that a usage limit cut off is not in the history, which lists finished steps and the paused or
+    failed one; it is added here, so its calls are not shown under the step before it. ``event_seq`` of a
+    history step can be a later checkpoint that repeats the same state, for example after such a stop.
+    """
+
+    first_ends: dict[int, int] = {}
+    for event in events:
+        step = event.payload.get("step")
+        if event.event_type == "run_created":
+            first_ends.setdefault(0, event.seq)
+        elif event.event_type == "checkpoint" and isinstance(step, int) and not event.payload.get("interrupt_id"):
+            first_ends.setdefault(step, event.seq)
+    steps = list(history.steps) or [HistoryStep(0, None, None, None, None, "start", False, False, None)]
+    ends = [None if step.event_seq is None else first_ends.get(step.step, step.event_seq) for step in steps]
+    last = ends[-1]
+    if last is not None:
+        rest = [event for event in events if event.seq > last]
+        decision = next((event.payload for event in reversed(rest) if event.event_type == "decision"), None)
+        if decision is not None or any(event.event_type == "usage_limit_exceeded" for event in rest):
+            decided = decision or {}
+            action, target = decided.get("action"), decided.get("target")
+            rule = _mapping(decided.get("rationale")).get("rule_id")
+            cut_off = HistoryStep(
+                step=steps[-1].step + 1,
+                bot=None,
+                action=action if isinstance(action, str) else None,
+                target=target if isinstance(target, str) else None,
+                rule_id=rule if isinstance(rule, str) else None,
+                outcome="not finished",
+                forkable=False,
+                inherited=False,
+                event_seq=None,
+            )
+            steps.append(cut_off)
+            ends.append(None)
+    return steps, ends
+
+
+def _calls_without_usage(timeline: RunTimeline, events: Sequence[EventRecord]) -> frozenset[int]:
+    """Return the first event of every model call that has neither a usage event nor a recorded failure."""
+
+    recorded = [event.seq for event in events if event.event_type in {"llm_usage", "llm_attempt_failed"}]
+    starts = sorted(step.requested_seq for step in timeline.steps if isinstance(step, ModelCall))
+    missing = set()
+    for start, following in zip(starts, [*starts[1:], events[-1].seq], strict=False):
+        index = bisect_right(recorded, start)
+        if index == len(recorded) or recorded[index] > following:
+            missing.add(start)
+    return frozenset(missing)
+
+
+def _by_step(ends: Sequence[int | None], items: Sequence[Any]) -> list[list[Any]]:
+    """Split items with a ``seq`` into the steps whose end they come before; the rest join the last step."""
+
+    groups: list[list[Any]] = [[] for _ in ends]
     index = 0
     for item in items:
-        while index < len(steps) - 1:
-            end = steps[index].event_seq
+        while index < len(ends) - 1:
+            end = ends[index]
             if end is None or item.seq <= end:
                 break
             index += 1
@@ -1013,22 +1242,6 @@ def _usage_cells(row: Mapping[str, Any]) -> list[str]:
     ]
 
 
-def _tokens(totals: UsageTotals) -> str:
-    """Return the total tokens, with the calls that reported none."""
-
-    if not totals.requests:
-        return "0"
-    missing = totals.unreported.get("total_tokens", 0)
-    text = _number(totals.total_tokens)
-    return f"{text} (not reported by {_count(missing, 'call')})" if missing else text
-
-
-def _cost(totals: UsageTotals) -> str:
-    """Return the cost, with the calls that have no known price."""
-
-    return _with_unpriced(totals.cost_usd, totals.unpriced_requests) if totals.requests else "$0"
-
-
 def _with_unpriced(cost: Any, unpriced: Any) -> str:
     """Return a cost and how many calls it leaves out."""
 
@@ -1042,14 +1255,14 @@ def _usd(value: Any) -> str:
     """Return a recorded USD amount."""
 
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return "not reported"
+        return NOT_REPORTED
     return f"${format_number(value)}"
 
 
 def _number(value: Any) -> str:
     """Return a recorded counter with thousands separators."""
 
-    return f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else "not reported"
+    return f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else NOT_REPORTED
 
 
 def _count(number: int, noun: str) -> str:

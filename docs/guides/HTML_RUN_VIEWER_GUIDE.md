@@ -46,7 +46,13 @@ multi-bot-agentic view --event-log PATH --output PATH [--run-id ID] [--include-c
 
 The file is written under a temporary name and then renamed, so a reader never sees half a page, and an existing page
 stays as it was if writing fails. Like `--output-file` and `trace --output`, `view` replaces an existing file without
-asking. It refuses to replace a folder, the event log, or any other SQLite database.
+asking. It refuses to replace a folder, the event log, or any other SQLite database, and any name that ends like the
+files SQLite keeps beside a database (`-wal`, `-shm`, `-journal`). If another process creates or changes the output file
+while the page is being written, `view` leaves that file alone and reports an error.
+
+`view` writes nothing to the event log and creates no file next to it. A run that another process is still writing can be
+viewed: the whole page comes from one moment. A copied or crashed log that has a `-wal` but no `-shm` file is read from
+a temporary copy, which needs as much disk space as the log.
 
 The exit code is 0 when the page was written. It is 2, with one `error:` line, for an unknown run, a missing or damaged
 log, or an output path that was refused.
@@ -57,8 +63,8 @@ log, or an output path that was refused.
   stopped at a usage limit, waiting for a human, or no end recorded (it was still going, or its process stopped). A run
   that waits names the tool, the step, and the time of the request. Then provider, models, steps, duration, tokens, and
   cost.
-- **Tokens and cost.** Per model and per bot, the same numbers as `report`. A call that reported no tokens, or has no
-  known price, is counted and named as such instead of being shown as zero.
+- **Tokens and cost.** Per model and per bot, the same numbers as `report`. A call that reported no tokens, has no known
+  price, or failed without a usage record is named as such instead of being shown as zero.
 - **Related runs.** The run this one was forked from and whether the copied events are intact, the forks made from it,
   and the runs of its sub-agents.
 - **Timeline.** One entry per step, numbered like `history`. A small bar shows when the step ran. Opening a step shows,
@@ -67,7 +73,8 @@ log, or an output path that was refused.
   why; guardrail results; handoffs; memory reads and writes; skill loads; sub-agents; output checks; and the running
   total of tokens and cost.
 
-The last step and every step with a problem are open. `#N` is an event's number: `replay --run-id ID` prints the event
+A step that a usage limit cut off is listed too, although `history` names finished steps only. The last step and every
+step with a problem are open. `#N` is an event's number: `replay --run-id ID` prints the event
 itself.
 
 The page follows the light or dark setting of the system. It works with the keyboard (Tab, then Enter or Space to open

@@ -51,7 +51,7 @@ from multi_bot_agentic.guardrails import (
     recorded_guardrails,
     recorded_trip,
 )
-from multi_bot_agentic.html_view import add_view_parser, check_not_sqlite, load_run, render_html
+from multi_bot_agentic.html_view import add_view_parser, check_page_target, load_run, render_html, write_page
 from multi_bot_agentic.llm.fallback import fallback_summary, recorded_fallback_providers
 from multi_bot_agentic.mcp import McpConfigError, McpServerStatus, McpToolset, load_mcp_config
 from multi_bot_agentic.memory.cli import (
@@ -103,10 +103,9 @@ from multi_bot_agentic.structured_output import (
     recorded_contract,
     recorded_output,
     write_output_file,
-    write_text_atomically,
 )
 from multi_bot_agentic.tools.base import ToolAdapter
-from multi_bot_agentic.usage import UsageLimits, UsageTotals, format_number, usage_summary
+from multi_bot_agentic.usage import UsageLimits, UsageTotals, continue_hint, format_number, usage_summary
 
 MCP_CONFIG_HELP = "MCP servers JSON (Claude Desktop 'mcpServers' format); tools appear as mcp__<server>__<tool>"
 BOTS_HELP = 'bot registry JSON: {"bots": {"<id>": {"allowed_tools": [...], "name": "...", "description": "..."}}}'
@@ -849,11 +848,7 @@ def announce_pause(result: RunResult, event_log_path: Path) -> None:
         print_decision_hint(result.interrupt, event_log_path)
     breach = result.usage_limit
     if breach is not None:
-        flag = "--" + breach.limit.replace("_", "-")
-        if breach.value is None:
-            how = f"{flag} cannot be measured for this provider; drop it with --reset-usage-limits"
-        else:
-            how = f"raise it with {flag} <{'USD' if breach.limit == 'max_cost_usd' else 'N'}>"
+        how = continue_hint(breach.limit, breach.value)
         print(f"note: run {result.run_id} stopped at a usage limit: {breach.message}", file=sys.stderr)
         print(
             f"note: continue: resume --run-id {result.run_id} --event-log {event_log_path} and {how}",
@@ -1672,7 +1667,7 @@ def view_command(args: argparse.Namespace) -> int:
         return 2
     try:
         check_output_file(args.output, path, flag="--output")
-        check_not_sqlite(args.output)
+        replaced = check_page_target(args.output)
         run = load_run(path, args.run_id)
         if run is None:
             raise ValueError(f"event log {path} has no runs")
@@ -1680,7 +1675,7 @@ def view_command(args: argparse.Namespace) -> int:
             return _report_unknown_run(path, run.run_id)
         report = build_run_report(run.events, forks=run.first_events)["runs"][0]
         page = render_html(run.events, report, include_content=args.include_content)
-        write_text_atomically(args.output, page)
+        write_page(args.output, page, replaced)
     except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, OverflowError, RecursionError) as error:
         print(f"error: cannot write a view of {path}: {error}", file=sys.stderr)
         return 2

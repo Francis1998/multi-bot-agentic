@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import socket
 import sqlite3
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -98,8 +100,21 @@ def log_in_use(path: Path) -> bool:
     return any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-journal"))
 
 
+def _copy_database(path: Path, folder: Path) -> Path:
+    """Copy a database with its ``-wal`` or ``-journal`` file into ``folder``, and return the copy's path."""
+
+    for suffix in ("-wal", "-journal", ""):
+        source = Path(f"{path}{suffix}")
+        if source.exists():
+            shutil.copyfile(source, folder / source.name)
+    return folder / path.name
+
+
 class SQLiteEventLog:
     """Append-only sqlite event log with per-run monotonic sequence numbers."""
+
+    # Holds the copy that a log opened with open_read_only is read from, if it needed one.
+    _copy: tempfile.TemporaryDirectory[str] | None = None
 
     def __init__(self, path: Path) -> None:
         """Initialize the event log.
@@ -119,8 +134,11 @@ class SQLiteEventLog:
     def open_read_only(cls, path: Path) -> SQLiteEventLog:
         """Open an existing event log for reading without creating, migrating, or writing anything.
 
-        A closed log (no ``-wal`` or ``-journal`` file beside it) is opened as immutable, so SQLite does not
-        create those files either. A log another process has open is read through its WAL.
+        A closed log (no ``-wal`` or ``-journal`` file beside it) is opened as immutable, so SQLite creates no
+        such file either. A log another process has open is read through its WAL. A copied or crashed log, whose
+        WAL has no ``-shm`` file beside it, is read from a temporary copy, because SQLite would create that file.
+
+        Everything read until :meth:`close` comes from the moment of the first read.
 
         Args:
             path: Path to an existing sqlite database.
@@ -133,9 +151,20 @@ class SQLiteEventLog:
         path = path.resolve(strict=True)
         log = cls.__new__(cls)
         log.path = path
-        log._connection = sqlite3.connect(
-            f"{path.as_uri()}?mode=ro" + ("" if log_in_use(path) else "&immutable=1"), uri=True
-        )
+        if not log_in_use(path):
+            source = f"{path.as_uri()}?mode=ro&immutable=1"
+        elif Path(f"{path}-shm").exists():
+            source = f"{path.as_uri()}?mode=ro"
+        else:
+            log._copy = tempfile.TemporaryDirectory(prefix="multi-bot-agentic-")
+            source = _copy_database(path, Path(log._copy.name)).as_uri()
+        try:
+            log._connection = sqlite3.connect(source, uri=True)
+            log._connection.execute("BEGIN")
+        except BaseException:
+            if log._copy is not None:
+                log._copy.cleanup()
+            raise
         return log
 
     def append(
@@ -314,6 +343,8 @@ class SQLiteEventLog:
         """Close the sqlite connection."""
 
         self._connection.close()
+        if self._copy is not None:
+            self._copy.cleanup()
 
     def last_event_timestamps(self) -> dict[str, str]:
         """Return each run's latest event timestamp (the event with the highest sequence number).

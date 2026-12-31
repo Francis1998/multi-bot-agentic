@@ -15,7 +15,7 @@ import pytest
 
 from multi_bot_agentic.cli import build_run_report, main
 from multi_bot_agentic.delegation import SpecialistSpec, SubagentDelegationTool
-from multi_bot_agentic.event_log import SQLiteEventLog
+from multi_bot_agentic.event_log import EventRecord, SQLiteEventLog
 from multi_bot_agentic.html_view import HEAD_ENTRIES, TAIL_ENTRIES, render_html
 from multi_bot_agentic.models import EventType, ModelOutput, ModelRequest, RunState, Usage
 from multi_bot_agentic.runner import AgentRunner
@@ -366,6 +366,80 @@ def test_fork_shows_its_parent_and_keeps_copied_calls_apart(tmp_path: Path) -> N
     assert "Forks of this run Run After step Changed branch 1 goal" in _Parsed(_view(log, "base")).text
 
 
+def test_forks_of_forks_name_each_ancestor_with_its_event(tmp_path: Path) -> None:
+    log = tmp_path / "runs.sqlite"
+    _run(log, "base")
+    for parent, child in (("base", "one"), ("one", "two"), ("two", "three")):
+        fork = ("--at-step", "1", "--new-run-id", child, "--provider", "fake")
+        _cli("fork", "--event-log", str(log), "--run-id", parent, *fork)
+    event_log = SQLiteEventLog(log)
+    forked = [event.seq for event in event_log.list_events("three") if event.event_type == "run_forked"]
+    event_log.close()
+
+    text = _Parsed(_view(log, "three")).text
+
+    assert forked == [1, 2, 3]
+    assert re.search(r"This run was forked from two after step 1 #1 at ", text)
+    assert re.search(r"two was forked from one after step 1 #2 at ", text)
+    assert re.search(r"one was forked from base after step 1 #3 at ", text)
+
+
+def _steps(page: str) -> dict[int, str]:
+    """Return the text of each step of the timeline."""
+
+    parts = re.split(r'<li id="step-(\d+)">', page)[1:]
+    return {int(number): _Parsed(part).text for number, part in zip(parts[::2], parts[1::2], strict=True)}
+
+
+def test_a_step_that_a_limit_cut_off_keeps_its_own_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MULTIBOT_FAKE_FAILURES", "ok,503+billed")
+    log = tmp_path / "runs.sqlite"
+    _run(log, "r", "--fallback-provider", "fake_backup", "--max-requests", "2", code=5)
+    stopped = _view(log, "r")
+    monkeypatch.delenv("MULTIBOT_FAKE_FAILURES")
+    _cli("resume", "--event-log", str(log), "--run-id", "r", "--max-requests", "9")
+    resumed = _steps(_view(log, "r"))
+
+    steps = _steps(stopped)
+    assert list(steps) == [1, 2, 3]
+    assert "HTTP 503" not in steps[2] and "Usage limit" not in steps[2]
+    assert "Step 3: call_llm fake" in steps[3] and "HTTP 503" in steps[3] and "Usage limit max_requests" in steps[3]
+    assert "2 finished, step 3 cut off" in _Parsed(stopped).text
+    assert "raise it with --max-requests <N>" in _Parsed(stopped).text
+    assert list(resumed) == [1, 2, 3, 4]
+    assert "HTTP 503" in resumed[3] and "Run resumed" in resumed[3] and "Reply: final answer." in resumed[3]
+
+
+def test_calls_without_a_usage_record_are_unknown_not_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "runs.sqlite"
+    monkeypatch.setenv("MULTIBOT_FAKE_FAILURES", "401")
+    _run(log, "first", code=2)
+    monkeypatch.setenv("MULTIBOT_FAKE_FAILURES", "ok,401")
+    _run(log, "second", code=2)
+
+    first, second = _Parsed(_view(log, "first")).text, _Parsed(_view(log, "second")).text
+
+    assert "No model call was recorded" not in first
+    assert "Tokens not reported Cost not reported" in first
+    assert "Unknown: 1 model call without a usage record." in first
+    assert "Running total after this step: 1 model call, tokens not reported, cost not reported." in first
+    assert "Tokens 83 + 1 call that reported none Cost $0 + 1 call that reported none" in second
+
+
+def test_a_cost_limit_without_a_price_is_not_answered_with_a_higher_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("MULTIBOT_FAKE_MODEL", "model-without-a-price")
+    log = tmp_path / "runs.sqlite"
+    _run(log, "r", "--max-cost-usd", "1", code=5)
+    hint = "--max-cost-usd cannot be measured for this provider; drop it with --reset-usage-limits"
+    assert hint in capsys.readouterr().err
+
+    text = _Parsed(_view(log, "r")).text
+
+    assert hint in text and "higher limit" not in text and "raise it" not in text
+
+
 def test_fallbacks_guardrails_and_memory_are_part_of_the_timeline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -435,6 +509,42 @@ def test_view_never_writes_to_the_log(tmp_path: Path) -> None:
     assert [path.name for path in log.parent.iterdir()] == ["runs.sqlite"]
 
 
+def test_backup_with_unmerged_changes_is_read_without_touching_it(tmp_path: Path) -> None:
+    """A copied database can have a WAL without a -shm file; SQLite would create one to read it."""
+
+    log, backup = tmp_path / "runs.sqlite", tmp_path / "backup"
+    writer = SQLiteEventLog(log)
+    writer.append_guarded("live", START)
+    backup.mkdir()
+    for name in ("runs.sqlite", "runs.sqlite-wal"):
+        (backup / name).write_bytes((tmp_path / name).read_bytes())
+    writer.close()
+    before = {path.name: path.read_bytes() for path in backup.iterdir()}
+
+    _cli("view", "--event-log", str(backup / "runs.sqlite"), "--output", str(tmp_path / "live.html"))
+
+    assert "No end recorded" in (tmp_path / "live.html").read_text(encoding="utf-8")
+    assert {path.name: path.read_bytes() for path in backup.iterdir()} == before
+
+
+def test_one_page_shows_one_moment_of_a_live_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "runs.sqlite"
+    writer = SQLiteEventLog(log)
+    _run(log, "base")
+    read = SQLiteEventLog.list_first_events
+
+    def late(self: SQLiteEventLog) -> list[EventRecord]:
+        fork = ("--at-step", "1", "--new-run-id", "late", "--provider", "fake")
+        _cli("fork", "--event-log", str(log), "--run-id", "base", *fork)
+        return read(self)
+
+    monkeypatch.setattr(SQLiteEventLog, "list_first_events", late)
+    page = _view(log, "base")
+    writer.close()
+
+    assert "Forks of this run" not in page
+
+
 def test_view_reads_a_run_another_process_is_still_writing(tmp_path: Path) -> None:
     log = tmp_path / "runs.sqlite"
     writer = SQLiteEventLog(log)
@@ -444,7 +554,9 @@ def test_view_reads_a_run_another_process_is_still_writing(tmp_path: Path) -> No
     writer.close()
 
 
-@pytest.mark.parametrize("target", ["runs.sqlite", "runs.sqlite-wal", "other.sqlite", "folder"])
+@pytest.mark.parametrize(
+    "target", ["runs.sqlite", "runs.sqlite-wal", "other.sqlite", "other.sqlite-wal", "Other.sqlite-SHM", "folder"]
+)
 def test_output_never_replaces_a_database_or_a_folder(
     tmp_path: Path, target: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -452,12 +564,35 @@ def test_output_never_replaces_a_database_or_a_folder(
     _run(log, "r")
     _run(tmp_path / "other.sqlite", "r")
     (tmp_path / "folder").mkdir()
+    (tmp_path / "other.sqlite-wal").write_bytes(b"committed rows")
     before = {path.name: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()}
 
     _cli("view", "--event-log", str(log), "--output", str(tmp_path / target), code=2)
 
     assert f"--output {tmp_path / target} is" in capsys.readouterr().err
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()} == before
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new file", "existing page"])
+def test_a_database_created_while_the_page_is_written_survives(
+    tmp_path: Path, existing: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log, target = tmp_path / "runs.sqlite", tmp_path / "target"
+    _run(log, "r")
+    if existing:
+        target.write_text("old page", encoding="utf-8")
+
+    def slow(*args: Any, **options: Any) -> str:
+        target.unlink(missing_ok=True)
+        _run(target, "other")
+        return render_html(*args, **options)
+
+    monkeypatch.setattr("multi_bot_agentic.cli.render_html", slow)
+    _cli("view", "--event-log", str(log), "--output", str(target), code=2)
+
+    assert "while the page was being written" in capsys.readouterr().err
+    assert target.read_bytes().startswith(b"SQLite format 3")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["runs.sqlite", "target"]
 
 
 def test_existing_page_is_replaced_whole_or_not_at_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
