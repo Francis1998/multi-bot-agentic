@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -50,6 +50,7 @@ from multi_bot_agentic.lifecycle import InvalidTransitionError, RunStateMachine
 from multi_bot_agentic.llm.base import BilledCallError, LLMAdapter
 from multi_bot_agentic.llm.fallback import (
     FALLBACK_KEY,
+    PROVIDER_ERROR_KEY,
     CallFailure,
     FailedAttempt,
     classify_error,
@@ -195,16 +196,19 @@ class _ModelCallHaltedError(Exception):
 
 
 class _ModelCallFailedError(Exception):
-    """No provider of the fallback chain answered: the run loop fails the run with ``entries`` written first.
+    """No provider answered a model call: the run loop fails the run with ``entries`` written first.
 
-    ``reason`` names providers, error classes, and statuses only. The provider's own message is not recorded: it
-    can repeat the prompt, and a run's failure reason is part of its default trace export.
+    ``reason`` names providers, error classes, statuses, and exception classes only. The provider's own message is
+    not recorded: it can repeat the prompt, and a run's failure reason is part of its default trace export.
     """
 
-    def __init__(self, reason: str, entries: list[tuple[RunState, EventType, dict[str, Any]]]) -> None:
+    def __init__(
+        self, reason: str, entries: list[tuple[RunState, EventType, dict[str, Any]]], attempt: FailedAttempt
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
         self.entries = entries
+        self.attempt = attempt
 
 
 # Event types that end a run, mapped to the terminal state they record.
@@ -355,6 +359,8 @@ class AgentRunner:
             raise ValueError(f"fallback providers must differ from the provider and each other, got {', '.join(names)}")
         # Failed attempts of the current run in this process, for the CLI's summary.
         self.failed_attempts: list[FailedAttempt] = []
+        # The model call that failed the current run. Its message is in memory only: the CLI shows it on stderr.
+        self.provider_error: FailedAttempt | None = None
         self.price_table = price_table or PriceTable()
         self.event_log = event_log
         self.tools = tools
@@ -899,8 +905,15 @@ class AgentRunner:
                             return self._cancel(run_id, state_machine, step, "cancellation requested")
                         return self._stop_for_usage(run_id, state_machine, goal, observations, step, halted.breach)
                     except _ModelCallFailedError as failed:
-                        max_steps = self.safety_policy.max_steps
-                        return self._fail(run_id, state_machine, max_steps, failed.reason, entries=failed.entries)
+                        self.provider_error = failed.attempt
+                        return self._fail(
+                            run_id,
+                            state_machine,
+                            self.safety_policy.max_steps,
+                            failed.reason,
+                            entries=failed.entries,
+                            details={PROVIDER_ERROR_KEY: failed.attempt.to_dict()},
+                        )
                 observations = (*observations, new_observation)
                 if decision.action == "call_llm":
                     breach = self.safety_policy.usage_limits.check(self._usage, AFTER_CALL)
@@ -984,6 +997,7 @@ class AgentRunner:
         """
 
         self.failed_attempts = []
+        self.provider_error = None
         self.active_bot_id = self._initial_bot_id
         self.safety_policy = replace(
             self.safety_policy,
@@ -1392,7 +1406,7 @@ class AgentRunner:
         Raises:
             _TripwireError: If a tool-result guardrail blocked the tool's result (nothing was written yet).
             _ModelCallHaltedError: If a usage limit or a cancellation stopped the call before its next provider.
-            _ModelCallFailedError: If no provider of a run with fallback providers answered.
+            _ModelCallFailedError: If no provider answered.
         """
 
         requested = self.event_log.append(run_id, state, EventType.ACTION_REQUESTED, decision.to_dict())
@@ -1439,7 +1453,7 @@ class AgentRunner:
         Raises:
             _ModelCallHaltedError: If a usage limit or a cancellation applies before the next attempt.
             _ModelCallFailedError: If a provider failed with a failure that is not retryable, or the last
-                provider failed. A run without fallback providers raises the provider's own error instead.
+                provider failed.
         """
 
         providers = (self.provider, *self.fallback_providers)
@@ -1457,15 +1471,13 @@ class AgentRunner:
                 failure = classify_error(error)
                 following = providers[attempt].provider_name if failure.retryable and attempt < len(providers) else None
                 entries = self._failed_attempt_entries(state, provider, error, failure, step, attempt, following)
-                failed.append(FailedAttempt(provider.provider_name, failure))
-                if self.fallback_providers and following is None:
+                failed.append(FailedAttempt(provider.provider_name, failure, type(error).__name__, str(error)))
+                if following is None:
                     # Written together with the end of the run, so a crash never leaves a failure that must
                     # stop the run in a run that can be resumed.
-                    raise _ModelCallFailedError(failure_reason(failed), entries) from error
-                if entries:
-                    self.event_log.append_guarded(run_id, entries)
-                if following is None:
-                    raise
+                    reason = failure_reason(failed, has_fallbacks=bool(self.fallback_providers))
+                    raise _ModelCallFailedError(reason, entries, failed[-1]) from error
+                self.event_log.append_guarded(run_id, entries)
                 continue
             return output, ({"provider": provider.provider_name, "attempt": attempt} if self.fallback_providers else {})
         raise AssertionError("unreachable: the last failed attempt raises")
@@ -2223,6 +2235,7 @@ class AgentRunner:
         reason: str,
         *,
         entries: Sequence[tuple[RunState, EventType, dict[str, Any]]] = (),
+        details: Mapping[str, Any] | None = None,
     ) -> RunResult:
         """Mark a run as failed.
 
@@ -2230,7 +2243,8 @@ class AgentRunner:
             run_id: Run identifier.
             state_machine: Run state machine.
             steps: Step count.
-            reason: Failure reason.
+            reason: Failure reason. It is recorded and exported, so it must not hold a provider's own text.
+            details: Further fields of the ``run_failed`` event.
             entries: Events that must not be recorded without the end of the run: they, the transition, and
                 the ``run_failed`` event are one transaction.
 
@@ -2238,10 +2252,10 @@ class AgentRunner:
             Failed run result.
         """
 
+        end = {"reason": reason, "steps": steps, **(details or {})}
         if entries:
             previous, current = RunStateMachine(state_machine.state).transition_to(RunState.FAILED)
             transition = {"from": previous.value, "to": current.value}
-            end = {"reason": reason, "steps": steps}
             self.event_log.append_guarded(
                 run_id,
                 [*entries, (current, EventType.STATE_TRANSITION, transition), (current, EventType.RUN_FAILED, end)],
@@ -2254,7 +2268,7 @@ class AgentRunner:
             run_id,
             state_machine.state,
             EventType.RUN_FAILED,
-            {"reason": reason, "steps": steps},
+            end,
         )
         return RunResult(run_id=run_id, state=state_machine.state, answer=reason, steps=steps, usage=self._usage)
 

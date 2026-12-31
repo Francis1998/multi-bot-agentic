@@ -240,6 +240,13 @@
 
 ### Fixed
 
+- Privacy: when a model call failed in a run without fallback providers, `run_failed` stored the provider's own error
+  text, and `trace` exported it by default. That text can repeat the prompt, and for Claude Code it holds the command's
+  stderr. `run`, `resume`, `fork`, and sub-agents now record the provider, the kind of failure, the HTTP status, and the
+  exception class, for example `provider openai failed: HTTP Error 503 (HTTPError)`, and the same as fields in
+  `provider_error`. The CLI shows the text once on stderr. `trace` no longer exports the text that older logs hold,
+  unless `--include-content` is given. The `error.type` of such runs is now `connection_error` or `tls_verification`
+  where it was `_OTHER`, and it no longer depends on the wording of an exception.
 - A provider answer that is cut off midway fails the run with a recorded reason. Before, `run`, `resume`, and `fork`
   ended with a traceback and left the run unfinished.
 - A Claude Code command that prints its JSON result and then hangs until the timeout keeps the cost of that result in

@@ -14,6 +14,7 @@ Whereas a `HANDOFF` permanently switches the single active loop to another bot, 
 - **Depth Caps & Cycle Detection**: `SubagentDelegationTool` tracks `depth` (`max_depth`, default `2`) and active `ancestry`. Cycles (`alpha -> beta -> alpha`) and depth overflows fail fast with an explicit error observation **before invoking any child LLM**.
 - **Per-Specialist Model & Budget Routing**: Each specialist can override `provider` (e.g., manager on `gpt-6.2-sol`, deep-reasoning specialist on `gpt-6.3-astra`, `claude-opus-5-5`, `gemini-4-neon`, or `kimi-k3.1-pro`) and carry its own `UsageLimits` token/cost ceiling.
 - **Shared Durable SQLite Lineage**: Every child run is persisted in the same SQLite `SQLiteEventLog` under `<parent_run_id>::sub::<seq>::<specialist_id>`, while the parent records `subagent_delegated` and `subagent_completed` events (with child state, steps, tokens, and USD cost).
+- **No Provider Text In Failures**: when a specialist's model call fails, the manager's observation and both runs' events name the provider, the kind of failure, the HTTP status, and the exception class. The provider's own message, which can repeat the prompt, is not recorded or passed on. `trace` of the manager says only `specialist <id> ended in <state>`; the specialist's own trace has the reason.
 - **Offline Tree & Mermaid Export**: `delegation_tree(event_log, root_run_id)`, `render_delegation_ascii()`, and `render_delegation_mermaid()` reconstruct the complete multi-level execution tree offline.
 
 ## Python Quickstart

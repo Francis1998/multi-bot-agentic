@@ -204,7 +204,7 @@ def test_runner_fails_gracefully_on_provider_network_error(tmp_path: Path) -> No
         log.close()
 
     assert result.state == RunState.FAILED
-    assert "connection refused" in result.answer
+    assert result.answer == "provider fake failed: other (URLError)"
     assert EventType.RUN_FAILED.value in {event.event_type for event in events}
 
 

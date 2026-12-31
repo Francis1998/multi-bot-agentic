@@ -6,8 +6,11 @@ import base64
 import hashlib
 import json
 import re
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 
 import pytest
 
@@ -351,7 +354,8 @@ def test_provider_names_map_to_well_known_values(provider: str, expected: tuple[
 def test_provider_failure_marks_chat_and_root_spans_as_errors(tmp_path: Path) -> None:
     """A provider error without a result ends the chat span at the next event with status ERROR."""
 
-    provider = _ScriptedProvider(RuntimeError(f"HTTP Error 503: Service Unavailable (key {FAKE_KEY})"))
+    error = HTTPError("https://api.example/v1", 503, f"Service Unavailable (key {FAKE_KEY})", Message(), BytesIO())
+    provider = _ScriptedProvider(error)
     events = _scripted_run(tmp_path, provider, run_id="outage-run")
     trace = build_trace(events)
     root, chat = trace.spans
@@ -365,9 +369,7 @@ def test_provider_failure_marks_chat_and_root_spans_as_errors(tmp_path: Path) ->
     assert root.status_code is StatusCode.ERROR
     assert root.attributes["error.type"] == "503"
     assert root.attributes["multi_bot_agentic.run.state"] == "failed"
-    assert root.status_message.startswith("HTTP Error 503: Service Unavailable")
-    assert FAKE_KEY not in root.status_message
-    assert "[TOKEN]" in chat.status_message
+    assert root.status_message == chat.status_message == "provider openai failed: HTTP Error 503 (HTTPError)"
 
 
 def test_fail_decision_reports_its_rule_as_error_type(tmp_path: Path) -> None:

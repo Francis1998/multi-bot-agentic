@@ -22,7 +22,7 @@ class ProviderCallError(RuntimeError):
         """Create the error.
 
         Args:
-            message: Failure reason (the run's failure reason).
+            message: What went wrong. It may quote the provider: the operator sees it, no event records it.
             status: HTTP status the provider answered with.
             timed_out: Whether the call exceeded its timeout.
         """
@@ -57,7 +57,7 @@ class BilledCallError(ProviderCallError):
         """Create the error.
 
         Args:
-            message: Failure reason (the run's failure reason).
+            message: What went wrong. It may quote the provider: the operator sees it, no event records it.
             usage: Usage the provider reported.
             model: Model id the call is priced as.
             cost_usd: Cost the provider reported itself.

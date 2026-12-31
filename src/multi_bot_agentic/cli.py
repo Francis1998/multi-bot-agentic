@@ -84,6 +84,7 @@ from multi_bot_agentic.skills.cli import (
     open_skills,
     skills_command,
 )
+from multi_bot_agentic.skills.format import has_control_characters
 from multi_bot_agentic.skills.library import SkillError
 from multi_bot_agentic.skills.tools import (
     SkillContinuationError,
@@ -120,6 +121,8 @@ EXIT_AWAITING_APPROVAL = 3
 # Exit code of run, fork, and resume when another live process is continuing the run (sysexits
 # EX_TEMPFAIL: nothing was written; try again once that process has finished).
 EXIT_RUN_BUSY = 75
+# Longest provider error message (characters) shown on stderr when a model call failed the run.
+MAX_PROVIDER_MESSAGE_CHARS = 1_000
 # Exit code of run, fork, and resume when the final answer never validated against --output-schema.
 EXIT_OUTPUT_INVALID = 4
 OUTPUT_SCHEMA_HELP = (
@@ -476,6 +479,22 @@ def note_failed_attempts(runner: AgentRunner, run_id: str, event_log_path: Path)
         )
 
 
+def note_provider_error(runner: AgentRunner) -> None:
+    """Show the message of the provider error that ended the run (stderr); no event or export holds it.
+
+    It is redacted like a trace and kept on one line without control characters: a server or a command wrote it.
+    """
+
+    from multi_bot_agentic.tracing.privacy import redact_text
+
+    failed = runner.provider_error
+    if failed is not None and failed.message.strip():
+        message = failed.message[: 100 * MAX_PROVIDER_MESSAGE_CHARS]
+        printable = "".join(" " if has_control_characters(char) else char for char in message)
+        text = redact_text(" ".join(printable.split()), MAX_PROVIDER_MESSAGE_CHARS)
+        print(f"note: message from {failed.provider} (shown here only, not recorded): {text}", file=sys.stderr)
+
+
 def add_usage_limit_flags(parser: argparse.ArgumentParser, note: str = "") -> None:
     """Add the ``--max-requests`` / ``--max-*-tokens`` / ``--max-cost-usd`` flags to ``parser``."""
 
@@ -690,6 +709,7 @@ def run_command(args: argparse.Namespace) -> int:
             print(f"error: {error}", file=diagnostics)
             return EXIT_RUN_BUSY
     note_failed_attempts(runner, result.run_id, config.event_log)
+    note_provider_error(runner)
     return print_result(result, config.event_log, args.output_file)
 
 
@@ -1100,6 +1120,7 @@ def resume_command(args: argparse.Namespace) -> int:
             print(f"error: {error}", file=sys.stderr)
             return 2
         note_failed_attempts(runner, result.run_id, config.event_log)
+        note_provider_error(runner)
         return _print_resume_result(result, config.event_log, args.output_file)
 
 
@@ -1844,6 +1865,7 @@ def fork_command(args: argparse.Namespace) -> int:
         file=sys.stderr,
     )
     note_failed_attempts(runner, result.run_id, path)
+    note_provider_error(runner)
     return print_result(result, path, args.output_file, parent_run_id=args.run_id, fork_step=args.at_step)
 
 

@@ -218,7 +218,7 @@ because it runs in-process, its inference spans use kind INTERNAL instead of CLI
 
 `error.type` values: the failing rule id for runs ended by a `fail` decision (for example
 `model.unknown-handoff-bot`), `step_budget_exhausted`, the HTTP status code for `HTTP Error NNN` failures,
-`timeout`, `interrupted` for a call cut off by a crash and continued by `resume`, the MCP JSON-RPC error code or
+`timeout`, `connection_error`, and `tls_verification` for other failed model calls, `interrupted` for a call cut off by a crash and continued by `resume`, the MCP JSON-RPC error code or
 the bridge's `error_kind` (`tool_error`, `timeout`, `transport_error`, `invalid_arguments`, `protocol_error`),
 `tool_error` for other failed tools, and `_OTHER` otherwise.
 
@@ -402,7 +402,7 @@ output.
 | Exported by default | Only with `--include-content` |
 | --- | --- |
 | Span names, operation, provider, model, and tool names; bot ids; rule ids and engine-written explanations; states, step counts, `ok` flags, error types, token counts; MCP server, tool, era, and protocol version | The goal (`gen_ai.input.messages` on the root), the answer (`gen_ai.output.messages` on the root), the observations sent to each model call (`gen_ai.input.messages`), model outputs (`gen_ai.output.messages`), tool arguments (`gen_ai.tool.call.arguments`), successful tool results (`gen_ai.tool.call.result`), handoff summaries, `TOOL:`/`HANDOFF:` targets in Mermaid that name no tool the run called or bot it ran, and content snippets in Mermaid |
-| Error descriptions (span status messages and Mermaid error labels): redacted and cut to 256 characters | |
+| Error descriptions (span status messages and Mermaid error labels): redacted and cut to 256 characters | A provider's own error message, which only logs of earlier versions hold, and the reason a failed sub-agent gave (its own trace has it) |
 
 The GenAI conventions treat prompts, outputs, and tool payloads as sensitive and opt-in, so they are off by
 default. Everything that is exported passes through the repository's existing scrubbers first:

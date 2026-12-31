@@ -18,6 +18,12 @@
   attempt counts toward `--max-requests`. A failed attempt that reported no usage cannot count toward token or cost
   limits even if the provider bills it; `report` lists it. See the
   [Fallback Providers Guide](guides/FALLBACK_PROVIDERS_GUIDE.md#limits).
+- **Provider error text is not stored**: when a model call fails, its message can repeat the prompt (Claude Code's holds
+  the command's stderr). The event log records the provider, the kind of failure, the HTTP status, and the exception
+  class instead, with and without fallback providers, in `resume`, `fork`, and sub-agents too. The CLI shows the
+  message once, on stderr, redacted and cut to 1,000 characters. If you store stderr, for example in CI logs, it is
+  stored there. Logs written by earlier versions still hold the text: `trace` exports it only with
+  `--include-content`, but `replay` and a `resume` of the failed run print it.
 - **Provider endpoints (fail closed)**: HTTP provider calls go only to `http://` or `https://` URLs and do not follow
   redirects, so an API key is never sent to a host other than the configured one.
 - **Cancellation**: a cancellation file can stop a run before the next action.
