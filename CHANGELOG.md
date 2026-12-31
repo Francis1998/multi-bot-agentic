@@ -264,6 +264,9 @@
 - Trace exports and approval previews mask more credential formats: `sk-proj-...` and `sk-ant-...` keys, Google, AWS,
   GitHub, and Slack keys, private keys, and values of `x-api-key`. A model id or finish reason that is not shaped like
   one is neither recorded nor exported.
+- Redaction takes time in proportion to the length of the text. Before, it grew with the square of a long word (80,000
+  characters without a space took about 2.6 seconds), which slowed down MCP tool results, memory writes, the `redact`
+  tool, and `approvals show`. What is redacted did not change.
 - `fork` ran the guardrails on every skill of the catalog twice, so a custom guardrail was called twice per text.
 - An approved `read_skill_file` call whose skill folder was replaced by a symlink is refused with status `changed`. It
   was refused before too, but as `missing`, with the advice to pass `--skills`.

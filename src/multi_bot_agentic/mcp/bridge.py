@@ -340,7 +340,7 @@ class McpToolAdapter:
         total = len(encoded)
         dropped = False
         if self._redactor is not None:
-            # The redaction regexes are superlinear on long tokens, so only scan what can
+            # Only scan what can
             # survive the cut, plus a margin so secrets straddling it are still recognized.
             scanned = encoded[: limit + _REDACTION_MARGIN_BYTES]
             dropped = len(scanned) < total
