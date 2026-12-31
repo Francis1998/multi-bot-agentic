@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import re
+import time
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
@@ -671,6 +672,15 @@ def test_classify_failure(reason: str, expected: str) -> None:
     """Free-text failure reasons map to low-cardinality error.type values."""
 
     assert classify_failure(reason) == expected
+
+
+def test_redacting_a_long_chain_of_pairs_takes_linear_time() -> None:
+    """``approvals show`` scrubs whole arguments, so ``a:a:a:...`` must not read the rest of the text per pair."""
+
+    text = "a:" * 40_000
+    started = time.process_time()
+    assert redact_text(text + " password:x", limit=None) == text + " password:[REDACTED]"
+    assert time.process_time() - started < 1
 
 
 def test_redaction_reuses_the_repository_scrubbers() -> None:

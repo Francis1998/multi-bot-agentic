@@ -17,6 +17,7 @@ import re
 from typing import Final
 
 from multi_bot_agentic.models import ToolInvocation, ToolResult
+from multi_bot_agentic.observation_redactor import EMAIL_PATTERN, redact_emails
 
 _MAX_DOCUMENT_CHARS: Final[int] = 20_000
 
@@ -29,7 +30,7 @@ _REDACTIONS: Final[tuple[tuple[str, str, re.Pattern[str]], ...]] = (
     (
         "email",
         "[EMAIL]",
-        re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"),
+        EMAIL_PATTERN,
     ),
     (
         "ssn",
@@ -121,7 +122,10 @@ class RedactionTool:
         counts: dict[str, int] = {}
         total = 0
         for category, placeholder, pattern in _REDACTIONS:
-            redacted, count = pattern.subn(placeholder, redacted)
+            if pattern is EMAIL_PATTERN:
+                redacted, count = redact_emails(redacted, placeholder)
+            else:
+                redacted, count = pattern.subn(placeholder, redacted)
             counts[category] = count
             total += count
 

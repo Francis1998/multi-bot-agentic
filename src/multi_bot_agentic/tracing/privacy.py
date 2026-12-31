@@ -26,8 +26,7 @@ from multi_bot_agentic.skills.format import has_control_characters
 MAX_CONTENT_CHARS: Final[int] = 4096
 # Longest error message (characters) exported as a span status description.
 MAX_ERROR_CHARS: Final[int] = 256
-# The redaction regexes are superlinear on long tokens, so only text that can survive the cut
-# is scanned, plus a margin so a secret straddling the cut is still recognized.
+# Only text that can survive the cut is scanned, plus a margin so a secret straddling the cut is still recognized.
 _SCAN_MARGIN_CHARS: Final[int] = 256
 _TRUNCATION_MARKER: Final[str] = "...[truncated]"
 _REDACTED: Final[str] = "[REDACTED]"
@@ -35,10 +34,13 @@ _MAX_DEPTH: Final[int] = 32
 
 # ``key: value``, ``key=value``, and ``"key": "value"`` pairs inside free text. A quoted value whose closing quote
 # is missing (the text was cut) ends with its line. Quotes can be escaped, as in JSON inside a JSON string; such a value
-# ends at a quote with as many backslashes as its first one, so a quote inside it does not end it.
-_KEY_VALUE: Final[re.Pattern[str]] = re.compile(
-    r"""(?P<key>["']?[A-Za-z][A-Za-z0-9_.-]{0,63}(?:\\{0,8}["'])?)(?P<separator>\s*[:=]\s*)(?!//)"""
-    r"""(?P<value>(?P<escaped>\\{1,8}["'])[^\n]*?(?:(?<!\\)(?P=escaped)|(?=\n)|\Z)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|\[[A-Z_]+\]|[^\s"',;&}\])]+)"""
+# ends at a quote with as many backslashes as its first one, so a quote inside it does not end it. The value is only
+# read when its key is sensitive: reading each value of ``a:a:a:...`` would take quadratic time.
+_KEY: Final[re.Pattern[str]] = re.compile(
+    r"""(?P<key>["']?[A-Za-z][A-Za-z0-9_.-]{0,63}(?:\\{0,8}["'])?)\s*[:=]\s*(?!//)(?=[^\s,;&}\])])"""
+)
+_VALUE: Final[re.Pattern[str]] = re.compile(
+    r"""(?:(?P<escaped>\\{1,8}["'])[^\n]*?(?:(?<!\\)(?P=escaped)|(?=\n)|\Z)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|\[[A-Z_]+\]|[^\s"',;&}\])]+)"""
 )
 
 # Values in a URL's query, the user and password before its host, and HTTP credentials.
@@ -151,16 +153,18 @@ def _redact_pairs(text: str) -> str:
     The value of another pair is searched too: ``error: api_key=...`` holds a pair inside a pair.
     """
 
-    parts, position = [], 0
-    while (match := _KEY_VALUE.search(text, position)) is not None:
-        value = match.group("value")
-        parts.append(text[position : match.start("value")])
-        position = match.start("value")
-        if is_sensitive_key(match.group("key").strip("\\\"'")):
-            quote = match.group("escaped") or (value[0] if value[0] in "\"'" else "")
-            parts.append(f"{quote}{_REDACTED}{quote}")
-            position = match.end()
-    return "".join([*parts, text[position:]])
+    parts: list[str] = []
+    copied = position = 0
+    while (key := _KEY.search(text, position)) is not None:
+        position = key.end()
+        if not is_sensitive_key(key.group("key").strip("\\\"'")):
+            continue
+        value = _VALUE.match(text, position)
+        if value is not None:
+            quote = value.group("escaped") or (text[position] if text[position] in "\"'" else "")
+            parts += (text[copied:position], f"{quote}{_REDACTED}{quote}")
+            copied = position = value.end()
+    return "".join([*parts, text[copied:]])
 
 
 def _redact(value: Any, limit: int | None, *, depth: int) -> Any:

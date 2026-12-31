@@ -12,13 +12,20 @@ import re
 from dataclasses import dataclass
 from typing import Final
 
+# What counts as an email address. ``redact_emails`` finds the same addresses without searching with this
+# pattern, whose local part restarts at every character of a long word.
+EMAIL_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+# A whole run of local-part characters that an at sign follows, and the at sign with the domain.
+_LOCAL_RUN: Final[re.Pattern[str]] = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+(?=@)")
+_AT_DOMAIN: Final[re.Pattern[str]] = re.compile(r"@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
 # Ordered so more specific patterns run before permissive ones: emails before
 # phones, SSNs before phones, Bearer/sk tokens before generic digit runs.
 _PATTERNS: Final[tuple[tuple[str, str, re.Pattern[str]], ...]] = (
     (
         "email",
         "[EMAIL]",
-        re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"),
+        EMAIL_PATTERN,
     ),
     (
         "token",
@@ -41,6 +48,22 @@ _PATTERNS: Final[tuple[tuple[str, str, re.Pattern[str]], ...]] = (
         re.compile(r"(?<!\w)(?:\+?\d{1,3}[.\s-]?)?(?:\(\d{3}\)|\d{3})[.\s-]?\d{3}[.\s-]?\d{4}(?!\w)"),
     ),
 )
+
+
+def redact_emails(text: str, placeholder: str = "[EMAIL]") -> tuple[str, int]:
+    """Return ``EMAIL_PATTERN.subn(placeholder, text)`` for a literal placeholder, in linear time."""
+
+    pieces: list[str] = []
+    count = end = 0
+    for run in _LOCAL_RUN.finditer(text):
+        # The start of the run may belong to the address before it: ``a@b.com-c@d.org``.
+        start = max(run.start(), end)
+        domain = _AT_DOMAIN.match(text, run.end()) if start < run.end() else None
+        if domain is not None:
+            pieces += (text[end:start], placeholder)
+            end = domain.end()
+            count += 1
+    return "".join([*pieces, text[end:]]), count
 
 
 @dataclass(frozen=True)
@@ -84,7 +107,10 @@ class ObservationRedactor:
         total = 0
         hit: list[str] = []
         for category, placeholder, pattern in _PATTERNS:
-            redacted, count = pattern.subn(placeholder, redacted)
+            if pattern is EMAIL_PATTERN:
+                redacted, count = redact_emails(redacted, placeholder)
+            else:
+                redacted, count = pattern.subn(placeholder, redacted)
             if count:
                 total += count
                 hit.append(category)

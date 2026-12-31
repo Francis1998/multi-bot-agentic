@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import random
+import time
+
 import pytest
 
-from multi_bot_agentic.observation_redactor import ObservationRedactor
+from multi_bot_agentic.observation_redactor import EMAIL_PATTERN, ObservationRedactor, redact_emails
 
 
 def test_redacts_email_phone_and_token() -> None:
@@ -61,3 +64,23 @@ def test_non_string_raises() -> None:
 
     with pytest.raises(TypeError):
         ObservationRedactor().redact(123)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("text", ["a" * 120_000, "a." * 60_000, "b@" + "a." * 60_000], ids=["word", "dots", "at-sign"])
+def test_redaction_time_does_not_grow_with_the_square_of_a_long_word(text: str) -> None:
+    """MCP results and memory writes can hold long words; the email search must not restart at each character."""
+
+    started = time.process_time()
+    assert ObservationRedactor().redact(text).redacted_text == text
+    assert time.process_time() - started < 1
+
+
+def test_redact_emails_finds_exactly_what_the_email_pattern_matches() -> None:
+    """The linear search equals the pattern on random texts, adjacent and overlapping addresses included."""
+
+    rng = random.Random(20261231)
+    parts = ["a", "B", "7", ".", "-", "_", "%", "+", "@", "@", " ", ",", "é", ".co", "a@b.com", "@c.org"]
+    texts = ["".join(rng.choices(parts, k=rng.randint(0, 12))) for _ in range(20_000)]
+    assert sum(EMAIL_PATTERN.search(text) is not None for text in texts) > 1_000
+    for text in texts:
+        assert redact_emails(text) == EMAIL_PATTERN.subn("[EMAIL]", text), text
