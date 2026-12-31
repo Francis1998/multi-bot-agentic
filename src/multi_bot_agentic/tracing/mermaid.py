@@ -23,6 +23,9 @@ from multi_bot_agentic.event_log import EventRecord
 from multi_bot_agentic.tracing.privacy import MAX_ERROR_CHARS, redact_text, redact_value
 from multi_bot_agentic.tracing.spans import (
     classify_failure,
+    exported_failure,
+    exported_tool_failure,
+    failed_provider,
     mcp_identity,
     memory_label,
     memory_operation,
@@ -248,8 +251,14 @@ class _MermaidRenderer:
             lines.append(self._arrow(agent, "--x", "O", "interrupted (no result recorded)"))
         elif call.failure is not None:
             error_type = call.error_type or classify_failure(call.failure)
+            failure = exported_failure(
+                call.failure,
+                provider=call.provider,
+                provider_text=call.provider_text,
+                include_content=self.include_content,
+            )
             lines.append(
-                self._arrow(agent, "--x", "O", self._error_label(error_type, None if call.error_type else call.failure))
+                self._arrow(agent, "--x", "O", self._error_label(error_type, None if call.error_type else failure))
             )
         else:
             lines.append(self._note("no result recorded", over=agent))
@@ -280,9 +289,9 @@ class _MermaidRenderer:
                 reply += f": {self._snippet(call.content)}"
             lines.append(self._arrow(participant, "-->>", "O", reply))
         elif error_type is not None:
-            # A failed skill call names the skill's files, which count as content.
-            message = None if skill is not None and not self.include_content else call.content or call.failure
-            lines.append(self._arrow(participant, "--x", "O", self._error_label(error_type, message)))
+            message = exported_tool_failure(call, error_type, include_content=self.include_content)
+            label = self._error_label(error_type, None if message == error_type else message)
+            lines.append(self._arrow(participant, "--x", "O", label))
         else:
             lines.append(self._note("no result recorded", over=participant))
         return lines
@@ -333,7 +342,13 @@ class _MermaidRenderer:
             return self._note(f"stopped: guardrail tripwire{steps} (fork an earlier step to continue)")
         if outcome.state == "failed":
             error_type = run_error_type(self.timeline) or "_OTHER"
-            return self._note(self._error_label(error_type, outcome.reason, prefix="failed"))
+            reason = exported_failure(
+                outcome.reason or "",
+                provider=failed_provider(self.timeline),
+                provider_text=outcome.provider_text,
+                include_content=self.include_content,
+            )
+            return self._note(self._error_label(error_type, reason, prefix="failed"))
         text = outcome.state
         if outcome.steps is not None:
             text += f" after {outcome.steps} step{'' if outcome.steps == 1 else 's'}"

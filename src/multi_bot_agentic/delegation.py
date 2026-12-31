@@ -23,6 +23,7 @@ from typing import Any
 
 from multi_bot_agentic.event_log import SQLiteEventLog
 from multi_bot_agentic.llm.base import LLMAdapter
+from multi_bot_agentic.llm.fallback import CHILD_PROVIDER_ERROR_KEY
 from multi_bot_agentic.models import EventType, RunState, ToolInvocation, ToolResult
 from multi_bot_agentic.pricing import PriceTable
 from multi_bot_agentic.runner import AgentRunner
@@ -294,6 +295,7 @@ class SubagentDelegationTool:
             )
 
         succeeded = child_result.state is RunState.SUCCEEDED
+        provider_error = child_runner.provider_error
         content = (
             child_result.answer
             if succeeded
@@ -311,6 +313,7 @@ class SubagentDelegationTool:
                 "child_steps": child_result.steps,
                 "child_tokens": child_tokens,
                 "child_cost_usd": child_cost,
+                CHILD_PROVIDER_ERROR_KEY: provider_error.to_dict() if provider_error is not None else None,
             },
         )
 

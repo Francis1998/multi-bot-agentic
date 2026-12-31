@@ -1,4 +1,4 @@
-"""Classify failed model calls: which ones another provider may answer, and which ones must stop the run.
+"""Classify failed model calls: which ones another provider may answer, and what is recorded about them.
 
 A run with fallback providers (``AgentRunner(fallback_providers=...)``, CLI ``--fallback-provider``) sends
 a model call that failed with a *retryable* failure to its next provider. Only failures of the provider or
@@ -7,7 +7,8 @@ other failure (a rejected request, bad credentials, an unusable answer, a certif
 verify) stops the run as it does without fallback providers, because another provider would only hide it.
 
 Failures are classified by exception type and HTTP status, never by message text. Messages are not
-recorded either: they can hold a provider's reply or a command's output.
+recorded either, with or without fallback providers: they can hold a provider's reply, a command's output, or
+the prompt. ``AgentRunner.provider_error`` keeps the last one in memory for the operator.
 """
 
 from __future__ import annotations
@@ -15,16 +16,52 @@ from __future__ import annotations
 import errno
 import socket
 import ssl
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from http.client import HTTPException, InvalidURL
+from json import JSONDecodeError
 from typing import Any, Final
 from urllib.error import HTTPError, URLError
 
 from multi_bot_agentic.event_log import EventRecord
-from multi_bot_agentic.llm.base import ProviderCallError
-from multi_bot_agentic.models import EventType
+from multi_bot_agentic.llm.base import BilledCallError, ProviderCallError
+from multi_bot_agentic.models import EventType, RunState
 
 FALLBACK_KEY: Final[str] = "fallback_providers"
+# Key of a ``run_failed`` payload that describes the failed model call (see FailedAttempt.to_dict).
+PROVIDER_ERROR_KEY: Final[str] = "provider_error"
+# Key of a delegation result's metadata: the same for the sub-agent's failed model call, or ``None``. Logs of
+# versions that recorded the provider's own message do not have the key.
+CHILD_PROVIDER_ERROR_KEY: Final[str] = "child_provider_error"
+
+# What an adapter may raise for a failed call.
+CALL_ERRORS: Final[tuple[type[Exception], ...]] = (OSError, RuntimeError, ValueError, HTTPException)
+# The exception classes an event may name. Another class is recorded as the closest one it derives from, so that no
+# name made up at run time reaches the log.
+_NAMED_EXCEPTIONS: Final[frozenset[type[BaseException]]] = frozenset(
+    {
+        *CALL_ERRORS,
+        BilledCallError,
+        BrokenPipeError,
+        ConnectionAbortedError,
+        ConnectionError,
+        ConnectionRefusedError,
+        ConnectionResetError,
+        FileNotFoundError,
+        HTTPError,
+        InvalidURL,
+        JSONDecodeError,
+        PermissionError,
+        ProviderCallError,
+        RecursionError,
+        TimeoutError,
+        URLError,
+        UnicodeError,
+        socket.gaierror,
+        ssl.SSLCertVerificationError,
+        ssl.SSLError,
+    }
+)
 
 HTTP_ERROR: Final[str] = "http_error"
 TIMEOUT: Final[str] = "timeout"
@@ -95,7 +132,10 @@ def classify_error(error: BaseException) -> CallFailure:
     return _transport_failure(error) or CallFailure(OTHER)
 
 
-def _http_failure(status: int) -> CallFailure:
+def _http_failure(status: Any) -> CallFailure:
+    if not isinstance(status, int):
+        return CallFailure(OTHER)
+    status = int(status)  # An adapter may use http.HTTPStatus.
     return CallFailure(HTTP_ERROR, status, retryable=status in _RETRYABLE_STATUSES or 500 <= status <= 599)
 
 
@@ -115,30 +155,89 @@ def _transport_failure(error: BaseException) -> CallFailure | None:
 
 @dataclass(frozen=True)
 class FailedAttempt:
-    """A model call attempt that failed: the provider and how it failed."""
+    """A model call attempt that failed: the provider and how it failed.
+
+    Attributes:
+        provider: Provider that was asked.
+        failure: How it failed.
+        exception: Class name of the exception its adapter raised.
+        message: The exception's own text. It can repeat the prompt, so it is for the operator's eyes only:
+            it is in no event, no export, and not in this object's ``repr``.
+    """
 
     provider: str
     failure: CallFailure
+    exception: str = ""
+    message: str = field(default="", repr=False, compare=False)
+
+    @classmethod
+    def from_error(cls, provider: str, failure: CallFailure, error: BaseException) -> FailedAttempt:
+        """Describe the exception an adapter raised. One that cannot be printed has an empty message."""
+
+        name = next((item.__name__ for item in type(error).__mro__ if item in _NAMED_EXCEPTIONS), "Exception")
+        try:
+            message = str(error)
+        except Exception:
+            message = ""
+        return cls(provider, failure, name, message)
 
     def __str__(self) -> str:
         return f"{self.provider} ({self.failure.label})"
 
+    def to_dict(self) -> dict[str, Any]:
+        """Return what a ``run_failed`` event records about the failed call: everything but its message."""
 
-def failure_reason(attempts: Sequence[FailedAttempt]) -> str:
+        return {
+            "provider": self.provider,
+            "error_class": self.failure.error_class,
+            "status": self.failure.status,
+            "exception": self.exception,
+        }
+
+
+def failure_reason(attempts: Sequence[FailedAttempt], *, has_fallbacks: bool = True) -> str:
     """Return the failure reason of a run whose model call no provider answered, without provider text.
 
     Args:
         attempts: The call's failed attempts, in order. The last one either was not retryable or was the
             last provider's.
+        has_fallbacks: Whether the run has fallback providers.
     """
 
     last = attempts[-1]
-    if last.failure.retryable:
+    if has_fallbacks and last.failure.retryable:
         return f"{ALL_FAILED}: {', '.join(str(attempt) for attempt in attempts)}"
     # Trace exports read the status of a failed run from "HTTP Error NNN", as urllib words it.
     status = last.failure.status
     label = last.failure.label if status is None else f"HTTP Error {status}"
-    return f"provider {last.provider} failed: {label}; not sent to another provider"
+    ending = "; not sent to another provider" if has_fallbacks else f" ({last.exception})"
+    return f"provider {last.provider} failed: {label}{ending}"
+
+
+def without_provider_text(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Return an event payload or an observation without the provider text an earlier version put in it.
+
+    Those versions gave the manager of a failed sub-agent the message of the sub-agent's provider. The message is
+    dropped before a run is continued or forked, because the next model would see it and new events would repeat it.
+    The observations of a checkpoint payload are handled too.
+    """
+
+    cleaned = dict(record)
+    metadata = record.get("metadata")
+    if (
+        isinstance(metadata, dict)
+        and "child_run_id" in metadata
+        and metadata.get("child_state") == RunState.FAILED.value
+        and CHILD_PROVIDER_ERROR_KEY not in metadata
+        and "content" in record
+    ):
+        cleaned["content"] = f"specialist {metadata.get('specialist_id')} ended in failed (reason withheld)"
+    observations = record.get("observations")
+    if isinstance(observations, list):
+        cleaned["observations"] = [
+            without_provider_text(item) if isinstance(item, dict) else item for item in observations
+        ]
+    return cleaned
 
 
 def recorded_fallback_providers(events: Iterable[EventRecord]) -> tuple[str, ...]:

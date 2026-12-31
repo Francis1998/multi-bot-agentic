@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import re
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 
 import pytest
 
@@ -284,10 +287,11 @@ def test_mcp_servers_are_participants(tmp_path: Path) -> None:
 def test_failures_interruptions_and_resumes_are_visible(tmp_path: Path) -> None:
     """Provider errors, an interrupted call, and a resume are drawn explicitly."""
 
-    events = _run(tmp_path, _ScriptedProvider(RuntimeError("HTTP Error 503: Service Unavailable")), run_id="down")
+    error = HTTPError("https://api.example/v1", 503, "Service Unavailable", Message(), BytesIO())
+    events = _run(tmp_path, _ScriptedProvider(error), run_id="down")
     lines = render_mermaid(events).splitlines()
-    assert "    A1--xO: error (503): HTTP Error 503: Service Unavailable" in lines
-    assert lines[-1] == "    Note over O: failed (503): HTTP Error 503: Service Unavailable"
+    assert "    A1--xO: error (503)" in lines
+    assert lines[-1] == "    Note over O: failed (503): provider openai failed: HTTP Error 503 (HTTPError)"
 
     class _CrashError(BaseException):
         """Stands in for the process dying mid-call."""

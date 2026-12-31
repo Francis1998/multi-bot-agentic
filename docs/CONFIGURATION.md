@@ -123,8 +123,8 @@ tokens ([What's new in Gemini 4 Neon](https://aistudio.google.com/docs/whats-new
 To use Helium or Neon now, set `GEMINI_MODEL=gemini-helium` (or `gemini-4-neon` with a paid-tier key) and raise
 `MULTIBOT_TIMEOUT_SECONDS`. `GEMINI_MODEL=gemini-4-hydrogen` still works at Helium's price, and Google has announced
 no shutdown date for it ([deprecations](https://aistudio.google.com/docs/deprecations), read on 2026-12-24).
-If a run fails with `finishReason=MALFORMED_FUNCTION_CALL` in its failure reason, the model tried to emit a native
-function call instead of a text directive. Switch back to `gemini-3.8-flash`. Revisit this default when the Gemini adapter declares its tools natively.
+If a run fails and the `note: message from gemini` line on stderr names `finishReason=MALFORMED_FUNCTION_CALL`, the
+model tried to emit a native function call instead of a text directive. (The event log does not record that line.) Switch back to `gemini-3.8-flash`. Revisit this default when the Gemini adapter declares its tools natively.
 
 ## Provider Parameter Rules
 

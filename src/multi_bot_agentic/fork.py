@@ -42,7 +42,7 @@ from multi_bot_agentic.guardrails import (
     GuardrailSet,
     recorded_guardrails,
 )
-from multi_bot_agentic.llm.fallback import FALLBACK_KEY, recorded_fallback_providers
+from multi_bot_agentic.llm.fallback import FALLBACK_KEY, recorded_fallback_providers, without_provider_text
 from multi_bot_agentic.models import Decision, EventType, Observation, RunState
 from multi_bot_agentic.safety import SafetyError, SafetyPolicy
 from multi_bot_agentic.skills.tools import skill_call
@@ -860,7 +860,10 @@ class _Scan:
         )
 
     def _prefix(self, cut: int) -> tuple[EventRecord, ...]:
-        """Return the events up to ``cut``, without leading ``run_forked`` events cut off from their copies."""
+        """Return the events a fork copies: those up to ``cut``, without provider text of earlier versions.
+
+        Leading ``run_forked`` events that are cut off from their copies are left out.
+        """
 
         start = 0
         while start < cut and self.events[start].event_type == RUN_FORKED:
@@ -875,7 +878,7 @@ class _Scan:
                     f"event {event.seq} of run {event.run_id} has an unknown type or state "
                     f"({event.event_type}/{event.state}); it cannot be copied into a fork"
                 )
-        return prefix
+        return tuple(replace(event, payload=without_provider_text(event.payload)) for event in prefix)
 
 
 def _scan(events: Sequence[EventRecord]) -> _Scan:

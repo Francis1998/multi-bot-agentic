@@ -196,7 +196,8 @@ def test_claude_code_does_not_reconstruct_a_mixed_model_cost(
 
 
 def test_claude_code_text_output_reports_no_usage_and_error_results_raise(monkeypatch: MonkeyPatch) -> None:
-    text = _claude(monkeypatch, "DONE: ok\n").complete(REQUEST, 5)
+    _claude(monkeypatch, "DONE: ok\n")
+    text = ClaudeCodeCLIAdapter(command="claude -p").complete(REQUEST, 5)
     assert (text.text, text.usage, text.cost_usd) == ("DONE: ok", None, None)
 
     failed = {**CLAUDE_RESULT, "is_error": True, "subtype": "error_max_turns"}

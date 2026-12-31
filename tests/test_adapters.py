@@ -142,8 +142,8 @@ def test_gemini_parser_names_finish_reason_when_candidate_has_no_text(
 
     Gemini 4 Hydrogen's migration guide warns that prompting for raw-text tool calls with no declared
     tools, which is how this adapter asks for ``TOOL:<name>:<payload>``, can end a response with
-    ``MALFORMED_FUNCTION_CALL`` and no content parts. The runner stores the adapter error as the run's
-    failure reason, so the error must name the finish reason instead of only the missing field.
+    ``MALFORMED_FUNCTION_CALL`` and no content parts. The CLI shows the adapter's message when
+    such a call fails the run, so it must name the finish reason instead of only the missing field.
     """
 
     with pytest.raises(ValueError, match=rf"did not include {re.escape(message)}$"):

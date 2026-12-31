@@ -28,7 +28,8 @@ from enum import IntEnum
 from typing import Any, Final
 
 from multi_bot_agentic.event_log import EventRecord
-from multi_bot_agentic.llm.fallback import ALL_FAILED
+from multi_bot_agentic.llm.base import finish_reason, model_id
+from multi_bot_agentic.llm.fallback import ALL_FAILED, without_provider_text
 from multi_bot_agentic.skills.tools import skill_call
 from multi_bot_agentic.tracing.privacy import MAX_ERROR_CHARS, redact_text, redact_value, to_json_object
 from multi_bot_agentic.tracing.timeline import (
@@ -264,6 +265,48 @@ def classify_failure(reason: str) -> str:
     return OTHER_ERROR
 
 
+def exported_failure(reason: str, *, provider: str | None, provider_text: bool, include_content: bool) -> str:
+    """Return the failure text a trace may show.
+
+    Args:
+        reason: Recorded failure reason.
+        provider: Provider whose call failed, if known.
+        provider_text: Whether ``reason`` is the provider's own message (only logs of earlier versions hold it).
+        include_content: Whether the trace exports content.
+
+    Returns:
+        ``reason``, or, for a provider's message without ``include_content``, the kind of failure read from it.
+    """
+
+    if include_content or not provider_text:
+        return reason
+    error_type = classify_failure(reason)
+    kind = f"HTTP Error {error_type}" if error_type.isdigit() else error_type
+    kind = "unclassified error" if error_type == OTHER_ERROR else kind
+    return f"provider {provider or 'unknown'} failed: {kind} (message withheld)"
+
+
+def exported_tool_failure(call: ToolCall, error_type: str, *, include_content: bool) -> str:
+    """Return the text a trace may show for a failed tool call.
+
+    A failed skill call names the skill's files, which count as content. So does the message of a failed sub-agent's
+    provider, which only logs of earlier versions hold.
+    """
+
+    if include_content:
+        return call.content or call.failure or error_type
+    if skill_operation(call) is not None:
+        return error_type
+    content = without_provider_text({"content": call.content, "metadata": call.metadata})["content"]
+    return content or call.failure or error_type
+
+
+def failed_provider(timeline: RunTimeline) -> str | None:
+    """Return the provider of the run's last model call."""
+
+    return next((step.provider for step in reversed(timeline.steps) if isinstance(step, ModelCall)), None)
+
+
 def model_directive(output: str) -> tuple[str, str | None]:
     """Classify a model output the way the decision engine reads it.
 
@@ -369,8 +412,8 @@ def run_error_type(timeline: RunTimeline) -> str | None:
 
     Returns:
         ``output_invalid`` when the final answer never validated, ``guardrail_tripped`` when a guardrail
-        tripwire stopped the run, the failing rule id for ``fail`` decisions, otherwise
-        :func:`classify_failure` of the reason.
+        tripwire stopped the run, the failing rule id for ``fail`` decisions, the recorded kind of failure of a
+        model call, otherwise :func:`classify_failure` of the reason.
     """
 
     outcome = timeline.outcome
@@ -381,7 +424,8 @@ def run_error_type(timeline: RunTimeline) -> str | None:
     final = timeline.final_decision
     if final is not None and final.action == "fail" and final.rule_id and final.seq < outcome.seq:
         return final.rule_id
-    return classify_failure(outcome.reason or "")
+    classified = classify_failure(outcome.reason or "")
+    return outcome.error_type or classified if classified == OTHER_ERROR else classified
 
 
 @dataclass
@@ -550,7 +594,13 @@ class _TraceBuilder:
         )
         error_type = run_error_type(timeline)
         if error_type is not None and timeline.outcome is not None:
-            root.fail(error_type, timeline.outcome.reason or "run failed")
+            reason = exported_failure(
+                timeline.outcome.reason or "run failed",
+                provider=failed_provider(timeline),
+                provider_text=timeline.outcome.provider_text,
+                include_content=self.include_content,
+            )
+            root.fail(error_type, reason)
         if fork is not None:
             # The fork continues the parent run's trace, so its root links to the parent's root span.
             root.links.append(
@@ -599,9 +649,9 @@ class _TraceBuilder:
         if model:
             attributes["gen_ai.request.model"] = model
         attributes["gen_ai.conversation.id"] = self.run_id
-        finish_reason = call.metadata.get("finish_reason")
-        if isinstance(finish_reason, str) and finish_reason:
-            attributes["gen_ai.response.finish_reasons"] = [finish_reason]
+        finished = finish_reason(call.metadata.get("finish_reason"))
+        if finished is not None:
+            attributes["gen_ai.response.finish_reasons"] = [finished]
         input_tokens, output_tokens = _usage(call)
         if input_tokens is not None:
             attributes["gen_ai.usage.input_tokens"] = input_tokens
@@ -635,7 +685,13 @@ class _TraceBuilder:
         if call.interrupted:
             span.fail("interrupted", call.failure or "interrupted before a result was recorded")
         elif call.output is None and call.failure is not None:
-            span.fail(call.error_type or classify_failure(call.failure), call.failure)
+            failure = exported_failure(
+                call.failure,
+                provider=call.provider,
+                provider_text=call.provider_text,
+                include_content=self.include_content,
+            )
+            span.fail(call.error_type or classify_failure(call.failure), failure)
 
     def _tool_span(self, call: ToolCall, parent: _SpanDraft) -> None:
         """Create an ``execute_tool`` span for one built-in or MCP tool call."""
@@ -711,9 +767,7 @@ class _TraceBuilder:
         )
         error_type = tool_error_type(call)
         if error_type is not None:
-            # A failed skill call names the skill's files, which count as content.
-            hidden = skill is not None and not self.include_content
-            span.fail(error_type, error_type if hidden else call.content or call.failure or error_type)
+            span.fail(error_type, exported_tool_failure(call, error_type, include_content=self.include_content))
 
     def _handoff(self, handoff: Handoff, agent_span: _SpanDraft, root: _SpanDraft) -> _SpanDraft:
         """Record a handoff event and open the target bot's span."""
@@ -878,10 +932,9 @@ def _decision_attributes(decision: DecisionRef, *, brief: bool = False) -> dict[
 
 
 def _model_of(call: ModelCall) -> str | None:
-    """Return the model recorded by the adapter, if any."""
+    """Return the model recorded by the adapter, if any; text that is no model id is not exported."""
 
-    model = call.metadata.get("model")
-    return model if isinstance(model, str) and model else None
+    return model_id(call.metadata.get("model"))
 
 
 def _usage(call: ModelCall) -> tuple[int | None, int | None]:
@@ -913,8 +966,9 @@ def _usage_details(call: ModelCall) -> dict[str, Any]:
             attributes["gen_ai.usage.reasoning.output_tokens"] = reasoning
     if call.cost_usd is not None:
         attributes[f"{NAMESPACE}.usage.cost_usd"] = call.cost_usd
-    if call.model is not None:
-        attributes[f"{NAMESPACE}.usage.priced_model"] = call.model
+    priced = model_id(call.model)
+    if priced is not None:
+        attributes[f"{NAMESPACE}.usage.priced_model"] = priced
     return attributes
 
 

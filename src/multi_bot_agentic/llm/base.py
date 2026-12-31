@@ -3,9 +3,28 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Protocol
+import re
+from typing import Any, Final, Protocol
 
 from multi_bot_agentic.models import ModelOutput, ModelRequest, ToolSpec, Usage
+
+_MODEL_ID: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,127}")
+_FINISH_REASON: Final[re.Pattern[str]] = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+
+
+def model_id(value: Any) -> str | None:
+    """Return a model id a provider reported, or ``None`` when it is not shaped like one.
+
+    Model ids are recorded and exported as metadata, so free text in their place must not pass as one.
+    """
+
+    return value if isinstance(value, str) and _MODEL_ID.fullmatch(value) else None
+
+
+def finish_reason(value: Any) -> str | None:
+    """Return a finish reason a provider reported, or ``None`` when it is not a single word like ``max_tokens``."""
+
+    return value if isinstance(value, str) and _FINISH_REASON.fullmatch(value) else None
 
 
 class ProviderCallError(RuntimeError):
@@ -22,7 +41,7 @@ class ProviderCallError(RuntimeError):
         """Create the error.
 
         Args:
-            message: Failure reason (the run's failure reason).
+            message: What went wrong. It may quote the provider: the operator sees it, no event records it.
             status: HTTP status the provider answered with.
             timed_out: Whether the call exceeded its timeout.
         """
@@ -57,7 +76,7 @@ class BilledCallError(ProviderCallError):
         """Create the error.
 
         Args:
-            message: Failure reason (the run's failure reason).
+            message: What went wrong. It may quote the provider: the operator sees it, no event records it.
             usage: Usage the provider reported.
             model: Model id the call is priced as.
             cost_usd: Cost the provider reported itself.

@@ -90,9 +90,23 @@ might answer anyway, and you would not learn about it, so the run fails:
 {"state":"failed","answer":"provider fake failed: HTTP Error 401; not sent to another provider"}
 ```
 
-In a run with fallback providers, this reason holds the provider, the kind of failure, and the status only. The
-provider's own message is not recorded, because it can repeat the prompt, and `trace` exports the reason by default.
-To see the message, repeat the call without `--fallback-provider`: such a run records it, as it did before.
+This reason holds the provider, the kind of failure, and the status only. The provider's own message is not recorded,
+because it can repeat the prompt, and `trace` exports the reason by default. The CLI shows the message of the failure
+that ended the run once, on stderr, with known credential formats masked and cut to 1,000 characters:
+
+```text
+note: message from fake (shown here only, not recorded): HTTP Error 401: Unauthorized
+```
+
+The same holds for a run without fallback providers. Its reason also names the exception class, for example
+`provider openai failed: HTTP Error 503 (HTTPError)`. In both cases the `run_failed` event has the details as fields:
+
+```json
+{"provider_error":{"error_class":"http_error","exception":"HTTPError","provider":"fake","status":401},"reason":"provider fake failed: HTTP Error 401; not sent to another provider","steps":6}
+```
+
+In Python, the message is in `runner.provider_error.message` after the run. Before you log it, remember that it can hold
+the prompt.
 
 These never cause a fallback either, because they are decisions of the runner and not failures of a provider:
 
@@ -103,7 +117,9 @@ These never cause a fallback either, because they are decisions of the runner an
 
 Claude Code is a local command, so its failures are read from its JSON result: with
 `--output-format json` in `CLAUDE_CODE_COMMAND`, the HTTP status of the API error (`api_error_status`) is used as in
-the table. Without JSON output, only a timeout of the command moves to the next provider. If the command printed its
+the table. An output that is not one complete JSON result, or a result whose fields have the wrong type, is an
+unusable answer and fails the run. Do not add `--verbose`: Claude Code then prints a list. Without JSON output, only a
+timeout of the command moves to the next provider. If the command printed its
 complete JSON result and then hung until the timeout, that result still counts: its cost is recorded, and an HTTP
 status in it decides instead of the timeout.
 
@@ -168,8 +184,9 @@ the provider and the attempt, and the `llm_usage` event of the answer names prov
 The `decision` event still names `--provider` as the target: that is what the runner decided, and `action_result` is
 what happened.
 
-A run without `--fallback-provider` writes exactly the events it wrote before this feature existed, and logs from
-earlier versions replay, resume, and fork unchanged.
+A run without `--fallback-provider` has no `llm_attempt_failed` events: its `run_failed` event says how the model call
+failed. Logs from earlier versions replay, resume, and fork unchanged. If a model call failed such a run, the log holds
+the provider's own message, and `trace` replaces it with the kind of failure unless you pass `--include-content`.
 
 ## Requests, usage, and cost
 
@@ -348,6 +365,8 @@ Both projects are more flexible. The fixed rule here keeps a run's behaviour rea
   timed-out attempts.
 - Specialists started by [sub-agent delegation](SUBAGENT_DELEGATION_GUIDE.md) use their own provider and get no
   fallback providers. `eval` uses none either.
+- A failed specialist's provider message is not shown anywhere, because only the CLI's own run prints it. To see it,
+  run the specialist's goal with its provider directly.
 - There is no environment variable for the chain. Pass the flags to each command.
 
 ## Troubleshooting
@@ -358,6 +377,7 @@ Both projects are more flexible. The fixed rule here keeps a run's behaviour rea
 | `error: --fallback-provider openai,gemini: unsupported provider` | A list in one flag | Repeat the flag for each provider |
 | `error: --provider openai: missing required environment variable` | The first provider of the chain is not configured | Set its key; the whole chain is checked |
 | The run fails with HTTP 401 and no fallback is tried | Bad credentials are not hidden | Fix the key |
+| `provider X failed: other`, and the log does not say more | The provider's message is not recorded | Read the `note: message from X` line on stderr |
 | The run fails on HTTP 400 or 404 | The request or model name is wrong for that provider | Fix the model setting |
 | Exit code 5 after one failed attempt | `--max-requests` counts attempts | Resume with a higher `--max-requests` |
 | A step takes much longer than the timeout | Each attempt has its own timeout | Lower `MULTIBOT_TIMEOUT_SECONDS` |

@@ -5,9 +5,16 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+from itertools import pairwise
 from typing import Any
 
-from multi_bot_agentic.llm.base import BilledCallError, ProviderCallError, render_output_contract, render_tool_catalog
+from multi_bot_agentic.llm.base import (
+    BilledCallError,
+    ProviderCallError,
+    model_id,
+    render_output_contract,
+    render_tool_catalog,
+)
 from multi_bot_agentic.models import ModelOutput, ModelRequest, Usage
 from multi_bot_agentic.usage import parse_anthropic_usage
 
@@ -47,8 +54,8 @@ class ClaudeCodeCLIAdapter:
             Normalized model output.
 
         Raises:
-            BilledCallError: If Claude Code failed (nonzero exit, an error result, or a timeout) but reported
-                usage or cost.
+            BilledCallError: If Claude Code failed (nonzero exit, an error or unusable result, or a timeout) but
+                reported usage or cost.
             ProviderCallError: If Claude Code timed out or failed without reporting usage. Both errors carry
                 the HTTP status of the API error when the JSON result names one (``api_error_status``).
         """
@@ -80,9 +87,12 @@ class ClaudeCodeCLIAdapter:
         usage, model, cost = _accounting(result) if result is not None else (None, None, None)
         failure: str | None = None
         if completed.returncode != 0:
-            failure = f"Claude Code exited with {completed.returncode}: {completed.stderr.strip()}"
-        elif result is not None and result.get("is_error") is True:
-            failure = f"Claude Code reported an error result: {result.get('subtype') or 'error'}"
+            details = completed.stderr.strip() or _result_text(result) or completed.stdout.strip()
+            failure = f"Claude Code exited with {completed.returncode}: {details}"
+        elif result is not None:
+            failure = _result_problem(result)
+        elif _asks_for_json(command):
+            failure = f"Claude Code did not print one complete JSON result: {completed.stdout.strip()}"
         if failure is not None:
             status = _api_error_status(result)
             # Error results still carry the usage and cost of what ran, so the call may be billed.
@@ -101,12 +111,45 @@ class ClaudeCodeCLIAdapter:
             raw["model"] = model
         return ModelOutput(
             provider=self.provider_name,
-            text=str(result.get("result", "")).strip()[: request.max_output_chars],
+            text=result["result"].strip()[: request.max_output_chars],
             raw=raw,
             usage=usage,
             model=model,
             cost_usd=cost,
         )
+
+
+def _asks_for_json(command: list[str]) -> bool:
+    """Return whether the command passes ``--output-format json``."""
+
+    return "--output-format=json" in command or ("--output-format", "json") in pairwise(command)
+
+
+def _result_text(result: dict[str, Any] | None) -> str:
+    """Return what a failed JSON result says about its failure (its ``result`` text or its ``errors``)."""
+
+    if result is None:
+        return ""
+    text, errors = result.get("result"), result.get("errors")
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    return "; ".join(item for item in errors if isinstance(item, str)) if isinstance(errors, list) else ""
+
+
+def _result_problem(result: dict[str, Any]) -> str | None:
+    """Return why a JSON result holds no answer, or ``None`` when it does.
+
+    A result whose structure is wrong is a failure: its text may be an error message, which must not become the answer.
+    """
+
+    subtype, is_error = result.get("subtype") or "error", result.get("is_error", False)
+    if is_error is True or str(subtype).startswith("error_"):
+        return ": ".join(filter(None, [f"Claude Code reported an error result: {subtype}", _result_text(result)]))
+    if is_error is not False:
+        return f"Claude Code printed a result whose is_error is not true or false: {_result_text(result)}"
+    if not isinstance(result.get("result"), str):
+        return "Claude Code printed a result without text"
+    return None
 
 
 def _captured_text(output: str | bytes | None) -> str:
@@ -147,7 +190,7 @@ def _accounting(result: dict[str, Any]) -> tuple[Usage | None, str | None, float
     cost = result.get("total_cost_usd")
     return (
         _model_usage(models) or parse_anthropic_usage(result.get("usage")),
-        model_names[0] if len(model_names) == 1 else None,
+        model_id(model_names[0]) if len(model_names) == 1 else None,
         float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
     )
 

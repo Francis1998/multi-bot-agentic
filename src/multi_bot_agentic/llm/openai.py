@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from multi_bot_agentic.llm.base import BilledCallError, render_output_contract, render_tool_catalog
+from multi_bot_agentic.llm.base import BilledCallError, finish_reason, render_output_contract, render_tool_catalog
 from multi_bot_agentic.llm.http import post_json
 from multi_bot_agentic.models import ModelOutput, ModelRequest
 from multi_bot_agentic.usage import parse_openai_usage
@@ -174,6 +174,5 @@ def _finish_reason(decoded: dict[str, Any]) -> str | None:
 
     choices = decoded.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-        reason = choices[0].get("finish_reason")
-        return reason if isinstance(reason, str) else None
+        return finish_reason(choices[0].get("finish_reason"))
     return None

@@ -120,6 +120,8 @@ EXIT_AWAITING_APPROVAL = 3
 # Exit code of run, fork, and resume when another live process is continuing the run (sysexits
 # EX_TEMPFAIL: nothing was written; try again once that process has finished).
 EXIT_RUN_BUSY = 75
+# Longest provider error message (characters) shown on stderr when a model call failed the run.
+MAX_PROVIDER_MESSAGE_CHARS = 1_000
 # Exit code of run, fork, and resume when the final answer never validated against --output-schema.
 EXIT_OUTPUT_INVALID = 4
 OUTPUT_SCHEMA_HELP = (
@@ -476,6 +478,17 @@ def note_failed_attempts(runner: AgentRunner, run_id: str, event_log_path: Path)
         )
 
 
+def note_provider_error(runner: AgentRunner) -> None:
+    """Show the message of the provider error that ended the run, redacted (stderr); no event or export holds it."""
+
+    from multi_bot_agentic.tracing.privacy import redact_message
+
+    failed = runner.provider_error
+    if failed is not None and failed.message.strip():
+        text = redact_message(failed.message, MAX_PROVIDER_MESSAGE_CHARS)
+        print(f"note: message from {failed.provider} (shown here only, not recorded): {text}", file=sys.stderr)
+
+
 def add_usage_limit_flags(parser: argparse.ArgumentParser, note: str = "") -> None:
     """Add the ``--max-requests`` / ``--max-*-tokens`` / ``--max-cost-usd`` flags to ``parser``."""
 
@@ -690,6 +703,7 @@ def run_command(args: argparse.Namespace) -> int:
             print(f"error: {error}", file=diagnostics)
             return EXIT_RUN_BUSY
     note_failed_attempts(runner, result.run_id, config.event_log)
+    note_provider_error(runner)
     return print_result(result, config.event_log, args.output_file)
 
 
@@ -1100,6 +1114,7 @@ def resume_command(args: argparse.Namespace) -> int:
             print(f"error: {error}", file=sys.stderr)
             return 2
         note_failed_attempts(runner, result.run_id, config.event_log)
+        note_provider_error(runner)
         return _print_resume_result(result, config.event_log, args.output_file)
 
 
@@ -1792,14 +1807,15 @@ def fork_command(args: argparse.Namespace) -> int:
                 raise ValueError(f"run {args.run_id} has no output schema, so --output-file needs --output-schema PATH")
             provider = build_llm_adapter(config.provider)
             fallbacks = build_fallback_adapters(config.provider, args.fallback_provider)
-            offered = skills.session() if skills is not None else None
+            offered = skills.session() if skills is not None and args.dry_run else None
             if offered is not None:
+                # Only a dry run checks the skills here: a real fork checks them itself, and records the results.
                 check_catalog(offered, plan.guardrails, run_id=args.new_run_id, bot=plan.bot)
-            for note in skill_notes:
-                print(f"note: {note}", file=diagnostics)
         except ValueError as error:
             return _report_fork_error(error, diagnostics)
         if args.dry_run:
+            for note in skill_notes:
+                print(f"note: {note}", file=diagnostics)
             dry_run = plan.to_dict()
             inherited, limits = fork_usage(plan, safety_policy.usage_limits, reset=args.reset_usage_limits)
             if inherited.requests or limits.active:
@@ -1836,6 +1852,9 @@ def fork_command(args: argparse.Namespace) -> int:
         except RunBusyError as error:
             print(f"error: {error}", file=diagnostics)
             return EXIT_RUN_BUSY
+        # The notes can name a skill, so they wait until the fork's guardrails accepted all of them.
+        for note in skill_notes:
+            print(f"note: {note}", file=diagnostics)
     overrides = plan.lineage.get("overrides", {})
     changed = f"; new {', '.join(sorted(overrides))}" if overrides else ""
     print(
@@ -1844,6 +1863,7 @@ def fork_command(args: argparse.Namespace) -> int:
         file=sys.stderr,
     )
     note_failed_attempts(runner, result.run_id, path)
+    note_provider_error(runner)
     return print_result(result, path, args.output_file, parent_run_id=args.run_id, fork_step=args.at_step)
 
 

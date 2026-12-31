@@ -432,6 +432,7 @@ def _open_skill(root: Path, name: str) -> Iterator[int]:
     """Open the folder of one skill in a named directory (or that directory itself, when it is the skill).
 
     Raises:
+        SkillPathError: If the entry with the skill's name is a symlink: the skill is still there, but replaced.
         FileNotFoundError: If the directory holds no such skill. Like discovery, this skips an entry with the
             skill's name that is not a folder with a ``SKILL.md``.
     """
@@ -443,7 +444,8 @@ def _open_skill(root: Path, name: str) -> Iterator[int]:
                 raise missing
             yield top
             return
-        if not stat.S_ISDIR(os.stat(name, dir_fd=top, follow_symlinks=False).st_mode):
+        mode = os.stat(name, dir_fd=top, follow_symlinks=False).st_mode
+        if not stat.S_ISDIR(mode) and not stat.S_ISLNK(mode):
             raise missing
         with _open_folder(name, parent=top) as folder:
             if not _has_instructions(os.listdir(folder)):

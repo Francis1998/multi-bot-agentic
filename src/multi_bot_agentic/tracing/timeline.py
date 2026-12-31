@@ -15,7 +15,13 @@ from datetime import datetime, timezone
 from typing import Any, Final, TypeAlias, TypeGuard
 
 from multi_bot_agentic.event_log import EventRecord
-from multi_bot_agentic.llm.fallback import HTTP_ERROR, failure_label, recorded_fallback_providers
+from multi_bot_agentic.llm.fallback import (
+    HTTP_ERROR,
+    OTHER,
+    PROVIDER_ERROR_KEY,
+    failure_label,
+    recorded_fallback_providers,
+)
 
 # Terminal event types and the run state each one records.
 TERMINAL_EVENT_STATES: Mapping[str, str] = {
@@ -97,6 +103,7 @@ class ModelCall:
         attempt: 1 for the run's provider, 2 for its first fallback provider, and so on; ``None`` for a
             run without fallback providers. Every attempt is a ``ModelCall`` of its own.
         error_type: ``error.type`` of a failed attempt (an HTTP status or an error class).
+        provider_text: True when ``failure`` is the provider's own message (see :class:`Outcome`).
     """
 
     decision: DecisionRef
@@ -115,6 +122,7 @@ class ModelCall:
     model: str | None = None
     attempt: int | None = None
     error_type: str | None = None
+    provider_text: bool = False
 
 
 @dataclass(frozen=True)
@@ -375,6 +383,9 @@ class Outcome:
         answer: Final answer (content) for succeeded runs.
         reason: Failure or cancellation reason.
         steps: Loop steps the run took.
+        error_type: ``error.type`` of the model call that failed the run, when the event describes it.
+        provider_text: True when ``reason`` is the text of the error that ended a model call. Earlier versions
+            recorded it, and it can repeat the prompt, so it counts as content.
     """
 
     seq: int
@@ -383,6 +394,8 @@ class Outcome:
     answer: str | None
     reason: str | None
     steps: int | None
+    error_type: str | None = None
+    provider_text: bool = False
 
 
 @dataclass(frozen=True)
@@ -866,9 +879,23 @@ class _TimelineBuilder:
         state = event.state if event.state in _FAILED_STATES else TERMINAL_EVENT_STATES[event.event_type]
         reason = _optional_str(payload.get("reason"))
         self._drop_untried_attempt()
+        provider_error = payload.get(PROVIDER_ERROR_KEY)
+        error_type = _provider_error_type(provider_error) if isinstance(provider_error, dict) else None
+        provider_text = (
+            state == "failed"
+            and reason is not None
+            and not isinstance(provider_error, dict)
+            and self.open_action is not None
+            and self.open_action.decision.action == "call_llm"
+        )
         if self.open_action is not None:
-            ended_at = self.open_action.next_at or event.timestamp
-            self._close_open_action(ended_at=ended_at, failure=reason or state, interrupted=False)
+            self._close_open_action(
+                ended_at=self.open_action.next_at or event.timestamp,
+                failure=reason or state,
+                interrupted=False,
+                error_type=error_type,
+                provider_text=provider_text,
+            )
         if self.pending_handoff is not None:
             decision = self.pending_handoff
             self.pending_handoff = None
@@ -892,9 +919,19 @@ class _TimelineBuilder:
             answer=_optional_str(payload.get("answer")) if state == "succeeded" else None,
             reason=reason,
             steps=steps if isinstance(steps, int) and not isinstance(steps, bool) else None,
+            error_type=error_type,
+            provider_text=provider_text,
         )
 
-    def _close_open_action(self, *, ended_at: str, failure: str | None, interrupted: bool) -> None:
+    def _close_open_action(
+        self,
+        *,
+        ended_at: str,
+        failure: str | None,
+        interrupted: bool,
+        error_type: str | None = None,
+        provider_text: bool = False,
+    ) -> None:
         """Turn the open action into a step that has no recorded result."""
 
         open_action = self.open_action
@@ -917,6 +954,8 @@ class _TimelineBuilder:
                     metadata={},
                     failure=failure,
                     interrupted=interrupted,
+                    error_type=error_type,
+                    provider_text=provider_text,
                     **self._take_usage(),
                 )
             )
@@ -951,6 +990,15 @@ class _TimelineBuilder:
             "cost_usd": float(usd) if isinstance(usd, (int, float)) and not isinstance(usd, bool) else None,
             "model": _optional_str(payload.get("model")),
         }
+
+
+def _provider_error_type(provider_error: Mapping[str, Any]) -> str | None:
+    """Return the ``error.type`` of a recorded ``provider_error``, or ``None`` for an unclassified one."""
+
+    error_class = _optional_str(provider_error.get("error_class"))
+    if error_class == HTTP_ERROR:
+        return str(provider_error.get("status"))
+    return None if error_class == OTHER else error_class
 
 
 def _attempt_number(payload: Mapping[str, Any]) -> int | None:
