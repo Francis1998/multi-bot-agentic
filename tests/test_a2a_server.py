@@ -86,6 +86,7 @@ class _Agent:
         )
         self.server = A2AServer(config, self.service, max_waiting=concurrent + queued, log=self.lines.append)
         self.port = self.server.server_port
+        self.service.start()
         threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
 
     def stop(self) -> int:
@@ -471,6 +472,7 @@ settings = RunSettings(
     build_tools=lambda: build_default_tools(root=Path.cwd()),
 )
 service = TaskService(Path(sys.argv[1]), settings, max_concurrent=1)
+service.start()
 for goal in ("first", "second"):
     message = {"messageId": goal, "role": "ROLE_USER", "parts": [{"text": goal}]}
     params = {"message": message, "configuration": {"returnImmediately": True}}
@@ -572,6 +574,30 @@ def test_one_server_per_event_log(
     assert cli.main(["report", "--event-log", str(first.path), "--run-id", task["id"]]) == 0
     first.stop()
     assert start().state(task["id"]) == "TASK_STATE_COMPLETED"
+
+
+def test_failed_start_leaves_accepted_tasks_alone(
+    start: Start, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("MULTIBOT_A2A_TOKEN", raising=False)
+    log = tmp_path / "runs.sqlite"
+    settings = RunSettings(
+        policy=SafetyPolicy(),
+        allowed_tools=frozenset({"checklist"}),
+        build_providers=lambda: (FakeLLMAdapter(),),
+        build_tools=lambda: build_default_tools(root=ROOT),
+    )
+    with TaskStore(log) as store:
+        store.add(TaskRecord("waiting", "ctx", "msg", "2026-12-31T00:00:00+00:00"))
+        settings.runner(store.events, threading.Event()).accept(GOAL, "waiting")
+    accepted = _events(log, "waiting")
+    with socket.create_server(("127.0.0.1", 0)) as occupied:
+        port = str(occupied.getsockname()[1])
+        assert cli.main(["a2a", "serve", "--port", port, "--provider", "fake", "--event-log", str(log)]) == 2
+    assert "cannot listen on" in capsys.readouterr().err
+    # Nothing ran, and nothing was canceled: the next server that starts executes the task.
+    assert _events(log, "waiting") == accepted
+    start().wait_for("waiting", "TASK_STATE_COMPLETED")
 
 
 def test_decision_made_while_no_server_runs_is_picked_up(start: Start) -> None:

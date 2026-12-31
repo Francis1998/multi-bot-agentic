@@ -161,6 +161,8 @@ def serve(args: argparse.Namespace, event_log: Path, settings: RunSettings) -> i
             log=_log,
         )
         server = A2AServer(config, service, max_waiting=args.max_concurrent_runs + args.max_queued_runs, log=_log)
+        # Only now that the address is bound: a failed start must not run or cancel tasks of an earlier server.
+        service.start()
     except STARTUP_ERRORS as error:
         if service is not None:
             service.close(1.0)

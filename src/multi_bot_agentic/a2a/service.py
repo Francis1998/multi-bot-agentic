@@ -304,7 +304,7 @@ class TaskService:
         log: Callable[[str], None] = lambda line: None,
         cancel_wait: float = CANCEL_WAIT_SECONDS,
     ) -> None:
-        """Take the event log and start the workers; tasks an earlier server left unfinished are picked up.
+        """Take the event log. Nothing runs before :meth:`start`, so a caller can first see whether it can serve.
 
         Args:
             path: Event log.
@@ -341,9 +341,17 @@ class TaskService:
         except BaseException:
             self._lock.release()
             raise
-        threads = [threading.Thread(target=self._work, name=f"a2a-run-{n}", daemon=True) for n in range(max_concurrent)]
-        threads.append(threading.Thread(target=self._tend, name="a2a-tend", daemon=True))
-        for thread in threads:
+        self._threads = [
+            threading.Thread(target=self._work, name=f"a2a-run-{n}", daemon=True) for n in range(max_concurrent)
+        ]
+        self._threads.append(threading.Thread(target=self._tend, name="a2a-tend", daemon=True))
+        self._started = False
+
+    def start(self) -> None:
+        """Start the workers, once; tasks an earlier server left unfinished are picked up."""
+
+        self._started = True
+        for thread in self._threads:
             thread.start()
 
     @property
@@ -443,7 +451,7 @@ class TaskService:
         raise protocol.task_not_cancelable("another process works on it, or this server cannot continue its run")
 
     def close(self, timeout: float) -> int:
-        """Cancel every task except those that wait for a human's decision.
+        """Cancel every task except those that wait for a human's decision; without :meth:`start`, change none.
 
         Tasks that have not started are recorded as canceled before this returns, so no later server runs them. A
         running task stops at its next cancellation check.
@@ -456,6 +464,9 @@ class TaskService:
         """
 
         deadline = time.monotonic() + timeout
+        if not self._started:
+            self._lock.release()
+            return 0
         with self._changed:
             self._closing = True
             for job in self._jobs.values():
