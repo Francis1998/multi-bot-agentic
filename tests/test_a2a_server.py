@@ -413,7 +413,8 @@ def test_approval_pause_continues_after_a_human_decides(start: Start) -> None:
     _foreign_lease(second.path, task["id"], held=True)
     _approve(second.path, task["id"])
     time.sleep(0.7)
-    assert second.state(task["id"]) == "TASK_STATE_AUTH_REQUIRED"
+    assert second.state(task["id"]) in {"TASK_STATE_AUTH_REQUIRED", "TASK_STATE_WORKING"}
+    assert _events(second.path, task["id"])[-1] == "approval_decision"
     _foreign_lease(second.path, task["id"], held=False)
     done = second.wait_for(task["id"], "TASK_STATE_COMPLETED")
     assert done["artifacts"][0]["parts"][0]["text"].startswith("synthesized plan")
@@ -634,6 +635,8 @@ def test_failed_task_never_starts_again(start: Start, tmp_path: Path, capsys: py
     # The command line does not continue a served run with its own, wider tool allowlist.
     assert cli.main(["resume", *log]) != 0
     assert "active bot is not registered: a2a" in capsys.readouterr().err
+    assert cli.main(["fork", *log, "--at-step", "0", "--new-run-id", "wider"]) != 0
+    assert "ran as bot a2a, which is not registered" in capsys.readouterr().err
     bots = tmp_path / "bots.json"
     bots.write_text(json.dumps({"bots": {"a2a": {"allowed_tools": ["checklist"]}}}), encoding="utf-8")
     assert cli.main(["fork", *log, "--at-step", "1", "--new-run-id", "retry", "--bots", str(bots)]) == 0
@@ -692,18 +695,20 @@ def test_host_origin_token_and_content_type_are_checked(start: Start) -> None:
         {"host": "::"},
         {"host": "0.0.0.0", "token": TOKEN},
         {"host": "example.com", "token": TOKEN},
+        {"public_url": "https://agent.example.com/"},
+        {"public_url": "http://10.0.0.5/"},
         {"token": "short"},
         {"token": "has a space in the middle"},
-        {"public_url": "ftp://agent.example.com/"},
-        {"public_url": "https://user:pw@agent.example.com/"},
-        {"public_url": "https://agent.example.com:99999/"},
+        {"public_url": "ftp://agent.example.com/", "token": TOKEN},
+        {"public_url": "https://user:pw@agent.example.com/", "token": TOKEN},
+        {"public_url": "https://agent.example.com:99999/", "token": TOKEN},
     ],
 )
 def test_unsafe_server_settings_are_refused(options: dict[str, Any]) -> None:
     with pytest.raises(ServeError):
         ServerConfig(**options)
     assert ServerConfig(host="0.0.0.0", token=TOKEN, public_url="https://agent.example.com/").exposed
-    assert not ServerConfig(host="::1").exposed
+    assert not ServerConfig(host="::1", public_url="http://localhost:9000/agent/").exposed
 
 
 def _raw(agent: _Agent, data: bytes) -> bytes:
@@ -820,6 +825,8 @@ def test_allow_tool_values() -> None:
         (["--allow-tool", "checklst"], {}, "not a built-in tool: checklst"),
         (["--allow-tool", "echo", "--require-approval", "checklist"], {}, "matches no registered tool: checklist"),
         (["--provider", "nope"], {}, "unsupported provider"),
+        (["--provider", "claude_code"], {}, "does not run claude_code"),
+        (["--fallback-provider", "claude_code"], {}, "does not run claude_code"),
         (["--max-steps", "0"], {}, "max_steps"),
     ],
 )

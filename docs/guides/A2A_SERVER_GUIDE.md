@@ -224,7 +224,7 @@ multi-bot-agentic fork --event-log data/runs.sqlite --run-id TASK_ID --at-step 1
   needs `Authorization: Bearer …`; the card says so. The card itself is public.
 - **Encryption.** The server speaks plain HTTP. Put a TLS proxy in front of it before you use another address, and give
   its URL with `--public-url https://agent.example.com/`; the card then shows that URL, and its host name is accepted in
-  the `Host` header.
+  the `Host` header. A public URL needs a token too, also when the proxy runs on the same machine.
 - **Web pages.** A page in your browser must not reach the agent: unknown `Host` headers (DNS rebinding), any `Origin`
   header, and content types other than `application/json` are refused.
 - **What a caller controls.** Only the text. `metadata` and unknown fields are ignored. Files, URLs, and structured data are
@@ -232,6 +232,8 @@ multi-bot-agentic fork --event-log data/runs.sqlite --run-id TASK_ID --at-step 1
 - **Tools.** By default a run may call the built-in tools except `readonly_file` (it would let a caller read files below
   the working directory) and `regex` and `regex_replace` (a slow pattern would stop the whole process). `--allow-tool`
   replaces that list. MCP servers, long-term memory, and skills are not available to served runs.
+- **Providers.** `claude_code` is refused, also as a fallback: the Claude Code CLI has its own tools and works in your
+  directory, so a caller's text could make it read files whatever `--allow-tool` says.
 - **Who can read a task.** Task ids are random (UUID version 4) and tasks are never listed. Runs you started without A2A do
   not exist for callers. There is one token, so its holders are one caller to this server: whoever has the token and the
   id can read or cancel a task.
@@ -288,6 +290,7 @@ The others offer more of the protocol: streaming in particular.
 ## Limits
 
 - No streaming, push notifications, task listing, gRPC, or REST binding, and no clients of version 0.3.
+- The `claude_code` provider is not served.
 - One message per task, and no memory between tasks: tasks with the same `contextId` do not see each other.
 - One server per event log, so it does not scale out to several processes.
 - If the process id of a crashed server was taken by another program, its last task reads as working until that program

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -27,6 +27,9 @@ TOKEN_VARIABLE = "MULTIBOT_A2A_TOKEN"
 # take exponential time and hold the whole process.
 EXCLUDED_TOOLS = frozenset({"readonly_file", "regex", "regex_replace"})
 NO_TOOLS = "none"
+# Not served: the Claude Code CLI brings its own tools and MCP servers and works in the operator's directory, so a
+# caller's text could read files there whatever this runner allows.
+EXCLUDED_PROVIDERS = frozenset({"claude_code"})
 ALLOW_TOOL_HELP = (
     "tools a run may call, comma-separated, repeatable; replaces the default (every built-in tool except "
     f"{', '.join(sorted(EXCLUDED_TOOLS))}); '{NO_TOOLS}' allows no tool"
@@ -46,7 +49,7 @@ def add_a2a_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParse
     )
     parser.add_argument("--host", default="127.0.0.1", help="address to bind; a non-loopback one needs a token")
     parser.add_argument("--port", type=_port, default=8765, help="port to bind (0: a free one)")
-    parser.add_argument("--provider", default=None, help="fake, openai, claude_code, gemini, kimi")
+    parser.add_argument("--provider", default=None, help="fake, openai, gemini, kimi (not claude_code)")
     parser.add_argument("--event-log", type=Path, default=None, help="sqlite event log that stores the tasks")
     parser.add_argument("--max-steps", type=int, default=None, help="maximum loop steps of one run")
     parser.add_argument("--allow-tool", action="append", metavar="TOOL[,TOOL]", help=ALLOW_TOOL_HELP)
@@ -99,10 +102,25 @@ def served_tools(values: list[str] | None, policy: SafetyPolicy, registered: set
     return frozenset(names)
 
 
+def check_providers(names: Iterable[str]) -> None:
+    """Refuse a provider that acts outside the tool allowlist of a served run.
+
+    Raises:
+        ServeError: If ``names`` (the provider and its fallbacks) holds one.
+    """
+
+    refused = sorted(EXCLUDED_PROVIDERS.intersection(names))
+    if refused:
+        raise ServeError(
+            f"a2a serve does not run {', '.join(refused)}: that program has its own tools and can read files here, "
+            "outside --allow-tool and --require-approval; use another provider"
+        )
+
+
 def take_token() -> str | None:
     """Return the bearer token, or ``None`` when the variable is not set.
 
-    The variable is removed, so programs this process starts (the Claude Code CLI) do not inherit the token.
+    The variable is removed, so a program this process starts does not inherit the token.
 
     Raises:
         ServeError: If the variable is set but blank: the operator meant to require a token.

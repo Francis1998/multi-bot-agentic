@@ -231,7 +231,7 @@ grep "source=recorded from=check-skills#" <<< "$skill_loads"
 # A2A server: another agent's message (curl) starts one durable run; Ctrl+C stops the server cleanly (exit 0).
 a2a_ready=/tmp/multi-bot-agentic-check.sqlite.a2a
 : > "$a2a_ready"
-PYTHONPATH=src python -m multi_bot_agentic.cli a2a serve \
+env -u MULTIBOT_A2A_TOKEN PYTHONPATH=src python -m multi_bot_agentic.cli a2a serve \
   --port 0 \
   --provider fake \
   --event-log /tmp/multi-bot-agentic-check.sqlite > "$a2a_ready" &

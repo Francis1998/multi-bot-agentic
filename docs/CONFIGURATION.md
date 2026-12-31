@@ -380,12 +380,13 @@ run recorded and need `--skills DIR` only for text it has not loaded yet. See th
 
 `a2a serve` answers other agents over the Agent2Agent protocol. `--provider`, `--fallback-provider`, `--event-log`,
 `--max-steps`, `--require-approval`, `--guardrails`, and the `--max-*` limits mean the same as for `run` and apply to
-every served run. One server can use an event log at a time. The other settings:
+every served run. One server can use an event log at a time. `claude_code` is
+not accepted as a provider. The other settings:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `--host`, `--port` | `127.0.0.1`, `8765` | Address to bind. Port `0` picks a free one |
-| `MULTIBOT_A2A_TOKEN` | not set | Bearer token every request must carry; required for a non-loopback `--host` |
+| `MULTIBOT_A2A_TOKEN` | not set | Bearer token every request must carry; required for a non-loopback `--host` or `--public-url` |
 | `--allow-tool TOOL[,TOOL]` | built-in tools except `readonly_file`, `regex`, `regex_replace` | Tools a run may call; `none` allows none |
 | `--name`, `--description` | `multi-bot-agentic`, a generic text | What the agent card says |
 | `--public-url URL` | the bound address | URL in the card when the server is behind a proxy |

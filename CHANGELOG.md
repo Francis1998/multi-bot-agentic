@@ -19,7 +19,7 @@
   `TASK_STATE_AUTH_REQUIRED` and continue once a human decides; guardrail blocks show as rejected; failures and usage
   limits show as failed, without internal error text, and an ended task never changes again. A task is recorded before it
   is acknowledged, so a crash loses no accepted work (`AgentRunner.accept` records a run that `resume` executes later).
-  One server uses an event log at a time. The server binds to loopback, needs `MULTIBOT_A2A_TOKEN` for any
+  One server uses an event log at a time, and `claude_code` is not served. The server binds to loopback, needs `MULTIBOT_A2A_TOKEN` for any
   other address, checks the `Host` header, and bounds request size, receive time, connections, runs, and the queue.
   Callers cannot choose the provider, tools, limits, or files. Standard library only.
 - [Fallback providers](docs/guides/FALLBACK_PROVIDERS_GUIDE.md) (demo `assets/demo/fallback-providers.gif`):

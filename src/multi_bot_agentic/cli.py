@@ -18,7 +18,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any, TextIO
 
-from multi_bot_agentic.a2a.cli import add_a2a_parser, serve, served_tools
+from multi_bot_agentic.a2a.cli import add_a2a_parser, check_providers, serve, served_tools
 from multi_bot_agentic.a2a.service import RunSettings
 from multi_bot_agentic.approval import (
     ApprovalDecision,
@@ -735,6 +735,7 @@ def a2a_serve_command(args: argparse.Namespace) -> int:
             ),
             load_guardrails_flag(args.guardrails),
         )
+        check_providers([config.provider, *args.fallback_provider])
         build_fallback_adapters(config.provider, args.fallback_provider)
         tools = build_default_tools(root=Path.cwd())
         allowed = served_tools(args.allow_tool, config.safety, set(tools))

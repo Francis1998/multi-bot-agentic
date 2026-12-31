@@ -293,10 +293,12 @@ Set `MULTIBOT_CANCEL_FILE=/path/to/cancel`. If that file exists before the next 
 
 `a2a serve` is the only command that listens on the network.
 
-- **Loopback by default.** Another address needs a token in `MULTIBOT_A2A_TOKEN` (at least 16 characters, compared in
+- **Loopback by default.** Another address, or a public `--public-url`, needs a token in `MULTIBOT_A2A_TOKEN` (at least 16 characters, compared in
   constant time, declared in the agent card). The server speaks plain HTTP: put a TLS proxy in front of it.
 - **Callers supply text only.** The provider, tools, limits, and files come from the operator's flags; other fields of a
   request are ignored or refused. Files, URLs, and structured data in a message are refused, never fetched.
+- **No Claude Code CLI.** The `claude_code` provider is refused: that program has its own tools and file access, which
+  this runner cannot limit.
 - **Narrower tools.** `readonly_file` is off by default, so another agent cannot read files through the model.
   `regex` and `regex_replace` are off because one slow pattern would stop the whole process.
 - **Web pages are kept out.** Requests with an unknown `Host` header (DNS rebinding), with an `Origin` header, or without

@@ -106,6 +106,11 @@ class ServerConfig:
             valid = False
         if not valid or url.username is not None or url.query or url.fragment or not self.public_url.isascii():
             raise ServeError("--public-url must be an absolute http or https URL without credentials, query, or #")
+        if self.token is None and not _is_loopback_name(url.hostname or ""):
+            raise ServeError(
+                f"--public-url {self.public_url} invites callers from other machines, so a token is required: "
+                "set MULTIBOT_A2A_TOKEN"
+            )
 
     @property
     def address(self) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -441,6 +446,15 @@ class _Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - name set by the base class
         """Drop the default log lines: they repeat the request line, which the caller controls."""
+
+
+def _is_loopback_name(host: str) -> bool:
+    """Return whether a URL's host can only mean this machine; other names count as public."""
+
+    try:
+        return host.lower() == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _digest(token: str) -> bytes:
