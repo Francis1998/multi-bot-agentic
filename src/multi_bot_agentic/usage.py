@@ -402,6 +402,15 @@ class LimitBreach:
         return payload
 
 
+def continue_hint(limit: str, value: int | float | None) -> str:
+    """Return how to continue a run that ``limit`` stopped at ``value`` (``None``: it could not be measured)."""
+
+    flag = "--" + limit.replace("_", "-")
+    if value is None:
+        return f"{flag} cannot be measured for this provider; drop it with --reset-usage-limits"
+    return f"raise it with {flag} <{'USD' if limit == 'max_cost_usd' else 'N'}>"
+
+
 @dataclass(frozen=True)
 class UsageLimits:
     """Run-level caps on model usage; ``None`` leaves a counter unlimited.

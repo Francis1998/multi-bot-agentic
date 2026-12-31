@@ -55,6 +55,10 @@
   exported is redacted with `ObservationRedactor` and `ToolArgumentSanitizer`. The push refuses redirects and
   never prints header values. Local `trace --output` refuses the input database and its SQLite sidecars.
   See [OpenTelemetry Trace Export Guide](guides/OTEL_TRACE_EXPORT_GUIDE.md#privacy).
+- **HTML pages treat the log as untrusted**: `view` escapes all recorded text, shows invisible and text-reordering
+  characters by code point, and puts recorded text in no attribute, link, or script. The page has no script, and its
+  Content-Security-Policy blocks scripts and every request. Content is left out unless `--include-content` is passed,
+  and is redacted. See the [HTML Run Viewer Guide](guides/HTML_RUN_VIEWER_GUIDE.md#privacy).
 - **Forks fail closed**: `fork` branches a recorded run only after a step whose state was recorded, never over
   an existing run id. Bot scopes come from the runner's registry, not from the log, and may not include tools
   outside the safety policy allowlist. A bot switch is recorded as a handoff, so a tool request the previous bot

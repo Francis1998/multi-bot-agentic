@@ -51,6 +51,7 @@ from multi_bot_agentic.guardrails import (
     recorded_guardrails,
     recorded_trip,
 )
+from multi_bot_agentic.html_view import add_view_parser, check_page_target, load_run, render_html, write_page
 from multi_bot_agentic.llm.fallback import fallback_summary, recorded_fallback_providers
 from multi_bot_agentic.mcp import McpConfigError, McpServerStatus, McpToolset, load_mcp_config
 from multi_bot_agentic.memory.cli import (
@@ -104,7 +105,7 @@ from multi_bot_agentic.structured_output import (
     write_output_file,
 )
 from multi_bot_agentic.tools.base import ToolAdapter
-from multi_bot_agentic.usage import UsageLimits, UsageTotals, format_number, usage_summary
+from multi_bot_agentic.usage import UsageLimits, UsageTotals, continue_hint, format_number, usage_summary
 
 MCP_CONFIG_HELP = "MCP servers JSON (Claude Desktop 'mcpServers' format); tools appear as mcp__<server>__<tool>"
 BOTS_HELP = 'bot registry JSON: {"bots": {"<id>": {"allowed_tools": [...], "name": "...", "description": "..."}}}'
@@ -185,6 +186,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return trace_command(args)
     if args.command == "history":
         return history_command(args)
+    if args.command == "view":
+        return view_command(args)
     if args.command == "compare":
         return compare_command(args)
     if args.command == "fork":
@@ -330,6 +333,8 @@ def build_parser() -> argparse.ArgumentParser:
     history_parser.add_argument("--event-log", type=Path, required=True, help="sqlite event log path")
     history_parser.add_argument("--run-id", default=None, help="run id (default: the most recently active run)")
     history_parser.add_argument("--format", choices=("text", "json"), default="text", help="output format")
+
+    add_view_parser(subparsers)
 
     compare_parser = subparsers.add_parser("compare", help="compare two recorded decision paths without executing them")
     compare_parser.add_argument("--event-log", type=Path, required=True, help="closed SQLite event log or backup")
@@ -857,11 +862,7 @@ def announce_pause(result: RunResult, event_log_path: Path) -> None:
         print_decision_hint(result.interrupt, event_log_path)
     breach = result.usage_limit
     if breach is not None:
-        flag = "--" + breach.limit.replace("_", "-")
-        if breach.value is None:
-            how = f"{flag} cannot be measured for this provider; drop it with --reset-usage-limits"
-        else:
-            how = f"raise it with {flag} <{'USD' if breach.limit == 'max_cost_usd' else 'N'}>"
+        how = continue_hint(breach.limit, breach.value)
         print(f"note: run {result.run_id} stopped at a usage limit: {breach.message}", file=sys.stderr)
         print(
             f"note: continue: resume --run-id {result.run_id} --event-log {event_log_path} and {how}",
@@ -1221,7 +1222,7 @@ def _report_unknown_run(path: Path, run_id: str) -> int:
         Exit code 2.
     """
 
-    event_log = SQLiteEventLog(path)
+    event_log = SQLiteEventLog.open_read_only(path)
     try:
         latest = event_log.last_event_timestamps()
     finally:
@@ -1666,6 +1667,36 @@ def history_command(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(format_history_text(history, trip))
+    return 0
+
+
+def view_command(args: argparse.Namespace) -> int:
+    """Execute the view subcommand: write one recorded run as a self-contained HTML page.
+
+    Returns:
+        0 on success, 2 for a refused output path, a missing or unreadable log, or an unknown run.
+    """
+
+    path: Path = args.event_log
+    if _event_log_missing(path):
+        return 2
+    try:
+        check_output_file(args.output, path, flag="--output")
+        replaced = check_page_target(args.output)
+        run = load_run(path, args.run_id)
+        if run is None:
+            raise ValueError(f"event log {path} has no runs")
+        if not run.events:
+            return _report_unknown_run(path, run.run_id)
+        report = build_run_report(run.events, forks=run.first_events)["runs"][0]
+        page = render_html(run.events, report, include_content=args.include_content)
+        write_page(args.output, page, replaced)
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, OverflowError, RecursionError) as error:
+        print(f"error: cannot write a view of {path}: {error}", file=sys.stderr)
+        return 2
+    if args.run_id is None:
+        print(f"note: --run-id not given; showing the most recent run {run.run_id}", file=sys.stderr)
+    print(f"wrote HTML view of run {run.run_id} to {args.output}", file=sys.stderr)
     return 0
 
 

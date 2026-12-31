@@ -219,6 +219,18 @@ through `env`. Full reference: [MCP Tool Bridge Guide](guides/MCP_TOOLS_GUIDE.md
   such as `503,ok,timeout` (default: every call succeeds). See
   [Rehearse a failure offline](guides/FALLBACK_PROVIDERS_GUIDE.md#rehearse-a-failure-offline).
 
+## HTML Run Viewer
+
+`multi-bot-agentic view` writes one run of `--event-log` as an HTML page. It has no environment variables:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--run-id` | most recently active run | Run to show |
+| `--output` | required | HTML file to write. An existing file is replaced, but never a folder or a SQLite database |
+| `--include-content` | off | Add the goal, answers, model outputs, tool arguments and results, handoff summaries, approval reasons, and the messages of failed calls, all redacted |
+
+See the [HTML Run Viewer Guide](guides/HTML_RUN_VIEWER_GUIDE.md).
+
 ## Trace Export
 
 `multi-bot-agentic trace` reads one run from `--event-log` and exports it. It has no environment variables of

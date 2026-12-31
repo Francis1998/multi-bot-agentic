@@ -24,7 +24,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -1371,18 +1371,35 @@ def write_output_file(path: Path, value: Any) -> None:
         OSError: If the file cannot be written.
     """
 
+    write_text_atomically(path, json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def write_text_atomically(path: Path, text: str, publish: Callable[[Path, Path], None] | None = None) -> None:
+    """Write UTF-8 text to a temporary file next to ``path`` and rename it over ``path``.
+
+    Args:
+        path: File to write.
+        text: Its content.
+        publish: Called with the complete temporary file and ``path`` instead of renaming one over the other.
+
+    Raises:
+        OSError: If the file cannot be written; an existing ``path`` is then unchanged.
+    """
+
     import os
     import tempfile
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except BaseException:
+        if publish is None:
+            os.replace(temporary, path)
+        else:
+            publish(Path(temporary), path)
+    finally:
+        # Gone after a rename; still there after an error, or when ``publish`` linked it.
         Path(temporary).unlink(missing_ok=True)
-        raise

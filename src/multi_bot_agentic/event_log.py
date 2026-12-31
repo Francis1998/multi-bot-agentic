@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import socket
 import sqlite3
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -91,8 +93,45 @@ class RunLease:
         return True
 
 
+def log_in_use(path: Path) -> bool:
+    """Return whether SQLite's ``-wal`` or ``-journal`` file exists: a process has the log open, or crashed."""
+
+    path = path.resolve()
+    return any(Path(f"{path}{suffix}").exists() for suffix in ("-wal", "-journal"))
+
+
+def log_files(path: Path) -> tuple[tuple[int, ...] | None, ...]:
+    """Return what tells the current files of a log from any later version of them."""
+
+    path = path.resolve()
+    states: list[tuple[int, ...] | None] = []
+    for suffix in ("", "-wal", "-journal"):
+        try:
+            state = os.stat(f"{path}{suffix}")
+        except FileNotFoundError:
+            states.append(None)
+        else:
+            states.append((state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns))
+    return tuple(states)
+
+
+def _copy_database(path: Path, folder: Path) -> Path:
+    """Copy a database with its ``-wal`` or ``-journal`` file into ``folder``, and return the copy's path."""
+
+    for suffix in ("-wal", "-journal", ""):
+        source = Path(f"{path}{suffix}")
+        if source.exists():
+            shutil.copyfile(source, folder / source.name)
+    return folder / path.name
+
+
 class SQLiteEventLog:
     """Append-only sqlite event log with per-run monotonic sequence numbers."""
+
+    # Holds the copy that a log opened with open_read_only is read from, if it needed one.
+    _copy: tempfile.TemporaryDirectory[str] | None = None
+    # False for a log read as immutable or copied: SQLite then does not notice a process that writes meanwhile.
+    sees_writers: bool = True
 
     def __init__(self, path: Path) -> None:
         """Initialize the event log.
@@ -107,6 +146,46 @@ class SQLiteEventLog:
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.executescript(SCHEMA_SQL)
         self._connection.commit()
+
+    @classmethod
+    def open_read_only(cls, path: Path) -> SQLiteEventLog:
+        """Open an existing event log for reading without creating, migrating, or writing anything.
+
+        A closed log (no ``-wal`` or ``-journal`` file beside it) is opened as immutable, so SQLite creates no
+        such file either. A log another process has open is read through its WAL. A copied or crashed log, whose
+        WAL has no ``-shm`` file beside it, is read from a temporary copy, because SQLite would create that file.
+
+        Everything read until :meth:`close` comes from the moment of the first read. That is only certain when
+        ``sees_writers`` is true; otherwise compare :func:`log_files` before and after reading.
+
+        Args:
+            path: Path to an existing sqlite database.
+
+        Raises:
+            OSError: If the file does not exist.
+            sqlite3.DatabaseError: If it cannot be opened.
+        """
+
+        path = path.resolve(strict=True)
+        log = cls.__new__(cls)
+        log.path = path
+        log.sees_writers = False
+        if not log_in_use(path):
+            source = f"{path.as_uri()}?mode=ro&immutable=1"
+        elif Path(f"{path}-shm").exists():
+            source = f"{path.as_uri()}?mode=ro"
+            log.sees_writers = True
+        else:
+            log._copy = tempfile.TemporaryDirectory(prefix="multi-bot-agentic-")
+            source = _copy_database(path, Path(log._copy.name)).as_uri()
+        try:
+            log._connection = sqlite3.connect(source, uri=True)
+            log._connection.execute("BEGIN")
+        except BaseException:
+            if log._copy is not None:
+                log._copy.cleanup()
+            raise
+        return log
 
     def append(
         self,
@@ -268,22 +347,24 @@ class SQLiteEventLog:
                 "WHERE run_id = ? ORDER BY seq",
                 (run_id,),
             )
-        return [
-            EventRecord(
-                run_id=row[0],
-                seq=row[1],
-                timestamp=row[2],
-                event_type=row[3],
-                state=row[4],
-                payload=json.loads(row[5]),
+        return _records(cursor)
+
+    def list_first_events(self) -> list[EventRecord]:
+        """Return the first event of every run, which records the parent of a fork, ordered by run."""
+
+        return _records(
+            self._connection.execute(
+                "SELECT run_id, seq, timestamp, event_type, state, payload_json FROM events "
+                "WHERE seq = 1 ORDER BY run_id"
             )
-            for row in cursor.fetchall()
-        ]
+        )
 
     def close(self) -> None:
         """Close the sqlite connection."""
 
         self._connection.close()
+        if self._copy is not None:
+            self._copy.cleanup()
 
     def last_event_timestamps(self) -> dict[str, str]:
         """Return each run's latest event timestamp (the event with the highest sequence number).
@@ -314,3 +395,19 @@ class SQLiteEventLog:
             (run_id,),
         ).fetchone()
         return int(row[0])
+
+
+def _records(cursor: sqlite3.Cursor) -> list[EventRecord]:
+    """Read ``(run_id, seq, timestamp, event_type, state, payload_json)`` rows as event records."""
+
+    return [
+        EventRecord(
+            run_id=row[0],
+            seq=row[1],
+            timestamp=row[2],
+            event_type=row[3],
+            state=row[4],
+            payload=json.loads(row[5]),
+        )
+        for row in cursor.fetchall()
+    ]

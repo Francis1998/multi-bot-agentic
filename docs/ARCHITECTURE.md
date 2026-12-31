@@ -57,7 +57,7 @@ fail, or cancel. A tool request may first pause for approval. The LLM never invo
 
 The sqlite event log stores every lifecycle transition, observation, decision, action request, action result, model call's usage and cost (`llm_usage`), failed attempt of a run with fallback providers (`llm_attempt_failed`), usage-limit stop, human-approval interrupt and decision, output-schema validation (`output_validation_failed`, `final_output`), long-term memory read and write (`memory_read`, `memory_write`), skill load (`skill_load`), guardrail check (`guardrail_result`), and failure with a per-run sequence number. A run can be replayed without calling a provider. Its `run_leases` table holds the lease of the process currently continuing each run (see [Human-In-The-Loop Interrupts](#human-in-the-loop-interrupts)); it is operational state, not part of the replayed history.
 
-`run` creates the log file and its directory when they are missing. Commands that read a log (`replay`, `report`, `resume`, `history`, `trace`, and `fork`) never create one: a missing `--event-log` fails with `error: event log not found: <path>` and exit code 2, so a mistyped path is not mistaken for a run that recorded nothing.
+`run` creates the log file and its directory when they are missing. Commands that read a log (`replay`, `report`, `resume`, `history`, `trace`, `view`, and `fork`) never create one: a missing `--event-log` fails with `error: event log not found: <path>` and exit code 2, so a mistyped path is not mistaken for a run that recorded nothing.
 
 ## Provider Adapters
 
@@ -158,6 +158,13 @@ EventRecord[] -> parse_run() -> RunTimeline -> build_trace() -> Trace -> render_
   everything exported with `ObservationRedactor` and `ToolArgumentSanitizer`.
 
 The CLI entry point is `trace`. See [OpenTelemetry Trace Export Guide](guides/OTEL_TRACE_EXPORT_GUIDE.md).
+
+## HTML Run Viewer
+
+`html_view.py` lays out one run as a static page for `view`. It computes no totals of its own: the steps come from
+`build_history()`, what happened in them from `parse_run()`, approvals from `collect_interrupts()`, and tokens, cost,
+lineage, and fallbacks from `build_run_report()` and `UsageTotals`. `SQLiteEventLog.open_read_only()` opens the log
+without creating SQLite's side files. See the [HTML Run Viewer Guide](guides/HTML_RUN_VIEWER_GUIDE.md).
 
 ## Bot Handoff
 

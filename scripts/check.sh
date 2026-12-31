@@ -27,6 +27,16 @@ PYTHONPATH=src python -m multi_bot_agentic.cli trace \
 PYTHONPATH=src python -m multi_bot_agentic.cli history \
   --event-log /tmp/multi-bot-agentic-check.sqlite \
   --run-id check-smoke
+# HTML page of the run: one file, no script, and no goal text unless --include-content is given.
+PYTHONPATH=src python -m multi_bot_agentic.cli view \
+  --event-log /tmp/multi-bot-agentic-check.sqlite \
+  --run-id check-smoke \
+  --output /tmp/multi-bot-agentic-check.sqlite.html
+grep -q "Content-Security-Policy" /tmp/multi-bot-agentic-check.sqlite.html
+if grep -q -e "<script" -e "Create a launch checklist" /tmp/multi-bot-agentic-check.sqlite.html; then
+  echo "error: the HTML view holds a script or the goal" >&2
+  exit 1
+fi
 PYTHONPATH=src python -m multi_bot_agentic.cli fork \
   --event-log /tmp/multi-bot-agentic-check.sqlite \
   --run-id check-smoke \
