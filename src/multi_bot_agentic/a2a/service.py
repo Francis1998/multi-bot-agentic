@@ -13,8 +13,6 @@ cancels them. Three rules keep what callers read true:
 from __future__ import annotations
 
 import json
-import os
-import socket
 import sqlite3
 import threading
 import time
@@ -42,6 +40,8 @@ from multi_bot_agentic.tools.base import ToolAdapter
 SERVED_BOT_ID = "a2a"
 # How often tasks without a worker are looked at: paused ones for a human's decision, others for room or their end.
 POLL_SECONDS = 0.5
+# Start of the token of every run lease a server takes.
+LEASE_PREFIX = "a2a-"
 # How long CancelTask waits for a running task to reach its next cancellation check.
 CANCEL_WAIT_SECONDS = 10.0
 
@@ -178,10 +178,10 @@ class TaskRecord:
 class TaskStore:
     """The tasks accepted over A2A, next to the event log that holds their runs. Use it in one thread."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, lease_prefix: str = "") -> None:
         """Open the event log at ``path`` and create the task table if needed."""
 
-        self.events = SQLiteEventLog(path)
+        self.events = SQLiteEventLog(path, lease_prefix=lease_prefix)
         self._connection = sqlite3.connect(path)
         self._connection.execute(TASKS_SQL)
         self._connection.commit()
@@ -236,15 +236,16 @@ class TaskStore:
         # A pause ends with the checkpoint that names its interrupt; a decision is a later event.
         return row is not None and row[0] == EventType.CHECKPOINT.value and "interrupt_id" in json.loads(row[1])
 
-    def clear_stale_lease(self, task_id: str) -> None:
-        """Remove a run lease of this process id. Call it only while this service works on the task.
+    def clear_server_lease(self, task_id: str) -> None:
+        """Remove the run lease a dead server left behind. Call it only for the task of a job of this service.
 
-        An earlier server with the same process id left it behind, as happens when a container restarts; the event log
-        itself cannot tell that it is stale.
+        Servers mark their leases, and :class:`LogLock` proves that every earlier server is gone, so this also holds
+        where a process id says nothing: after a restart in a container, or on Windows. A lease of anyone else, also
+        of a ``resume`` in this process, is never touched; the event log takes it over once its process is dead.
         """
 
         lease = self.events.current_lease(task_id)
-        if lease is not None and lease.pid == os.getpid() and lease.host == socket.gethostname():
+        if lease is not None and lease.token.startswith(LEASE_PREFIX):
             self.events.release_lease(lease)
 
     def end_abandoned(self, task_id: str) -> bool:
@@ -334,7 +335,7 @@ class TaskService:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = LogLock(path)
         try:
-            with TaskStore(path) as store:
+            with self._store() as store:
                 # Unfinished tasks without a job, oldest first (a dict keeps the order).
                 self._unattended = dict.fromkeys(store.unfinished())
         except BaseException:
@@ -376,7 +377,7 @@ class TaskService:
                 raise BusyError("the agent is busy")
             self._jobs[job.task_id] = job
         try:
-            with TaskStore(self._path) as store:
+            with self._store() as store:
                 store.add(record)
                 self._settings.runner(store.events, job.cancel).accept(params.text, record.task_id)
         except BaseException:
@@ -403,7 +404,7 @@ class TaskService:
 
         with self._changed:
             live = task_id in self._jobs
-        with TaskStore(self._path) as store:
+        with self._store() as store:
             record = store.get(task_id)
             events = store.events.list_events(task_id) if record is not None else []
         if record is None or not events:
@@ -442,10 +443,13 @@ class TaskService:
         raise protocol.task_not_cancelable("another process works on it, or this server cannot continue its run")
 
     def close(self, timeout: float) -> int:
-        """Cancel every queued and running task, and wait for them to stop. Paused tasks stay paused.
+        """Cancel every task except those that wait for a human's decision.
+
+        Tasks that have not started are recorded as canceled before this returns, so no later server runs them. A
+        running task stops at its next cancellation check.
 
         Args:
-            timeout: Seconds to wait.
+            timeout: Seconds to wait for running tasks.
 
         Returns:
             Tasks that did not stop in time. The next server on this event log records them as failed.
@@ -456,17 +460,49 @@ class TaskService:
             self._closing = True
             for job in self._jobs.values():
                 job.cancel.set()
+            queued = list(self._queue)
+            self._queue.clear()
+            for job in queued:
+                job.started = True
             self._changed.notify_all()
+        # The workers may all be busy, so this thread cancels what waits. It makes no model call.
+        for job in queued:
+            self._execute(job)
+        self._cancel_waiting()
+        with self._changed:
             while self._jobs and (remaining := deadline - time.monotonic()) > 0:
                 self._changed.wait(remaining)
             left = list(self._jobs.values())
-        self._stopped.set()
+            self._stopped.set()
+            if not left:
+                self._lock.release()
         for job in left:
             job.done.set()
-        if not left:
-            # Otherwise a run is still being written; the lock then lasts until the process ends.
-            self._lock.release()
         return len(left)
+
+    def _cancel_waiting(self) -> None:
+        """Cancel the tasks that wait for room: accepted ones, and paused ones a human has decided."""
+
+        with self._changed:
+            waiting = list(self._unattended)
+        try:
+            with self._store() as store:
+                for task_id in waiting:
+                    if store.waits_for_human(task_id) or not _runnable(store.events.list_events(task_id)):
+                        continue
+                    job = _Job(task_id)
+                    job.started = True
+                    job.cancel.set()
+                    with self._changed:
+                        if self._jobs.setdefault(task_id, job) is not job:
+                            continue
+                        self._unattended.pop(task_id, None)
+                    self._execute(job)
+        except (sqlite3.Error, OSError) as error:
+            self._log(f"waiting tasks could not be canceled: {type(error).__name__}")
+
+    def _store(self) -> TaskStore:
+        return TaskStore(self._path, lease_prefix=LEASE_PREFIX)
 
     def _refuse_follow_up(self, task_id: str, context_id: str | None) -> None:
         task = self.get(task_id)
@@ -499,16 +535,24 @@ class TaskService:
 
     def _enqueue(self, job: _Job) -> None:
         with self._changed:
-            if self._closing:
+            closing = self._closing
+            if closing:
+                job.started = True
                 job.cancel.set()
-            self._queue.append(job)
-            self._changed.notify_all()
+            else:
+                self._queue.append(job)
+                self._changed.notify_all()
+        if closing:
+            self._execute(job)
 
     def _finish(self, job: _Job, *, unattended: bool = False) -> None:
         with self._changed:
             self._jobs.pop(job.task_id, None)
             if unattended:
                 self._unattended[job.task_id] = None
+            if self._stopped.is_set() and not self._jobs:
+                # The last run that outlived the shutdown has ended.
+                self._lock.release()
             self._changed.notify_all()
         job.done.set()
 
@@ -528,8 +572,8 @@ class TaskService:
 
         unattended = False
         try:
-            with TaskStore(self._path) as store:
-                store.clear_stale_lease(job.task_id)
+            with self._store() as store:
+                store.clear_server_lease(job.task_id)
                 runner = self._settings.runner(store.events, job.cancel)
                 result = runner.resume(job.task_id)
                 if result.state is RunState.AWAITING_APPROVAL and job.cancel.is_set():
@@ -554,7 +598,7 @@ class TaskService:
         """
 
         try:
-            with TaskStore(self._path) as store:
+            with self._store() as store:
                 return paused_interrupt(store.events.list_events(task_id)) is not None or store.end_abandoned(task_id)
         except (sqlite3.Error, OSError) as error:
             self._log(f"task {task_id} could not be recorded as failed yet: {type(error).__name__}")
@@ -576,7 +620,7 @@ class TaskService:
             waiting = list(self._unattended)
         backlog = 0
         if waiting:
-            with TaskStore(self._path) as store:
+            with self._store() as store:
                 for task_id in waiting:
                     if not store.waits_for_human(task_id):
                         backlog += self._attend(store, task_id)
@@ -591,14 +635,13 @@ class TaskService:
         """
 
         events = store.events.list_events(task_id)
-        pending = paused_interrupt(events)
         if _end_of(events) is not None:
             with self._changed:
                 self._unattended.pop(task_id, None)
             return 0
-        if pending is not None and pending.decision is None:
+        runnable = _runnable(events)
+        if not runnable and paused_interrupt(events) is not None:
             return 0
-        runnable = pending is not None or not _started(events)
         job = _Job(task_id)
         with self._changed:
             if self._closing or task_id in self._jobs or task_id not in self._unattended:
@@ -613,7 +656,7 @@ class TaskService:
             return 0
         ended = False
         try:
-            store.clear_stale_lease(task_id)
+            store.clear_server_lease(task_id)
             ended = store.end_abandoned(task_id)
         finally:
             self._finish(job, unattended=not ended)
@@ -632,6 +675,15 @@ def _started(events: Sequence[EventRecord]) -> bool:
     """Return whether a worker took a step of the run; a recorded run without one only waits."""
 
     return any(event.event_type == EventType.STATE_TRANSITION.value for event in events)
+
+
+def _runnable(events: Sequence[EventRecord]) -> bool:
+    """Return whether the run only waits for a worker: it has not started, or a human decided its pause."""
+
+    if _end_of(events) is not None:
+        return False
+    pending = paused_interrupt(events)
+    return not _started(events) if pending is None else pending.decision is not None
 
 
 def task_view(
@@ -677,6 +729,8 @@ def _end_state(event: EventRecord) -> tuple[str, str]:
 def _open_state(events: Sequence[EventRecord], live: bool) -> tuple[str, str]:
     """Return the task state and the text for the caller of a task that has not ended."""
 
+    if _runnable(events):
+        return protocol.SUBMITTED, ""
     pending = paused_interrupt(events)
     if pending is not None and not live:
         # The specification names human approval of an action as a case for auth-required (section 7.6), and asks for
@@ -685,7 +739,7 @@ def _open_state(events: Sequence[EventRecord], live: bool) -> tuple[str, str]:
             f"A person who operates this agent must approve its call to the tool {pending.tool}. The approval is "
             "given on the agent's side; read the task again later."
         )
-    return (protocol.WORKING if _started(events) else protocol.SUBMITTED), ""
+    return protocol.WORKING, ""
 
 
 def _timestamp(value: str) -> str:

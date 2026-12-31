@@ -150,7 +150,7 @@ with -32004.
 
 | The run | Task state | What the caller reads |
 | --- | --- | --- |
-| waits for a free worker | `TASK_STATE_SUBMITTED` | |
+| waits for a free worker, also after an approval | `TASK_STATE_SUBMITTED` | |
 | is working | `TASK_STATE_WORKING` | |
 | succeeded | `TASK_STATE_COMPLETED` | the answer, as an artifact |
 | waits for a human's approval (`awaiting_approval`) | `TASK_STATE_AUTH_REQUIRED` | the name of the tool that needs approval |
@@ -185,16 +185,17 @@ multi-bot-agentic approve --event-log data/runs.sqlite --run-id TASK_ID --by ops
 
 The server notices the decision within half a second and continues the run; you do not need the `resume` command that
 `approve` suggests. When all runs and queue places are taken, an approved task waits for room, ahead of new messages, and
-reads as auth-required until then. A `reject` continues the run too: the model hears the reason and plans again. The
+reads as submitted until it goes on. A `reject` continues the run too: the model hears the reason and plans again. The
 caller sees the result with `GetTask`. Paused tasks survive a restart, and a decision made while no server runs is picked
 up by the next one. If that server has other settings that do not fit the run (for example other guardrails), it logs
-`stopped by …` and the task stays paused.
+`stopped by …` and the task waits for a server with the right ones.
 
 ## Restart, shutdown, and cancellation
 
-- **Ctrl+C** (or SIGTERM) stops new requests, cancels queued and running tasks, waits up to 10 seconds for them, answers
-  callers that still wait, and exits with 0. A second Ctrl+C exits at once. A caller whose task did not stop in time gets
-  the error -32603 with the task id, and the next server records the task as failed.
+- **Ctrl+C** (or SIGTERM) stops new requests and cancels every task that does not wait for your decision. Tasks that have
+  not started are recorded as canceled at once, so the next server does not run them. Running ones have up to 10 seconds
+  to stop; a caller whose task did not stop in time gets the error -32603 with the task id, and the next server records
+  that task as failed. The command exits with 0. A second Ctrl+C exits at once.
 - **Cancellation** takes effect before the next step of a run, or before the next fallback provider. A model call in
   flight is not aborted. When that takes longer than 10 seconds, `CancelTask` returns the task as still working; it ends
   as canceled later.
@@ -293,8 +294,8 @@ The others offer more of the protocol: streaming in particular.
 - The `claude_code` provider is not served.
 - One message per task, and no memory between tasks: tasks with the same `contextId` do not see each other.
 - One server per event log, so it does not scale out to several processes.
-- If the process id of a crashed server was taken by another program, its last task reads as working until that program
-  ends.
+- If you `resume` a served run yourself and that command is killed on Windows or under another host name, the task keeps
+  reading as working: the event log cannot tell that the command is gone.
 - A repeated `messageId` starts another run. A caller that retries after a lost answer pays twice.
 - Limits apply to one run. There is no limit on the number of runs over time: put rate limits in the proxy, and set a
   budget at your model provider.
@@ -314,7 +315,7 @@ The others offer more of the protocol: streaming in particular.
 | `error: another a2a server uses the event log` | One server per event log | Stop the other one, or use another `--event-log` |
 | HTTP 503 | All runs and queue places are taken | Try again later, or raise `--max-concurrent-runs` |
 | `error: --host … a token is required` | A non-loopback address without a token | Set `MULTIBOT_A2A_TOKEN` |
-| A task stays in `TASK_STATE_AUTH_REQUIRED` after `approve` | No server with this event log is running, or it logged `stopped by` for this task | Start it with the settings the run began with |
+| A task stays in `TASK_STATE_SUBMITTED` after `approve` | No server with this event log is running, or it logged `stopped by` for this task | Start it with the settings the run began with |
 | `checkpoint active bot is not registered: a2a` | `resume` or `fork` of a served run | Add `--bots` as shown [above](#restart-shutdown-and-cancellation) |
 
 ## How the demo was recorded

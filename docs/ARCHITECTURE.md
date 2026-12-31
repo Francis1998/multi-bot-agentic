@@ -311,7 +311,8 @@ See `docs/guides/LONG_TERM_MEMORY_GUIDE.md`.
   `TaskService` executes recorded runs with `AgentRunner.resume` on a fixed number of worker threads with a bounded queue.
   One thread looks after unfinished tasks nobody works on: it queues waiting runs and paused ones a human decided, and
   records `run_failed` for a run that lost its process. A task reads as ended only from a recorded end, and its first one
-  counts. `LogLock` lets one service use an event log at a time, so it knows which tasks nobody works on.
+  counts. `LogLock` lets one service use an event log at a time, so it knows which tasks nobody works on. Its run leases
+  have tokens that start with `a2a-`; the next service takes over those, and never a lease of anyone else.
 - `a2a/server.py` is the HTTP side on `http.server`: one request per connection, and the checks on host, token, size, and
   time before anything is parsed.
 - Every served run is scoped to a bot named `a2a` that holds the tool allowlist. Checkpoints record the active bot, so

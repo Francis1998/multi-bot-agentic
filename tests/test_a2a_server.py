@@ -161,13 +161,15 @@ def start(tmp_path: Path) -> Iterator[Start]:
         agent.stop()
 
 
-def _foreign_lease(path: Path, run_id: str, *, held: bool) -> None:
+def _foreign_lease(
+    path: Path, run_id: str, *, held: bool, token: str = "foreign", host: str = socket.gethostname()
+) -> None:
     """Let another live process (the parent of this one) hold the run's lease, or give it back."""
 
     with closing(sqlite3.connect(path)) as connection:
         connection.execute("DELETE FROM run_leases WHERE run_id = ?", (run_id,))
         if held:
-            row = (run_id, "foreign", os.getppid(), socket.gethostname(), "2026-12-31T00:00:00+00:00")
+            row = (run_id, token, os.getppid(), host, "2026-12-31T00:00:00+00:00")
             connection.execute("INSERT INTO run_leases VALUES (?, ?, ?, ?, ?)", row)
         connection.commit()
 
@@ -413,7 +415,7 @@ def test_approval_pause_continues_after_a_human_decides(start: Start) -> None:
     _foreign_lease(second.path, task["id"], held=True)
     _approve(second.path, task["id"])
     time.sleep(0.7)
-    assert second.state(task["id"]) in {"TASK_STATE_AUTH_REQUIRED", "TASK_STATE_WORKING"}
+    assert second.state(task["id"]) == "TASK_STATE_SUBMITTED"
     assert _events(second.path, task["id"])[-1] == "approval_decision"
     _foreign_lease(second.path, task["id"], held=False)
     done = second.wait_for(task["id"], "TASK_STATE_COMPLETED")
@@ -531,16 +533,28 @@ def test_failed_is_reported_only_after_a_recorded_end(start: Start, monkeypatch:
     assert _events(agent.path, "dead")[-1] == "run_failed"
 
 
-def test_lease_left_by_an_earlier_process_with_the_same_id(start: Start, tmp_path: Path) -> None:
-    # A restarted container often gives the server the process id of the one that died.
+def test_only_the_lease_of_an_earlier_server_is_taken_over(start: Start, tmp_path: Path) -> None:
     log = tmp_path / "runs.sqlite"
-    _started_task(log, "crashed")
-    with TaskStore(log) as store:
-        assert store.events.acquire_lease("crashed")[1]
-        store.events.append("operator-run", RunState.CREATED, EventType.RUN_CREATED, {"goal": "private"})
-    agent = start()
-    agent.wait_for("crashed", "TASK_STATE_FAILED")
+    for task_id in ("server", "resumed-here", "resumed-elsewhere"):
+        _started_task(log, task_id)
+    # An earlier server is gone for sure, whatever its process id and host name say (a recreated container).
+    _foreign_lease(log, "server", held=True, token="a2a-0", host="old-container")
+    _foreign_lease(log, "resumed-elsewhere", held=True)
+    with closing(SQLiteEventLog(log)) as same_process:
+        lease, acquired = same_process.acquire_lease("resumed-here")
+        assert acquired
+        agent = start()
+        agent.wait_for("server", "TASK_STATE_FAILED")
+        time.sleep(0.7)
+        for task_id in ("resumed-here", "resumed-elsewhere"):
+            assert agent.state(task_id) == "TASK_STATE_WORKING"
+            assert "run_failed" not in _events(log, task_id)
+        assert same_process.current_lease("resumed-here") == lease
+        same_process.release_lease(lease)
+    agent.wait_for("resumed-here", "TASK_STATE_FAILED")
     # Runs the operator started without A2A stay invisible.
+    with closing(SQLiteEventLog(log)) as events:
+        events.append("operator-run", RunState.CREATED, EventType.RUN_CREATED, {"goal": "private"})
     assert agent.call("GetTask", {"id": "operator-run"})["error"]["code"] == -32001
 
 
@@ -576,10 +590,15 @@ def test_approved_tasks_wait_for_room(start: Start) -> None:
     agent = start(provider, policy=policy, max_concurrent=1, max_queued=0)
     paused = [agent.send(f"goal {n}")["id"] for n in range(4)]
     provider.release.clear()
+    # The runs above set this before they paused; from here on it means that an approved run is in a model call.
+    provider.entered.clear()
     for task_id in paused:
         _approve(agent.path, task_id)
     _until(lambda: agent.service._backlog == 3)
     assert len(agent.service._jobs) == 1
+    assert provider.entered.wait(5)
+    states = sorted(agent.state(task_id) for task_id in paused)
+    assert states == ["TASK_STATE_SUBMITTED"] * 3 + ["TASK_STATE_WORKING"]
     # New messages wait behind the approved tasks, also when a run has just ended.
     body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "SendMessage", "params": {"message": _message()}}).encode()
     assert agent.post(body)[0] == 503
@@ -595,20 +614,40 @@ def test_approved_tasks_wait_for_room(start: Start) -> None:
     _until(lambda: agent.post(body)[0] == 200)
 
 
-def test_waiting_caller_gets_an_error_when_the_server_stops_first(start: Start) -> None:
+def test_shutdown_cancels_what_waits_and_reports_what_does_not_stop(start: Start) -> None:
     provider = _GatedProvider()
-    agent = start(provider, max_concurrent=1)
+    policy = SafetyPolicy(require_approval=frozenset({"checklist"}))
+    provider.release.set()
+    agent = start(provider, policy=policy, max_concurrent=1, max_queued=1)
+    undecided, approved = agent.send("undecided")["id"], agent.send("approved")["id"]
+    provider.release.clear()
+    provider.entered.clear()
     with ThreadPoolExecutor(2) as pool:
-        waiting = [pool.submit(agent.call, "SendMessage", {"message": _message(text)}) for text in ("first", "second")]
+        stuck = pool.submit(agent.call, "SendMessage", {"message": _message("stuck")})
         assert provider.entered.wait(5)
+        queued = pool.submit(agent.send, "queued")
         _until(lambda: len(agent.service._jobs) == 2)
+        _approve(agent.path, approved)
+        _until(lambda: agent.service._backlog == 1)
         agent.stopped = True
-        assert agent.server.stop(0.2) == 2
-        for answer in waiting:
-            error = answer.result(10)["error"]
-            assert error["code"] == -32603 and error["data"][0]["reason"] == "TASK_INTERRUPTED"
-            assert error["data"][0]["metadata"]["taskId"]
+        assert agent.server.stop(0.3) == 1
+
+        # The task in a model call may still end, so its caller only hears that the server stopped first.
+        error = stuck.result(10)["error"]
+        assert error["code"] == -32603 and error["data"][0]["reason"] == "TASK_INTERRUPTED"
+        stuck_id = error["data"][0]["metadata"]["taskId"]
+        assert not set(_events(agent.path, stuck_id)) & {"run_failed", "run_cancelled", "run_completed"}
+        # What had not started is canceled for good: the next server does not run it.
+        task = queued.result(10)
+        assert task["status"]["state"] == "TASK_STATE_CANCELED"
+        for task_id in (task["id"], approved):
+            assert _events(agent.path, task_id)[-1] == "run_cancelled"
+        assert "llm_usage" not in _events(agent.path, task["id"])
         provider.release.set()
+        _until(lambda: not agent.service._jobs)
+    again = start(policy=policy)
+    assert again.state(undecided) == "TASK_STATE_AUTH_REQUIRED"
+    assert again.state(task["id"]) == again.state(approved) == "TASK_STATE_CANCELED"
 
 
 def test_caller_cannot_choose_provider_tools_or_files(start: Start) -> None:
